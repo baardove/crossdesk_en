@@ -19,3 +19,13 @@ node_modules/
 
 # Prebuilt libghostty-vt binary xcframework / archives
 deps/thirdparty/libghostty-vt/
+
+# Packaging & local build artifacts
+*.pkg
+*.deb
+*.dmg
+CrossDesk.app/
+build_pkg_temp/
+build_pkg_scripts/
+CrossDesk_dmg_temp/
+logs/

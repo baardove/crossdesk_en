@@ -1,27 +1,27 @@
 # CrossDesk CLI
 
-CrossDesk 的终端主控客户端，源码位于本仓库的 `apps/cli`。通过真实 MiniRTC ID 会话观看远程桌面；默认只读、静音。包含 ANSI 象限字符画面、局部放大和平移、Kitty / Sixel 图形后端，以及 Pi 自定义 TUI 扩展。
+CrossDesk's terminal controller client, with source located in `apps/cli` of this repository. View remote desktops over a real MiniRTC ID session; read-only and muted by default. Includes ANSI quadrant character rendering, local zoom and pan, Kitty / Sixel graphics backends, and a custom Pi TUI extension.
 
-## 画面预览
+## Screen Previews
 
 <table>
   <tr>
-    <th width="50%">ANSI 字符画面</th>
-    <th width="50%">Kitty 协议像素画面</th>
+    <th width="50%">ANSI Character View</th>
+    <th width="50%">Kitty Protocol Pixel View</th>
   </tr>
   <tr>
-    <td><img src="../../docs/images/cli-ansi-overview.png" width="480" alt="CrossDesk CLI 的 ANSI 全景输出，包含只读状态栏与快捷键提示" /></td>
-    <td><img src="../../docs/images/cli-kitty-overview.png" width="480" alt="CrossDesk CLI 的 Kitty 像素全景输出，显示同一远程桌面" /></td>
+    <td><img src="../../docs/images/cli-ansi-overview.png" width="480" alt="ANSI overview output of CrossDesk CLI showing the read-only status bar and shortcut hints" /></td>
+    <td><img src="../../docs/images/cli-kitty-overview.png" width="480" alt="Kitty pixel overview output of CrossDesk CLI showing the same remote desktop" /></td>
   </tr>
 </table>
 
-显示效果取决于终端和窗口大小。默认 `auto` 依次选择 Kitty、Sixel、ANSI；普通终端可指定 `--renderer ansi`，支持对应协议的终端可指定 `--renderer kitty` 或 `--renderer sixel`。显式像素模式需要通过能力探测；增加 Sixel 输出不代表所有 Xshell 版本均可显示图片，终端本身也必须支持该协议。ANSI 全景适合查看桌面轮廓，阅读小字需进入细节模式。
+Display quality depends on your terminal and window size. The default `auto` mode tries Kitty, Sixel, and ANSI in order; standard terminals can specify `--renderer ansi`, and terminals with protocol support can specify `--renderer kitty` or `--renderer sixel`. Explicit pixel modes require capability detection; adding Sixel output does not mean every Xshell version can display images—the terminal itself must also support the protocol. ANSI overview is suitable for inspecting desktop layout; switch to native detail mode to read small text.
 
-## 安装与连接
+## Installation & Connection
 
-### 通过 npm 安装
+### Install via npm
 
-需要 **Node.js 22 或以上**和 npm。统一入口为 [@chunkdash/crossdesk-cli](https://www.npmjs.com/package/@chunkdash/crossdesk-cli)，分发目标为 macOS / Linux（x64、arm64）和 Windows（x64）。安装时自动选择对应的原生程序，无需 Xmake 或 C++ 编译工具链：
+Requires **Node.js 22 or newer** and npm. The unified entry package is [@chunkdash/crossdesk-cli](https://www.npmjs.com/package/@chunkdash/crossdesk-cli), targeting macOS / Linux (x64, arm64) and Windows (x64). Installation automatically selects the matching native binary without needing Xmake or a C++ toolchain:
 
 ```sh
 npm install -g @chunkdash/crossdesk-cli@latest
@@ -29,20 +29,20 @@ crossdesk-cli doctor --json
 crossdesk-cli 123456789
 ```
 
-将示例 ID 替换为被控电脑的 9 位 ID，按提示隐藏输入密码。`doctor` 仅检查本机环境，不发起连接。更新到最新版时重新执行上述安装命令。
+Replace the example ID with the 9-digit ID of the remote computer and enter the password at the hidden prompt. `doctor` only checks the local environment and does not initiate a connection. Run the install command above again to update to the latest version.
 
-无需全局安装时，使用 `npx`，首次运行会下载对应平台包：
+To run without a global install, use `npx`; the first run downloads the matching platform package:
 
 ```sh
 npx @chunkdash/crossdesk-cli@latest doctor --json
 npx @chunkdash/crossdesk-cli@latest 123456789
 ```
 
-请安装统一入口并保留 npm 的可选依赖，不要使用 `--omit=optional`。仅安装平台包不会注册命令。运行要求、旧包迁移及安装排障见 [安装指南](docs/npm-distribution.md)。
+Please install the unified entry package and keep npm's optional dependencies—do not pass `--omit=optional`. Installing only the platform package will not register the command. For runtime requirements, migrating from legacy packages, and installation troubleshooting, see the [Installation Guide](docs/npm-distribution.md).
 
-### 从源码构建
+### Build from Source
 
-在 CrossDesk 仓库根目录执行以下命令构建 CLI：
+Run the following commands from the CrossDesk repository root to build the CLI:
 
 ```sh
 ./apps/cli/scripts/prepare-deps.sh
@@ -52,11 +52,11 @@ xmake run crossdesk-cli doctor --json
 xmake run crossdesk-cli 123456789 --quality high --zoom native
 ```
 
-构建后可直接运行 `build/<platform>/<arch>/release/crossdesk-cli`，也可将对应目录加入 PATH；Windows 的文件名为 `crossdesk-cli.exe`。
+After building, you can run `build/<platform>/<arch>/release/crossdesk-cli` directly, or add that directory to your `PATH`; on Windows, the executable is named `crossdesk-cli.exe`.
 
-### 常用连接命令
+### Common Connection Commands
 
-以下示例适用于 npm 全局安装，或已将原生程序加入 PATH 的环境。`crossdesk-cli <设备ID> [选项]` 为默认连接方式，`view <设备ID>` 保留为兼容别名。设备 ID 是格式示例，使用时替换为你有权访问的设备，密码通过隐藏提示输入：
+The examples below apply to global npm installs or environments where the native binary is already in `PATH`. `crossdesk-cli <device-id> [options]` is the default way to connect, and `view <device-id>` is kept as a compatibility alias. Replace the example device ID with a device you are authorized to access; enter the password via the hidden prompt:
 
 ```sh
 crossdesk-cli 123456789 --renderer kitty
@@ -66,32 +66,32 @@ crossdesk-cli 123456789 --quality balanced --fps 8
 crossdesk-cli 123456789 --display 1
 ```
 
-默认请求 `high` 画质（最高 1920 × 1080）和清晰度优先策略，`--display` 的索引从 `0` 开始。交互 CLI 默认本地输出目标为 30 FPS，远端供帧会随输出耗时自适应；显式 `--fps` 固定目标和相应预览请求，各帧率下均优先保持分辨率，实际画质与帧率仍取决于设备、终端与链路。更多参数见 [主 README](../../README_ZH.md#cli) 和 [终端使用指南](docs/terminal-client.md)。
+By default, it requests `high` quality (up to 1920 × 1080) with a clarity-first policy; `--display` indices start at `0`. Interactive CLI targets 30 FPS locally by default, and remote frame pacing adapts to output time; an explicit `--fps` fixes the target and corresponding preview request, prioritizing resolution at all frame rates. Actual visual quality and frame rate still depend on the device, terminal, and link. For more options, see the [Main README](../../README.md#cli) and [Terminal User Guide](docs/terminal-client.md).
 
-## 查看、控制与退出
+## Viewing, Control & Exit
 
-| 操作 | 按键 |
+| Action | Keybinding |
 | --- | --- |
-| 开启远端控制 | 只读模式下按 `c` |
-| 缩放 | 只读或本地命令模式下用 `+` / `=` / `-` 以鼠标位置缩放；只读时也可用滚轮 |
-| 回到全景 | 只读或本地命令模式下按 `f`，同时重置倍率、平移和细节模式 |
-| 平移 | 只读或本地命令模式下用方向键或 `i` 上、`j` 左、`k` 下、`l` 右 |
-| 原始细节 | 只读时点击目标位置，或以 `--zoom native` 启动 |
-| 暂停远端输入并进入本地命令模式 | `Ctrl+]` |
-| 选择返回后的控制状态 | 本地命令模式下按 `c`，再按 `Esc` / `Ctrl+C` 返回 |
-| 退出连接 | 只读模式下按 `q` / `Ctrl+C`；控制模式下先按 `Ctrl+]`，再按 `q` |
+| Enable remote control | Press `c` in read-only mode |
+| Zoom | In read-only or local command mode, press `+` / `=` / `-` centered at the mouse cursor; scroll wheel also works in read-only mode |
+| Return to full view | Press `f` in read-only or local command mode to reset zoom, pan, and native detail mode |
+| Pan | In read-only or local command mode, use arrow keys or `i` up, `j` left, `k` down, `l` right |
+| Native detail | Click the target location in read-only mode, or start with `--zoom native` |
+| Pause remote input & enter local command mode | `Ctrl+]` |
+| Choose control state upon returning | Press `c` in local command mode, then press `Esc` / `Ctrl+C` to return |
+| Disconnect & exit | Press `q` / `Ctrl+C` in read-only mode; in control mode press `Ctrl+]` first, then `q` |
 
-缩放尽量保持鼠标下的画面内容原位；没有有效鼠标位置时沿用当前中心。底部提示随模式和窗口宽度调整，`Zoom at mouse` 表示鼠标锚点缩放，`Full view` / `Full` 表示恢复全景。
+Zooming tries to keep the content under the mouse cursor in place; when no valid mouse position is available, it uses the current center. The bottom status bar adapts to the mode and terminal width, showing `Zoom at mouse` for cursor-anchored zoom and `Full view` / `Full` when returning to overview.
 
-本地命令模式在缩放、平移和按 `c` 后持续保持，直到手动返回。此模式中鼠标仅更新缩放锚点，点击和滚轮不执行视图操作。控制模式中的 `Ctrl+T`、`Ctrl+C` 和普通按键均传给远端。再次按 `Ctrl+]` 也可离开本地命令模式，若返回控制模式则同时向远端发送该组合键。
+Local command mode persists across zooming, panning, and pressing `c` until you exit it manually. In this mode, the mouse only updates the zoom anchor; clicks and scroll wheel events do not perform view actions. In control mode, `Ctrl+T`, `Ctrl+C`, and regular keys are forwarded to the remote machine. Pressing `Ctrl+]` again also exits local command mode; if returning to control mode, that key combination is also sent to the remote machine.
 
-## 功能范围与更多帮助
+## Scope & Additional Help
 
-CLI 仅控制远程电脑，不提供音频播放、文件传输、剪贴板同步或 IP 直连，也不能连接开启可信设备限制的电脑。被控端需要有可用桌面，自托管服务器需支持 CLI 临时身份。
+The CLI only controls the remote computer and does not provide audio playback, file transfer, clipboard sync, or direct IP connections, nor can it connect to computers with trusted-device restrictions enabled. The remote host needs an active desktop session, and self-hosted servers must support CLI ephemeral identities.
 
-- [终端使用指南](docs/terminal-client.md)：参数、显示、输入、Pi 扩展和故障排查。
-- [npm 安装与分发](docs/npm-distribution.md)：平台要求、旧版迁移、打包和发布。
-- [兼容性与限制](docs/validation.md)：平台和终端的已确认范围。
-- [MCP 使用指南](../mcp/README.md)：通过 Agent 操作远端并实时监看。
-- [自动化接口](docs/automation-protocol.md) / [终端桥接接口](docs/bridge-protocol.md)：对接脚本、应用或自定义终端界面。
-- [源码与许可信息](docs/source-provenance.md)。
+- [Terminal User Guide](docs/terminal-client.md): Options, display, input, Pi extension, and troubleshooting.
+- [npm Installation & Distribution](docs/npm-distribution.md): Platform requirements, legacy migration, packaging, and publishing.
+- [Compatibility & Limitations](docs/validation.md): Confirmed scope across platforms and terminals.
+- [MCP Usage Guide](../mcp/README.md): Operate a remote desktop via an Agent with live monitoring.
+- [Automation Protocol](docs/automation-protocol.md) / [Terminal Bridge Protocol](docs/bridge-protocol.md): Integrate with scripts, applications, or custom terminal UIs.
+- [Source & License Information](docs/source-provenance.md).
