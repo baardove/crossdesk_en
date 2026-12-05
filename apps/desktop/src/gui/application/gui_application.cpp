@@ -11866,26 +11866,30 @@ void GuiApplication::HandleWindowsServiceAction(const std::string& action) {
       else if (action == "repair") flag = L"--service-mode-repair";
       else if (action == "uninstall") flag = L"--service-mode-uninstall";
       if (flag) {
-        const auto exe = platform::CurrentExecutablePath();
-        const std::wstring dir = exe.parent_path().wstring();
-        const std::wstring exe_w = exe.wstring();
-        SHELLEXECUTEINFOW info{};
-        info.cbSize = sizeof(info);
-        info.fMask = SEE_MASK_NOCLOSEPROCESS;
-        info.lpVerb = L"runas";
-        info.lpFile = exe_w.c_str();
-        info.lpParameters = flag;
-        info.lpDirectory = dir.c_str();
-        info.nShow = SW_HIDE;
-        if (!ShellExecuteExW(&info)) {
-          error = "Administrator permission was cancelled or denied.";
+        const std::filesystem::path exe(platform::CurrentExecutablePath());
+        if (exe.empty()) {
+          error = "Could not locate CrossDesk executable.";
         } else {
-          WaitForSingleObject(info.hProcess, INFINITE);
-          DWORD exit_code = 1;
-          GetExitCodeProcess(info.hProcess, &exit_code);
-          CloseHandle(info.hProcess);
-          ok = exit_code == 0;
-          if (!ok) error = "Service configuration command failed.";
+          const std::wstring dir = exe.parent_path().wstring();
+          const std::wstring exe_w = exe.wstring();
+          SHELLEXECUTEINFOW info{};
+          info.cbSize = sizeof(info);
+          info.fMask = SEE_MASK_NOCLOSEPROCESS;
+          info.lpVerb = L"runas";
+          info.lpFile = exe_w.c_str();
+          info.lpParameters = flag;
+          info.lpDirectory = dir.c_str();
+          info.nShow = SW_HIDE;
+          if (!ShellExecuteExW(&info)) {
+            error = "Administrator permission was cancelled or denied.";
+          } else {
+            WaitForSingleObject(info.hProcess, INFINITE);
+            DWORD exit_code = 1;
+            GetExitCodeProcess(info.hProcess, &exit_code);
+            CloseHandle(info.hProcess);
+            ok = exit_code == 0;
+            if (!ok) error = "Service configuration command failed.";
+          }
         }
       }
     }

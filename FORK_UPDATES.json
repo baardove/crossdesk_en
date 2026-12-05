@@ -3,6 +3,13 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.8-bom-0.15",
+      "version": "1.7.8-BOM-branch-0.15",
+      "title": "1.7.8-BOM-branch-0.15: Fix Windows Service Elevation Path Conversion",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Windows Build Fix: Wrapped platform::CurrentExecutablePath() in std::filesystem::path with an empty-path guard inside UAC Service Mode elevation in gui_application.cpp.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.8-bom-0.14",
       "version": "1.7.8-BOM-branch-0.14",
       "title": "1.7.8-BOM-branch-0.14: Fix Windows MSVC Winsock2 Include Order & Preserve CI Cache",
