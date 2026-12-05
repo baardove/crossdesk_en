@@ -510,6 +510,56 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->recent_platform_ = remote_action.i.platform;
         props->remote_app_version_ = IsValidAppVersion(remote_action.i.app_version)
                                         ? remote_action.i.app_version : "";
+        // Parse advertised connection methods handshake (optional, backward-compatible).
+        std::vector<gallery::ConnectionMethod> discovered;
+        std::set<std::string> seen_methods;
+        std::string hs_machine_id;
+        std::string hs_preferred;
+        if (preview_json.is_object() &&
+            preview_json.contains("connection_handshake") &&
+            preview_json["connection_handshake"].is_object()) {
+          const auto& hs = preview_json["connection_handshake"];
+          hs_machine_id = hs.value("machine_id", "");
+          hs_preferred = hs.value("preferred", "");
+          if (hs.contains("methods") && hs["methods"].is_array()) {
+            for (const auto& mj : hs["methods"]) {
+              if (!mj.is_object()) continue;
+              const std::string rid = mj.value("record_id", "");
+              if (!gallery::Workspace::ValidMemberId(rid)) continue;
+              if (!seen_methods.insert(rid).second) continue;
+              const std::string ep = mj.value("endpoint", "");
+              auto cm = gallery::ClassifyConnectionMethod(rid, ep, true);
+              if (auto k = mj.value("kind", ""); !k.empty()) cm.kind = k;
+              if (auto l = mj.value("label", ""); !l.empty()) cm.label = l;
+              cm.priority = mj.value("priority", cm.priority);
+              cm.handshaked = true;
+              discovered.push_back(std::move(cm));
+            }
+          }
+        }
+        // Always include the currently connected method so older hosts or
+        // port-forwarded/mDNS endpoints are also remembered.
+        const std::string active_rid = props->DeviceRecordId();
+        if (gallery::Workspace::ValidMemberId(active_rid) &&
+            seen_methods.insert(active_rid).second) {
+          std::string active_ep;
+          if (props->lan_session_) {
+            active_ep = lan::FormatEndpoint(props->lan_session_->target.address,
+                                            props->lan_session_->target.port);
+          }
+          discovered.push_back(
+              gallery::ClassifyConnectionMethod(active_rid, active_ep, false));
+        }
+        if (hs_machine_id.empty() && props->lan_session_ &&
+            !props->lan_session_->target.device_id.empty()) {
+          hs_machine_id = "lan:" + props->lan_session_->target.device_id;
+        }
+        if (!discovered.empty()) {
+          props->handshaked_methods_.machine_id = std::move(hs_machine_id);
+          props->handshaked_methods_.preferred_record_id = std::move(hs_preferred);
+          props->handshaked_methods_.methods = std::move(discovered);
+          ++props->handshaked_methods_.revision;
+        }
       }
       // Negotiate live settings only on the reliable control stream. Old
       // hosts omit this capability and retain their existing video behavior.

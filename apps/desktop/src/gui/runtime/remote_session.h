@@ -24,6 +24,7 @@
 #include <preview_subscription.h>
 #include <stream_names.h>
 #include "display_info.h"
+#include "features/gallery/gallery_workspace.h"
 #include "features/gallery/preview_resolution.h"
 #include "features/input/scroll_accumulator.h"
 #include "runtime/display_resolution_state.h"
@@ -203,6 +204,14 @@ struct RemoteSession {
   HostPlatform recent_platform_ = HostPlatform::Unknown;
   bool remote_update_dismissed_ = false;
   bool remote_service_status_received_ = false;
+  struct HandshakedMethods {
+    std::string machine_id;
+    std::string preferred_record_id;
+    std::vector<gallery::ConnectionMethod> methods;
+    uint64_t revision = 0;
+  };
+  HandshakedMethods handshaked_methods_;
+  uint64_t handshaked_methods_synced_rev_ = 0;
   std::mutex video_settings_mutex_;
   ConfirmedVideoFrameRate confirmed_frame_rate_;
   // Requested and confirmed settings for this remote session only.

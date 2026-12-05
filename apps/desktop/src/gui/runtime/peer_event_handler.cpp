@@ -685,6 +685,64 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // control router cannot carry it. Negotiate the Web route independently.
   information["host_info"]["supports_web_file_browser"] = UserSessionFeaturesAvailable();
   if (advertise_trust) information["device_trust_version"] = 1;
+
+  // Advertise all available connection methods and this host's preferred
+  // transport so controllers can deduplicate remotes and offer method selection.
+  {
+    std::vector<gallery::ConnectionMethod> methods;
+    std::set<std::string> seen_ids;
+    std::string lan_device_id;
+    if (LanAvailable() && lan_->listening()) {
+      lan_device_id = lan_->identity().id();
+      for (const auto& iface : lan_->interfaces()) {
+        if (iface.address.empty()) continue;
+        const auto lower = gallery::LowerAscii(iface.address);
+        // Link-local IPv6 requires interface scope IDs that do not transfer.
+        if (lower.starts_with("fe80:")) continue;
+        const unsigned port = lan_->PortFor(iface.address);
+        const std::string ep = lan::FormatEndpoint(iface.address, port);
+        const std::string rid = Thumbnail::LanRecordId(iface.address, port);
+        if (!seen_ids.insert(rid).second) continue;
+        methods.push_back(gallery::ClassifyConnectionMethod(rid, ep, true));
+      }
+    }
+    const std::string gateway_id(client_id_);
+    if (gallery::Workspace::ValidId(gateway_id) &&
+        seen_ids.insert(gateway_id).second) {
+      methods.push_back(gallery::ClassifyConnectionMethod(gateway_id, "", true));
+    }
+    std::stable_sort(methods.begin(), methods.end(),
+                     [](const gallery::ConnectionMethod& a,
+                        const gallery::ConnectionMethod& b) {
+                       if (a.priority != b.priority)
+                         return a.priority < b.priority;
+                       return a.record_id < b.record_id;
+                     });
+    const std::string machine_id =
+        !lan_device_id.empty()
+            ? ("lan:" + lan_device_id)
+            : (gallery::Workspace::ValidId(gateway_id) ? ("id:" + gateway_id)
+                                                       : "");
+    const std::string preferred =
+        !methods.empty() ? methods.front().record_id : "";
+    nlohmann::json methods_json = nlohmann::json::array();
+    for (const auto& m : methods) {
+      methods_json.push_back({{"record_id", m.record_id},
+                              {"kind", m.kind},
+                              {"label", m.label},
+                              {"endpoint", m.endpoint},
+                              {"priority", m.priority}});
+    }
+    information["connection_handshake"] = {
+        {"version", 1},
+        {"machine_id", machine_id},
+        {"gateway_id",
+         gallery::Workspace::ValidId(gateway_id) ? gateway_id : ""},
+        {"lan_device_id", lan_device_id},
+        {"preferred", preferred},
+        {"methods", std::move(methods_json)},
+    };
+  }
   return information.dump();
 }
 

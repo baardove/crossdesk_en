@@ -9850,9 +9850,37 @@ void GuiApplication::GalleryAction(const std::string& action,
   } else if (action == "toggle-favorite") {
     if (!value.empty()) {
       auto updated = wall;
-      if (updated.ToggleFavorite(value) && updated.Save(ui_->gallery_path)) {
+      if (updated.ToggleProfileFavorite(value) &&
+          updated.Save(ui_->gallery_path)) {
         wall = std::move(updated);
         ui_->gallery_synced = {};
+      }
+    }
+  } else if (action == "select-method") {
+    const auto sep = value.find('|');
+    if (sep != std::string::npos) {
+      const std::string current_id = value.substr(0, sep);
+      const std::string target_id = value.substr(sep + 1);
+      if (!target_id.empty()) {
+        auto updated = wall;
+        if (updated.SelectPreferredMethod(current_id, target_id) &&
+            updated.Save(ui_->gallery_path)) {
+          wall = std::move(updated);
+          if (ui_->gallery_focus == current_id) ui_->gallery_focus = target_id;
+          if (wall.selected.erase(current_id)) wall.selected.insert(target_id);
+          ui_->gallery_synced = {};
+          // If the device is currently live on the old method, switch over.
+          if (current_id != target_id) {
+            if (auto live = FindRemoteSession(current_id);
+                live && !live->closing_ &&
+                live->connection_status_ ==
+                    MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+              DisconnectSession(current_id);
+              GalleryAction("connect", target_id);
+              return;
+            }
+          }
+        }
       }
     }
   } else if (action == "remove") {
@@ -9911,22 +9939,43 @@ void GuiApplication::GalleryAction(const std::string& action,
         ui_->wall->set_offline_warning(UiText(tr("IP 连接未就绪")));
         return;
       }
-      std::string endpoint;
-      if (const auto found = ui_->gallery.lan_endpoints.find(value);
-          found != ui_->gallery.lan_endpoints.end()) {
-        endpoint = found->second;
-      } else {
-        for (const auto& [_, recent] : recent_connections_) {
-          if (!recent.lan.address.empty() &&
-              Thumbnail::LanRecordId(recent.lan.address, recent.lan.port) == value) {
+      std::string endpoint = ui_->gallery.ResolveEndpointForMethod(value);
+      std::string saved_pw;
+      bool remember_pw = false;
+      for (const auto& [_, recent] : recent_connections_) {
+        if (!recent.lan.address.empty() &&
+            Thumbnail::LanRecordId(recent.lan.address, recent.lan.port) == value) {
+          if (endpoint.empty())
             endpoint = lan::FormatEndpoint(recent.lan.address, recent.lan.port);
-            break;
+          if (!recent.password.empty()) {
+            saved_pw = recent.password;
+            remember_pw = recent.remember_password;
+          }
+          break;
+        }
+      }
+      if (saved_pw.empty()) {
+        if (const auto* prof = ui_->gallery.FindProfileForRecord(value)) {
+          for (const auto& sibling : prof->methods) {
+            if (!Thumbnail::IsLanRecordId(sibling.record_id)) continue;
+            for (const auto& [_, recent] : recent_connections_) {
+              if (!recent.lan.address.empty() &&
+                  Thumbnail::LanRecordId(recent.lan.address, recent.lan.port) ==
+                      sibling.record_id &&
+                  !recent.password.empty()) {
+                saved_pw = recent.password;
+                remember_pw = recent.remember_password;
+                break;
+              }
+            }
+            if (!saved_pw.empty()) break;
           }
         }
       }
       if (!endpoint.empty()) {
         ui_->pending_lan_connect_mode = mode;
-        ui_->wall->invoke_request_lan_connection(UiText(endpoint), "", false);
+        ui_->wall->invoke_request_lan_connection(UiText(endpoint),
+                                                 UiText(saved_pw), remember_pw);
       }
       return;
     }
@@ -10286,10 +10335,77 @@ void GuiApplication::SyncGallery() {
       (visible ? 16ms : 200ms))
     return;
   ui_->gallery_synced = now;
-  // Track every group, including devices that have never connected, without
-  // replacing the recent-device subscription or starting an interactive probe.
+  // Ingest newly handshaked connection methods from active sessions and
+  // passively unify local recent/wall entries into unique remote profiles.
+  {
+    bool profiles_dirty = false;
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      for (const auto& [_, props] : remote_sessions_) {
+        if (!props) continue;
+        std::string hs_machine_id, hs_host_name, hs_preferred;
+        std::vector<gallery::ConnectionMethod> hs_methods;
+        {
+          std::lock_guard vlock(props->remote_version_mutex_);
+          if (props->handshaked_methods_.revision ==
+              props->handshaked_methods_synced_rev_) {
+            continue;
+          }
+          props->handshaked_methods_synced_rev_ =
+              props->handshaked_methods_.revision;
+          hs_machine_id = props->handshaked_methods_.machine_id;
+          hs_host_name = props->remote_host_name_;
+          hs_preferred = props->handshaked_methods_.preferred_record_id;
+          hs_methods = props->handshaked_methods_.methods;
+        }
+        if (!hs_methods.empty() &&
+            ui_->gallery.UpsertDeviceProfile(hs_machine_id, hs_host_name,
+                                             hs_preferred, hs_methods)) {
+          profiles_dirty = true;
+        }
+      }
+    }
+    for (const auto& [_, recent] : recent_connections_) {
+      const bool direct = !recent.lan.address.empty();
+      const std::string rid =
+          direct ? Thumbnail::LanRecordId(recent.lan.address, recent.lan.port)
+                 : recent.remote_id;
+      if (!gallery::Workspace::ValidMemberId(rid)) continue;
+      const std::string ep =
+          direct ? lan::FormatEndpoint(recent.lan.address, recent.lan.port)
+                 : "";
+      const std::string mid =
+          direct && !recent.lan.fingerprint.empty()
+              ? ("fp:" + recent.lan.fingerprint)
+              : "";
+      std::vector<gallery::ConnectionMethod> one{
+          gallery::ClassifyConnectionMethod(rid, ep, false)};
+      if (ui_->gallery.UpsertDeviceProfile(mid, recent.remote_host_name, "",
+                                           one)) {
+        profiles_dirty = true;
+      }
+    }
+    if (profiles_dirty) {
+      ui_->gallery.Save(ui_->gallery_path);
+    }
+  }
+  // Track every group and every Gateway method in saved device profiles so
+  // Gateway reachability stays live even when LAN is the active method.
   auto presence_ids = ui_->gallery.Ids();
-  std::erase_if(presence_ids, [](const auto& id) { return !gallery::Workspace::ValidId(id); });
+  {
+    std::set<std::string> seen_presence;
+    std::erase_if(presence_ids, [&](const auto& id) {
+      return !gallery::Workspace::ValidId(id) || !seen_presence.insert(id).second;
+    });
+    for (const auto& prof : ui_->gallery.device_profiles) {
+      for (const auto& m : prof.methods) {
+        if (gallery::Workspace::ValidId(m.record_id) &&
+            seen_presence.insert(m.record_id).second) {
+          presence_ids.push_back(m.record_id);
+        }
+      }
+    }
+  }
   if (gallery_presence_ids_ != presence_ids) {
     gallery_presence_ids_ = presence_ids;
     need_to_send_recent_connections_ = true;
@@ -10322,8 +10438,8 @@ void GuiApplication::SyncGallery() {
     return localization::Literal(zh, localization_language_index_).c_str();
   };
   const auto endpoint = [this](const std::string& id, const std::shared_ptr<RemoteSession>& props) {
-    const auto found = ui_->gallery.lan_endpoints.find(id);
-    if (found != ui_->gallery.lan_endpoints.end()) return found->second;
+    const auto resolved = ui_->gallery.ResolveEndpointForMethod(id);
+    if (!resolved.empty()) return resolved;
     if (props && props->lan_session_) {
       const auto& target = props->lan_session_->target;
       return lan::FormatEndpoint(target.address, target.port);
@@ -10338,9 +10454,33 @@ void GuiApplication::SyncGallery() {
     return std::string{};
   };
   const auto name = [this, &endpoint](const std::string& id) {
-    for (const auto& [_, recent] : recent_connections_)
-      if (recent.remote_id == id)
-        return settings_.RecentConnectionDisplayName(recent);
+    auto find_recent_name = [&](const std::string& rid) -> std::string {
+      for (const auto& [_, recent] : recent_connections_) {
+        const std::string rec_id =
+            !recent.lan.address.empty()
+                ? Thumbnail::LanRecordId(recent.lan.address, recent.lan.port)
+                : recent.remote_id;
+        if (recent.remote_id == rid || rec_id == rid) {
+          const auto lbl = settings_.RecentConnectionDisplayName(recent);
+          if (!lbl.empty() && lbl != rid) return lbl;
+        }
+      }
+      return {};
+    };
+    if (auto direct_name = find_recent_name(id); !direct_name.empty()) {
+      return direct_name;
+    }
+    if (const auto* prof = ui_->gallery.FindProfileForRecord(id)) {
+      for (const auto& m : prof->methods) {
+        if (auto sibling_name = find_recent_name(m.record_id);
+            !sibling_name.empty()) {
+          return sibling_name;
+        }
+      }
+      if (gallery::IsMeaningfulHostName(prof->host_name)) {
+        return prof->host_name;
+      }
+    }
     Thumbnail::RecentConnection device{};
     device.remote_id = id;
     const auto props = FindRemoteSession(id);
@@ -10450,11 +10590,40 @@ void GuiApplication::SyncGallery() {
               ui_->wall->get_connection_dialog_open())
             continue;
           if (LanAvailable()) {
-            if (const auto found = ui_->gallery.lan_endpoints.find(operation.id);
-                found != ui_->gallery.lan_endpoints.end()) {
-              next_lan_endpoint = found->second;
-              if (operation.password) next_lan_password = std::move(*operation.password);
-              remember_lan_password = operation.remember_password;
+            const std::string ep = ui_->gallery.ResolveEndpointForMethod(operation.id);
+            if (!ep.empty()) {
+              next_lan_endpoint = ep;
+              if (operation.password) {
+                next_lan_password = std::move(*operation.password);
+                remember_lan_password = operation.remember_password;
+              } else {
+                // Reuse remembered LAN password from this endpoint or any
+                // sibling LAN method on the same unique remote device.
+                auto find_saved_lan_pw = [&](const std::string& rid) {
+                  for (const auto& [_, recent] : recent_connections_) {
+                    if (!recent.lan.address.empty() &&
+                        Thumbnail::LanRecordId(recent.lan.address,
+                                               recent.lan.port) == rid &&
+                        !recent.password.empty()) {
+                      next_lan_password = recent.password;
+                      remember_lan_password = recent.remember_password;
+                      return true;
+                    }
+                  }
+                  return false;
+                };
+                if (!find_saved_lan_pw(operation.id)) {
+                  if (const auto* prof =
+                          ui_->gallery.FindProfileForRecord(operation.id)) {
+                    for (const auto& m : prof->methods) {
+                      if (Thumbnail::IsLanRecordId(m.record_id) &&
+                          find_saved_lan_pw(m.record_id)) {
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
             }
           } else {
             ui_->wall->set_offline_warning(UiText(tr("IP 连接未就绪")));
@@ -10654,7 +10823,7 @@ void GuiApplication::SyncGallery() {
       if (seen.insert(fav_id).second) all_candidates.push_back(fav_id);
     }
     for (const auto& cid : all_candidates) {
-      if (wall.IsFavorite(cid)) ids.push_back(cid);
+      if (wall.IsProfileFavorite(cid)) ids.push_back(cid);
     }
   } else if (group_index == 2) {
     // Recent connections only
@@ -10676,9 +10845,44 @@ void GuiApplication::SyncGallery() {
   } else {
     ids = wall.Ids(wall.groups[group_index - kGallerySystemGroupCount]);
   }
+  // Deduplicate by unique remote device profile so each remote is listed once,
+  // using its connected method (if live) or user-selected preferred method.
+  {
+    std::vector<std::string> unique_ids;
+    std::set<const gallery::DeviceProfile*> seen_profiles;
+    std::set<std::string> seen_plain;
+    for (const auto& cid : ids) {
+      const auto* prof = wall.FindProfileForRecord(cid);
+      if (!prof) {
+        if (seen_plain.insert(cid).second) unique_ids.push_back(cid);
+        continue;
+      }
+      if (!seen_profiles.insert(prof).second) continue;
+      std::string chosen;
+      for (const auto& m : prof->methods) {
+        if (auto p = FindRemoteSession(m.record_id);
+            p && !p->closing_ &&
+            p->connection_status_ ==
+                MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+          chosen = m.record_id;
+          break;
+        }
+      }
+      if (chosen.empty() && !prof->preferred_record_id.empty()) {
+        chosen = prof->preferred_record_id;
+      }
+      if (chosen.empty() && !prof->methods.empty()) {
+        chosen = prof->methods.front().record_id;
+      }
+      if (!chosen.empty() && seen_plain.insert(chosen).second) {
+        unique_ids.push_back(chosen);
+      }
+    }
+    ids = std::move(unique_ids);
+  }
   ids = wall.OrderIds(ids);
   std::stable_partition(ids.begin(), ids.end(), [&](const std::string& id) {
-    return wall.IsFavorite(id);
+    return wall.IsProfileFavorite(id);
   });
   ui_->gallery_ids = ids;
   std::erase_if(wall.selected, [&](const auto& id) {
@@ -10716,31 +10920,41 @@ void GuiApplication::SyncGallery() {
   std::set<std::string> preview_ids;
   std::vector<ui::GalleryTile> tiles;
   std::vector<VideoLatencyFrame> submitted_previews;
-  // Periodically probe unconnected LAN DeskHub tiles in the background so
-  // their alive/offline badge stays accurate.
+  // Periodically probe all unconnected LAN methods across DeskHub devices so
+  // both tile badges and expanded connection method pickers show live status.
   if (visible && ui_->lan_probe_state) {
     const uint64_t rev = ui_->lan_probe_state->revision.load(std::memory_order_relaxed);
     if (rev != ui_->lan_probe_synced_revision) {
       ui_->lan_probe_synced_revision = rev;
     }
     std::vector<std::pair<std::string, std::string>> to_probe;
+    std::set<std::string> queued_probe;
     bool has_unknown = false;
     {
       std::lock_guard lock(ui_->lan_probe_state->mutex);
-      for (const auto& id : ids) {
-        if (!Thumbnail::IsLanRecordId(id)) continue;
-        auto props = FindRemoteSession(id);
+      auto consider_lan = [&](const std::string& rid, const std::string& ep) {
+        if (!Thumbnail::IsLanRecordId(rid) || ep.empty()) return;
+        if (!queued_probe.insert(rid).second) return;
+        auto props = FindRemoteSession(rid);
         const bool is_connected =
             props && !props->closing_ &&
             props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected;
-        if (is_connected) continue;
-        const std::string ep = endpoint(id, props);
-        if (ep.empty()) continue;
-        const auto it = ui_->lan_probe_state->cache.find(id);
+        if (is_connected) return;
+        const auto it = ui_->lan_probe_state->cache.find(rid);
         if (it == ui_->lan_probe_state->cache.end()) has_unknown = true;
         if (it == ui_->lan_probe_state->cache.end() ||
             now - it->second.updated_at >= 12s) {
-          to_probe.emplace_back(id, ep);
+          to_probe.emplace_back(rid, ep);
+        }
+      };
+      for (const auto& id : ids) {
+        if (const auto* prof = wall.FindProfileForRecord(id)) {
+          for (const auto& m : prof->methods) {
+            consider_lan(m.record_id, m.endpoint);
+          }
+        } else {
+          auto props = FindRemoteSession(id);
+          consider_lan(id, endpoint(id, props));
         }
       }
     }
@@ -10773,15 +10987,36 @@ void GuiApplication::SyncGallery() {
     ui::GalleryTile tile{};
     tile.id = UiText(id);
     tile.name = UiText(name(id));
-    tile.group_names = UiText(group_labels[id]);
+    const auto* prof = wall.FindProfileForRecord(id);
+    if (prof) {
+      std::string merged_groups;
+      std::set<std::string> seen_g;
+      for (const auto& m : prof->methods) {
+        for (const auto& member : wall.members) {
+          if (member.id == m.record_id && !member.group.empty() &&
+              seen_g.insert(member.group).second) {
+            if (!merged_groups.empty()) merged_groups += " · ";
+            merged_groups += member.group;
+          }
+        }
+      }
+      tile.group_names = UiText(merged_groups);
+    } else {
+      tile.group_names = UiText(group_labels[id]);
+    }
     tile.selected = wall.selected.count(id);
-    tile.favorite = wall.IsFavorite(id);
+    tile.favorite = wall.IsProfileFavorite(id);
     auto props = FindRemoteSession(id);
-    tile.endpoint = UiText(endpoint(id, props));
+    const std::string active_ep = endpoint(id, props);
+    tile.endpoint = UiText(active_ep);
     for (const auto& [_, recent] : recent_connections_) {
       if (recent.remote_id != id) continue;
       tile.host_name = UiText(recent.remote_host_name);
       break;
+    }
+    if (tile.host_name.empty() && prof &&
+        gallery::IsMeaningfulHostName(prof->host_name)) {
+      tile.host_name = UiText(prof->host_name);
     }
     if (props && tile.host_name.empty()) {
       std::lock_guard lock(props->remote_version_mutex_);
@@ -10790,25 +11025,71 @@ void GuiApplication::SyncGallery() {
     tile.connected = props &&
                      props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
                      !props->closing_;
-    if (Thumbnail::IsLanRecordId(id)) {
-      if (tile.connected) {
-        tile.online = true;
-        tile.presence_known = true;
-      } else if (ui_->lan_probe_state) {
-        std::lock_guard lock(ui_->lan_probe_state->mutex);
-        if (const auto it = ui_->lan_probe_state->cache.find(id);
-            it != ui_->lan_probe_state->cache.end()) {
-          tile.online = it->second.alive;
-          tile.presence_known = true;
+    auto check_method_status = [&](const std::string& rid, bool& is_conn,
+                                   bool& is_online, bool& is_known) {
+      auto mp = FindRemoteSession(rid);
+      is_conn = mp && !mp->closing_ &&
+                mp->connection_status_ ==
+                    MiniRtcConnectionStatus::MiniRtcConnectionConnected;
+      if (Thumbnail::IsLanRecordId(rid)) {
+        if (is_conn) {
+          is_online = true;
+          is_known = true;
+        } else if (ui_->lan_probe_state) {
+          std::lock_guard lock(ui_->lan_probe_state->mutex);
+          if (const auto it = ui_->lan_probe_state->cache.find(rid);
+              it != ui_->lan_probe_state->cache.end()) {
+            is_online = it->second.alive;
+            is_known = true;
+          } else {
+            is_online = false;
+            is_known = false;
+          }
         } else {
-          tile.online = false;
-          tile.presence_known = false;
+          is_online = false;
+          is_known = false;
         }
+      } else {
+        const auto online = device_presence_cache_.GetOnline(rid);
+        is_online = is_conn || online.value_or(false);
+        is_known = is_conn || online.has_value();
       }
+    };
+    {
+      bool conn_dummy = false;
+      check_method_status(id, conn_dummy, tile.online, tile.presence_known);
+    }
+    // Populate connection methods list & active method badge for this unique device
+    std::vector<ui::GalleryConnectionMethod> ui_methods;
+    if (prof && !prof->methods.empty()) {
+      std::string active_label;
+      for (const auto& m : prof->methods) {
+        ui::GalleryConnectionMethod um{};
+        um.record_id = UiText(m.record_id);
+        um.kind = UiText(m.kind);
+        um.label = UiText(m.label);
+        um.endpoint = UiText(m.endpoint);
+        um.preferred = (m.record_id == id);
+        um.host_preferred = (!prof->host_preferred_record_id.empty() &&
+                             m.record_id == prof->host_preferred_record_id);
+        check_method_status(m.record_id, um.connected, um.online,
+                            um.presence_known);
+        if (m.record_id == id) active_label = m.label;
+        ui_methods.push_back(std::move(um));
+      }
+      if (active_label.empty()) active_label = prof->methods.front().label;
+      tile.method_label = UiText(active_label);
+      tile.method_count = static_cast<int>(ui_methods.size());
+      tile.methods =
+          std::make_shared<slint::VectorModel<ui::GalleryConnectionMethod>>(
+              std::move(ui_methods));
     } else {
-      const auto online = device_presence_cache_.GetOnline(id);
-      tile.online = tile.connected || online.value_or(false);
-      tile.presence_known = tile.connected || online.has_value();
+      static const auto kEmptyMethods =
+          std::make_shared<slint::VectorModel<ui::GalleryConnectionMethod>>();
+      const auto cm = gallery::ClassifyConnectionMethod(id, active_ep, false);
+      tile.method_label = UiText(cm.label);
+      tile.method_count = 1;
+      tile.methods = kEmptyMethods;
     }
     tile.status = UiText(
         tile.connected ? tr("等待画面")
@@ -10874,8 +11155,14 @@ void GuiApplication::SyncGallery() {
   else
     for (size_t i = 0; i < tiles.size(); ++i)
       ui_->gallery_model->set_row_data(i, tiles[i]);
+  static const auto kEmptyFocusedTile = [] {
+    ui::GalleryTile t{};
+    t.methods =
+        std::make_shared<slint::VectorModel<ui::GalleryConnectionMethod>>();
+    return t;
+  }();
   ui_->wall->set_gallery_focused(ui_->gallery_focus.empty()
-                                     ? ui::GalleryTile{}
+                                     ? kEmptyFocusedTile
                                      : make_tile(ui_->gallery_focus, true));
   // Count each newly submitted image once, including conversion and UI queue
   // time. Slint image submission does not confirm physical screen presentation.

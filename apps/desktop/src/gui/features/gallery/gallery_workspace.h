@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -30,6 +31,98 @@ struct Member {
   std::string group;
 };
 
+struct ConnectionMethod {
+  std::string record_id;
+  std::string kind;      // "lan_ipv4", "vpn", "ipv6", "gateway", "lan"
+  std::string label;     // "LAN", "VPN", "IPv6", "Gateway", "Direct"
+  std::string endpoint;  // "" for gateway, "host:port" for direct IP
+  int priority = 40;     // lower = preferred
+  bool handshaked = false;
+};
+
+struct DeviceProfile {
+  std::string machine_id;
+  std::string host_name;
+  std::string preferred_record_id;
+  std::string host_preferred_record_id;
+  std::vector<ConnectionMethod> methods;
+};
+
+inline std::string LowerAscii(std::string_view value) {
+  std::string out;
+  out.reserve(value.size());
+  for (unsigned char c : value) {
+    if (c >= 'A' && c <= 'Z')
+      out.push_back(static_cast<char>(c - 'A' + 'a'));
+    else
+      out.push_back(static_cast<char>(c));
+  }
+  return out;
+}
+
+inline bool IsMeaningfulHostName(std::string_view name) {
+  if (name.empty()) return false;
+  const auto lower = LowerAscii(name);
+  return lower != "unknown" && lower != "localhost" &&
+         lower != "localhost.localdomain";
+}
+
+inline ConnectionMethod ClassifyConnectionMethod(const std::string &record_id,
+                                                 const std::string &endpoint,
+                                                 bool handshaked = false) {
+  ConnectionMethod m;
+  m.record_id = record_id;
+  m.endpoint = endpoint;
+  m.handshaked = handshaked;
+  if (!Thumbnail::IsLanRecordId(record_id)) {
+    m.kind = "gateway";
+    m.label = "Gateway";
+    m.endpoint.clear();
+    m.priority = 40;
+    return m;
+  }
+  std::string host;
+  try {
+    host = lan::ParseEndpoint(endpoint, 52888).first;
+  } catch (...) {
+    host = endpoint;
+  }
+  if (host.find(':') != std::string::npos) {
+    const auto lower = LowerAscii(host);
+    m.kind = "ipv6";
+    if (lower.starts_with("fe80:")) {
+      m.label = "IPv6 Local";
+      m.priority = 50;
+    } else {
+      m.label = "IPv6";
+      m.priority = 30;
+    }
+    return m;
+  }
+  unsigned a = 0, b = 0, c = 0, d = 0;
+  if (std::sscanf(host.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) == 4 &&
+      a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+    if (a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31)) {
+      m.kind = "lan_ipv4";
+      m.label = "LAN";
+      m.priority = 10;
+    } else if (a == 100 && b >= 64 && b <= 127) {
+      m.kind = "vpn";
+      m.label = "VPN";
+      m.priority = 20;
+    } else {
+      m.kind = "lan";
+      m.label = "Direct";
+      m.priority = 25;
+    }
+    return m;
+  }
+  m.kind = "lan";
+  m.label = host.ends_with(".local") ? "mDNS" : "Direct";
+  m.priority = 15;
+  return m;
+}
+
 // Layout contains no credentials and never reconnects devices when loaded.
 struct Workspace {
   // Group assignments are shared by history and the wall. Wall enrollment is
@@ -42,6 +135,8 @@ struct Workspace {
   StreamSettings stream_settings;
   // Persist dialable endpoints only. Passwords and fingerprints belong to history.
   std::map<std::string, std::string> lan_endpoints;
+  // Unique remote device profiles with handshaked/known connection methods.
+  std::vector<DeviceProfile> device_profiles;
 
   static std::string NormalizeId(const std::string &input) {
     std::string result;
@@ -90,6 +185,257 @@ struct Workspace {
     return true;
   }
   const std::set<std::string> &Favorites() const { return favorites_; }
+  const DeviceProfile *FindProfileForRecord(const std::string &id) const {
+    for (const auto &p : device_profiles) {
+      for (const auto &m : p.methods) {
+        if (m.record_id == id) return &p;
+      }
+    }
+    return nullptr;
+  }
+  DeviceProfile *FindMutableProfileForRecord(const std::string &id) {
+    for (auto &p : device_profiles) {
+      for (const auto &m : p.methods) {
+        if (m.record_id == id) return &p;
+      }
+    }
+    return nullptr;
+  }
+  bool IsProfileFavorite(const std::string &id) const {
+    if (IsFavorite(id)) return true;
+    if (const auto *p = FindProfileForRecord(id)) {
+      for (const auto &m : p->methods) {
+        if (IsFavorite(m.record_id)) return true;
+      }
+    }
+    return false;
+  }
+  bool ToggleProfileFavorite(const std::string &id) {
+    if (!ValidMemberId(id)) return false;
+    const bool currently_fav = IsProfileFavorite(id);
+    if (const auto *p = FindProfileForRecord(id)) {
+      for (const auto &m : p->methods) favorites_.erase(m.record_id);
+      if (!currently_fav) {
+        const std::string key =
+            !p->preferred_record_id.empty() ? p->preferred_record_id : id;
+        favorites_.insert(key);
+      }
+      return true;
+    }
+    return ToggleFavorite(id);
+  }
+  bool ProfileContainsWall(const std::string &id) const {
+    if (Contains(id)) return true;
+    if (const auto *p = FindProfileForRecord(id)) {
+      for (const auto &m : p->methods) {
+        if (Contains(m.record_id)) return true;
+      }
+    }
+    return false;
+  }
+  std::string ResolveEndpointForMethod(const std::string &record_id) const {
+    if (const auto it = lan_endpoints.find(record_id); it != lan_endpoints.end())
+      return it->second;
+    if (const auto *p = FindProfileForRecord(record_id)) {
+      for (const auto &m : p->methods) {
+        if (m.record_id == record_id && !m.endpoint.empty()) return m.endpoint;
+      }
+    }
+    return {};
+  }
+  bool UpsertDeviceProfile(const std::string &machine_id,
+                           const std::string &host_name,
+                           const std::string &host_preferred_id,
+                           const std::vector<ConnectionMethod> &discovered) {
+    if (discovered.empty()) return false;
+    const std::string lower_host =
+        IsMeaningfulHostName(host_name) ? LowerAscii(host_name) : "";
+    std::vector<size_t> matched_indices;
+    for (size_t i = 0; i < device_profiles.size(); ++i) {
+      const auto &p = device_profiles[i];
+      bool match = false;
+      if (!machine_id.empty() && !p.machine_id.empty() &&
+          p.machine_id == machine_id) {
+        match = true;
+      }
+      if (!match) {
+        for (const auto &dm : discovered) {
+          for (const auto &em : p.methods) {
+            if (em.record_id == dm.record_id) {
+              match = true;
+              break;
+            }
+          }
+          if (match) break;
+        }
+      }
+      if (!match && !lower_host.empty() && IsMeaningfulHostName(p.host_name) &&
+          LowerAscii(p.host_name) == lower_host) {
+        // Only merge by hostname when authoritative machine IDs do not conflict.
+        const bool incoming_fp = machine_id.starts_with("fp:");
+        const bool existing_fp = p.machine_id.starts_with("fp:");
+        if (machine_id.empty() || p.machine_id.empty() ||
+            incoming_fp || existing_fp || p.machine_id == machine_id) {
+          match = true;
+        }
+      }
+      if (match) matched_indices.push_back(i);
+    }
+
+    auto method_exists = [](const std::vector<ConnectionMethod> &list,
+                            const std::string &rid) {
+      return std::any_of(list.begin(), list.end(), [&](const auto &m) {
+        return m.record_id == rid;
+      });
+    };
+    auto merge_method = [&](DeviceProfile &dst, const ConnectionMethod &src) {
+      if (!ValidMemberId(src.record_id)) return false;
+      if (Thumbnail::IsLanRecordId(src.record_id) && !src.endpoint.empty()) {
+        lan_endpoints[src.record_id] = src.endpoint;
+      }
+      for (auto &existing : dst.methods) {
+        if (existing.record_id == src.record_id) {
+          bool changed = false;
+          if (!src.endpoint.empty() && existing.endpoint != src.endpoint) {
+            existing.endpoint = src.endpoint;
+            changed = true;
+          }
+          if (!src.kind.empty() &&
+              (existing.kind.empty() || src.handshaked)) {
+            if (existing.kind != src.kind) {
+              existing.kind = src.kind;
+              changed = true;
+            }
+          }
+          if (!src.label.empty() &&
+              (existing.label.empty() || src.handshaked)) {
+            if (existing.label != src.label) {
+              existing.label = src.label;
+              changed = true;
+            }
+          }
+          if (src.handshaked && !existing.handshaked) {
+            existing.handshaked = true;
+            existing.priority = src.priority;
+            changed = true;
+          }
+          return changed;
+        }
+      }
+      dst.methods.push_back(src);
+      return true;
+    };
+
+    bool dirty = false;
+    DeviceProfile merged;
+    if (!matched_indices.empty()) {
+      merged = device_profiles[matched_indices.front()];
+      for (size_t k = 1; k < matched_indices.size(); ++k) {
+        dirty = true;
+        const auto &other = device_profiles[matched_indices[k]];
+        if (merged.machine_id.empty() && !other.machine_id.empty())
+          merged.machine_id = other.machine_id;
+        if (!IsMeaningfulHostName(merged.host_name) &&
+            IsMeaningfulHostName(other.host_name))
+          merged.host_name = other.host_name;
+        if (merged.preferred_record_id.empty() &&
+            !other.preferred_record_id.empty())
+          merged.preferred_record_id = other.preferred_record_id;
+        if (merged.host_preferred_record_id.empty() &&
+            !other.host_preferred_record_id.empty())
+          merged.host_preferred_record_id = other.host_preferred_record_id;
+        for (const auto &om : other.methods) merge_method(merged, om);
+      }
+      for (size_t k = matched_indices.size(); k-- > 1;) {
+        device_profiles.erase(device_profiles.begin() +
+                              static_cast<std::ptrdiff_t>(matched_indices[k]));
+      }
+    } else {
+      dirty = true;
+    }
+
+    const bool incoming_is_auth =
+        !machine_id.empty() && !machine_id.starts_with("fp:");
+    const bool merged_is_auth =
+        !merged.machine_id.empty() && !merged.machine_id.starts_with("fp:");
+    if (!machine_id.empty() && merged.machine_id != machine_id &&
+        (incoming_is_auth || !merged_is_auth)) {
+      merged.machine_id = machine_id;
+      dirty = true;
+    }
+    if (IsMeaningfulHostName(host_name) && merged.host_name != host_name) {
+      merged.host_name = host_name;
+      dirty = true;
+    }
+    for (const auto &dm : discovered) {
+      if (merge_method(merged, dm)) dirty = true;
+    }
+    std::stable_sort(merged.methods.begin(), merged.methods.end(),
+                     [](const ConnectionMethod &a, const ConnectionMethod &b) {
+                       if (a.priority != b.priority)
+                         return a.priority < b.priority;
+                       return a.record_id < b.record_id;
+                     });
+    if (!host_preferred_id.empty() &&
+        method_exists(merged.methods, host_preferred_id) &&
+        merged.host_preferred_record_id != host_preferred_id) {
+      merged.host_preferred_record_id = host_preferred_id;
+      dirty = true;
+    }
+    if (merged.preferred_record_id.empty() ||
+        !method_exists(merged.methods, merged.preferred_record_id)) {
+      if (!merged.host_preferred_record_id.empty() &&
+          method_exists(merged.methods, merged.host_preferred_record_id)) {
+        merged.preferred_record_id = merged.host_preferred_record_id;
+      } else if (!merged.methods.empty()) {
+        merged.preferred_record_id = merged.methods.front().record_id;
+      }
+      dirty = true;
+    }
+    if (merged.methods.empty()) return false;
+    if (!matched_indices.empty()) {
+      device_profiles[matched_indices.front()] = std::move(merged);
+    } else {
+      device_profiles.push_back(std::move(merged));
+    }
+    return dirty;
+  }
+  bool SelectPreferredMethod(const std::string &any_record_id,
+                             const std::string &target_record_id) {
+    auto *p = FindMutableProfileForRecord(any_record_id);
+    if (!p) p = FindMutableProfileForRecord(target_record_id);
+    if (!p) return false;
+    const auto it = std::find_if(p->methods.begin(), p->methods.end(),
+                                 [&](const ConnectionMethod &m) {
+                                   return m.record_id == target_record_id;
+                                 });
+    if (it == p->methods.end()) return false;
+    const std::string prev = p->preferred_record_id;
+    p->preferred_record_id = target_record_id;
+    if (Thumbnail::IsLanRecordId(target_record_id) && !it->endpoint.empty()) {
+      lan_endpoints[target_record_id] = it->endpoint;
+    }
+    // Preserve wall enrollment, favorites, and groups across method switches.
+    bool was_on_wall = Contains(prev) || Contains(any_record_id);
+    bool was_fav = IsFavorite(prev) || IsFavorite(any_record_id);
+    std::vector<std::string> prev_groups;
+    for (const auto &m : members) {
+      if ((m.id == prev || m.id == any_record_id) && !m.group.empty()) {
+        prev_groups.push_back(m.group);
+      }
+    }
+    if (was_on_wall && !Contains(target_record_id)) {
+      Add(target_record_id);
+    }
+    if (!prev_groups.empty() && !HasAssignments(target_record_id)) {
+      SetGroups(target_record_id, prev_groups);
+    }
+    if (was_fav) {
+      for (const auto &m : p->methods) favorites_.erase(m.record_id);
+      favorites_.insert(target_record_id);
+    }
+    return true;
+  }
   bool Add(const std::string &id, const std::string &group = {}) {
     if (!ValidId(id) && !lan_endpoints.contains(id))
       return false;
@@ -425,9 +771,47 @@ struct Workspace {
           if (ValidMemberId(id)) loaded.favorites_.insert(id);
         }
       }
+      if (doc.contains("device_profiles") && doc["device_profiles"].is_array()) {
+        for (const auto &pj : doc["device_profiles"]) {
+          if (!pj.is_object() || !pj.contains("methods") ||
+              !pj["methods"].is_array())
+            continue;
+          DeviceProfile prof;
+          prof.machine_id = pj.value("machine_id", "");
+          prof.host_name = pj.value("host_name", "");
+          prof.preferred_record_id = pj.value("preferred_record_id", "");
+          prof.host_preferred_record_id =
+              pj.value("host_preferred_record_id", "");
+          for (const auto &mj : pj["methods"]) {
+            if (!mj.is_object()) continue;
+            ConnectionMethod cm;
+            cm.record_id = mj.value("record_id", "");
+            if (!ValidMemberId(cm.record_id)) continue;
+            cm.kind = mj.value("kind", "");
+            cm.label = mj.value("label", "");
+            cm.endpoint = mj.value("endpoint", "");
+            cm.priority = mj.value("priority", 40);
+            cm.handshaked = mj.value("handshaked", false);
+            if (cm.kind.empty() || cm.label.empty()) {
+              auto classified = ClassifyConnectionMethod(
+                  cm.record_id, cm.endpoint, cm.handshaked);
+              if (cm.kind.empty()) cm.kind = classified.kind;
+              if (cm.label.empty()) cm.label = classified.label;
+            }
+            if (Thumbnail::IsLanRecordId(cm.record_id) && !cm.endpoint.empty()) {
+              loaded.lan_endpoints[cm.record_id] = cm.endpoint;
+            }
+            prof.methods.push_back(std::move(cm));
+          }
+          if (!prof.methods.empty()) {
+            loaded.device_profiles.push_back(std::move(prof));
+          }
+        }
+      }
       members = std::move(loaded.members);
       groups = std::move(loaded.groups);
       lan_endpoints = std::move(loaded.lan_endpoints);
+      device_profiles = std::move(loaded.device_profiles);
       wall_ids_ = std::move(loaded.wall_ids_);
       device_order_ = std::move(loaded.device_order_);
       favorites_ = std::move(loaded.favorites_);
@@ -444,11 +828,30 @@ struct Workspace {
                          {"wall_ids", wall_ids_},
                          {"device_order", device_order_},
                          {"favorites", favorites_},
+                         {"device_profiles", nlohmann::json::array()},
                          {"stream_settings", stream_settings.ToJson()}};
       for (const auto &[id, endpoint] : lan_endpoints)
         if (Contains(id)) doc["lan_endpoints"].push_back(endpoint);
       for (const auto &m : members)
         doc["members"].push_back({{"id", m.id}, {"group", m.group}});
+      for (const auto &p : device_profiles) {
+        if (p.methods.empty()) continue;
+        nlohmann::json methods = nlohmann::json::array();
+        for (const auto &cm : p.methods) {
+          methods.push_back({{"record_id", cm.record_id},
+                             {"kind", cm.kind},
+                             {"label", cm.label},
+                             {"endpoint", cm.endpoint},
+                             {"priority", cm.priority},
+                             {"handshaked", cm.handshaked}});
+        }
+        doc["device_profiles"].push_back(
+            {{"machine_id", p.machine_id},
+             {"host_name", p.host_name},
+             {"preferred_record_id", p.preferred_record_id},
+             {"host_preferred_record_id", p.host_preferred_record_id},
+             {"methods", std::move(methods)}});
+      }
       return WriteAtomically(path, doc.dump(2));
     } catch (...) {
       return false;
