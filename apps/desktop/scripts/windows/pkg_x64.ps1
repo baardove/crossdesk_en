@@ -53,9 +53,18 @@ function Convert-To-WindowsVersion {
   return ($parts -join '.')
 }
 
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$projectRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptDir "..\..\..\.."))
+$branchVersionFile = Join-Path $projectRoot "BRANCH_VERSION"
+if (Test-Path $branchVersionFile) {
+  $branchSuffix = (Get-Content -Raw $branchVersionFile).Trim()
+  if ($branchSuffix -and !$Version.EndsWith($branchSuffix)) {
+    $Version = "${Version}${branchSuffix}"
+  }
+}
+
 $normalizedVersion = Normalize-AppVersion -InputVersion $Version
 $windowsVersion = Convert-To-WindowsVersion -InputVersion $normalizedVersion
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 Push-Location $scriptDir
 try {

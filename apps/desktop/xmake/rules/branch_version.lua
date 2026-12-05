@@ -62,6 +62,17 @@ rule("crossdesk.branch_version")
         if not os.isfile(destination) or io.readfile(destination) ~= output then
             os.mkdir(path.directory(destination))
             io.writefile(destination, output)
+            import("core.project.project")
+            for _, consumer in pairs(project.targets()) do
+                if consumer:kind() ~= "object" and consumer:kind() ~= "phony" then
+                    for _, dependency in ipairs(consumer:orderdeps()) do
+                        if dependency:name() == target:name() then
+                            os.tryrm(consumer:dependfile())
+                            break
+                        end
+                    end
+                end
+            end
         end
     end)
 rule_end()

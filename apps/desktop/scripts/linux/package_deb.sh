@@ -47,6 +47,13 @@ normalize_app_version() {
     fi
 }
 
+if [[ -f "${PROJECT_ROOT}/BRANCH_VERSION" ]]; then
+    BRANCH_SUFFIX="$(tr -d '[:space:]' < "${PROJECT_ROOT}/BRANCH_VERSION")"
+    if [[ -n "${BRANCH_SUFFIX}" && "${INPUT_VERSION}" != *"${BRANCH_SUFFIX}" ]]; then
+        INPUT_VERSION="${INPUT_VERSION}${BRANCH_SUFFIX}"
+    fi
+fi
+
 APP_VERSION="$(normalize_app_version "$INPUT_VERSION")"
 DEB_VERSION="${APP_VERSION#v}"
 if [[ ! "$DEB_VERSION" =~ ^[0-9][0-9A-Za-z.+:~_-]*$ ]]; then

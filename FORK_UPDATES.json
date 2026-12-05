@@ -3,6 +3,41 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.8-bom-0.6",
+      "version": "1.7.8-BOM-branch-0.6",
+      "title": "1.7.8-BOM-branch-0.6: DeskHub Method Handshake, English README Sync & Release Build",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- DeskHub Connection-Method Handshake & Deduplication: Added connection-method handshaking (LAN, VPN, IPv6, Direct, Gateway), automatic remote deduplication by machine identity, and an expandable connection-method selector on device cards.\n- English README & Repository Sync: Removed all Chinese text from README.md, synchronized README_EN.md identically with README.md, updated GitHub repository descriptions, and documented all English fork features.\n- Release Packaging: Built and published the 1.7.8-BOM-branch-0.6 macOS arm64 release installer.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.5",
+      "version": "1.7.8-BOM-branch-0.5",
+      "title": "1.7.8-BOM-branch-0.5: You/AI Terminal Handover & Fork Versioning Rules",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- You/AI Terminal Handover & Lock: Added a You/AI terminal handover toggle with a mutual-exclusion lock so user input and AI assistant commands cannot write to the SSH terminal simultaneously.\n- Fork Versioning & History Enforcement: Extended scripts/version.py with branch commands and FORK_UPDATES.json sync validation, aligned Linux/Windows/macOS packaging scripts with BRANCH_VERSION, and added AGENT.md / AGENTS.md rules requiring a build increment and history update on every change.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.4",
+      "version": "1.7.8-BOM-branch-0.4",
+      "title": "1.7.8-BOM-branch-0.4: True-Color libghostty-vt Terminal Viewport & Resize",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- True-Color Terminal Viewport: Powered the built-in SSH terminal with a true-color libghostty-vt viewport and native Ghostty cursor rendering.\n- Terminal Layout & Window Polish: Added a top-bar terminal toggle, vertical resize handle for the terminal panel, and macOS window drag refinements.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.3",
+      "version": "1.7.8-BOM-branch-0.3",
+      "title": "1.7.8-BOM-branch-0.3: AI Tool-Call Limits, DeskHub Favorites & View Modes",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- AI Max Tool Calls & Continue Prompt: Added a configurable maximum tool-calls limit for the AI assistant with an interactive continue prompt when the limit is reached.\n- DeskHub Favorites & View Modes: Added favorites pinning, retained recent connections, and Tiles/Cards/List view modes in DeskHub.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.2",
+      "version": "1.7.8-BOM-branch-0.2",
+      "title": "1.7.8-BOM-branch-0.2: Global Tooltips, DeskHub Alive Badges, libghostty-vt & Connect Card",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Global Tooltip Layer & Connect Card: Added a global tooltip overlay layer across windows, a 3-button connect card layout, and support for 6-10 character device passwords.\n- DeskHub Alive Badges & Direct Actions: Added online/alive status badges and direct quick-action controls on DeskHub device cards.\n- libghostty-vt Integration: Integrated libghostty-vt into the desktop build for native terminal emulation.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.8-bom-0.1",
       "version": "1.7.8-BOM-branch-0.1",
       "title": "1.7.8-BOM-branch-0.1: CrossDesk 1.7.8 Migration & UI/Terminal Polish",

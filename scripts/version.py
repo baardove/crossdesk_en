@@ -14,12 +14,15 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?")
+BRANCH_SUFFIX = re.compile(r"^(?P<prefix>-[A-Za-z0-9][A-Za-z0-9-]*-)(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)$")
+FORK_VERSION = re.compile(r"^(?P<base>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?P<prefix>-[A-Za-z0-9][A-Za-z0-9-]*-)(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)$")
+ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 COMPONENTS = ("desktop", "android", "ios", "harmony", "cli", "mcp", "pi")
 MOBILE = ("android", "ios", "harmony")
 CLIENTS = ("desktop", *MOBILE)
 CLIENT_GROUPS = ("client", "mobile")
 TOOLS = ("cli", "mcp")
-COMPONENT_CHOICES = (*CLIENT_GROUPS, *COMPONENTS)
+COMPONENT_CHOICES = (*CLIENT_GROUPS, *COMPONENTS, "branch")
 
 
 def validate_version(value, prerelease=False):
@@ -28,6 +31,13 @@ def validate_version(value, prerelease=False):
         raise ValueError(f"Invalid version: {value!r}; use X.Y.Z" + (" or X.Y.Z-rc.N" if prerelease else ""))
     if match[4] and any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in match[4].split(".")):
         raise ValueError(f"Invalid prerelease version: {value!r}; numeric identifiers cannot have leading zeros")
+    return match
+
+
+def validate_branch_suffix(value):
+    match = BRANCH_SUFFIX.fullmatch(value)
+    if not match:
+        raise ValueError(f"Invalid branch suffix: {value!r}; expected e.g. '-BOM-branch-0.1'")
     return match
 
 
@@ -218,6 +228,66 @@ def check_tools(snapshot):
                          f"mcp.native_version={mcp['native_version']}; use set cli X.Y.Z or set mcp X.Y.Z to synchronize them")
 
 
+def branch_state(snapshot):
+    branch_file = snapshot.root / "BRANCH_VERSION"
+    if not branch_file.exists():
+        raise ValueError("BRANCH_VERSION does not exist")
+    suffix = snapshot.read("BRANCH_VERSION").strip()
+    validate_branch_suffix(suffix)
+    desktop_version = snapshot.state("desktop")["version"]
+    return {"suffix": suffix, "full": f"{desktop_version}{suffix}"}
+
+
+def parse_fork_version_key(version):
+    match = FORK_VERSION.fullmatch(version)
+    if not match:
+        raise ValueError(f"Invalid fork version in FORK_UPDATES.json: {version!r}")
+    base_parts = tuple(int(part) for part in match.group("base").split("."))
+    return (*base_parts, int(match.group("major")), int(match.group("minor")))
+
+
+def check_fork_updates(snapshot):
+    state = branch_state(snapshot)
+    updates_file = snapshot.root / "FORK_UPDATES.json"
+    if not updates_file.exists():
+        return state
+    try:
+        data = json.loads(snapshot.read("FORK_UPDATES.json"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"FORK_UPDATES.json is invalid JSON: {error}") from error
+    updates = data.get("updates") if isinstance(data, dict) else None
+    if not isinstance(updates, list) or not updates:
+        raise ValueError("FORK_UPDATES.json must contain a non-empty 'updates' array")
+    seen_ids, seen_versions, previous_key = set(), set(), None
+    for index, entry in enumerate(updates):
+        if not isinstance(entry, dict):
+            raise ValueError(f"FORK_UPDATES.json updates[{index}] must be an object")
+        for key in ("id", "version", "title", "date", "body"):
+            value = entry.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"FORK_UPDATES.json updates[{index}].{key} must be a non-empty string")
+        if not ISO_DATE.fullmatch(entry["date"]):
+            raise ValueError(f"FORK_UPDATES.json updates[{index}].date must use YYYY-MM-DD: {entry['date']!r}")
+        if entry["id"] in seen_ids:
+            raise ValueError(f"FORK_UPDATES.json has duplicate id: {entry['id']!r}")
+        if entry["version"] in seen_versions:
+            raise ValueError(f"FORK_UPDATES.json has duplicate version: {entry['version']!r}")
+        seen_ids.add(entry["id"])
+        seen_versions.add(entry["version"])
+        version_key = parse_fork_version_key(entry["version"])
+        if previous_key is not None and version_key >= previous_key:
+            raise ValueError(
+                f"FORK_UPDATES.json updates[{index}] ({entry['version']}) must be strictly older than updates[{index - 1}] ({updates[index - 1]['version']})"
+            )
+        previous_key = version_key
+    latest_version = updates[0]["version"]
+    if latest_version != state["full"]:
+        raise ValueError(
+            f"FORK_UPDATES.json latest entry ({latest_version}) does not match current fork version ({state['full']})"
+        )
+    return state
+
+
 def update_component(snapshot, component, version, build=None):
     previous = snapshot.state(component, check=False)
     validate_version(version, component in ("cli", "mcp", "pi"))
@@ -248,9 +318,14 @@ def update(snapshot, component, version, build=None,
         builds = {"android": android_build, "ios": ios_build, "harmony": harmony_build}
         if component in MOBILE:
             builds[component] = build
+        previous_desktop = snapshot.state("desktop", check=False)["version"]
         for platform in CLIENTS:
             update_component(snapshot, platform, version, builds.get(platform))
         snapshot.state("client")
+        if version != previous_desktop and (snapshot.root / "BRANCH_VERSION").exists():
+            current_suffix = snapshot.read("BRANCH_VERSION").strip()
+            match = validate_branch_suffix(current_suffix)
+            snapshot.set("BRANCH_VERSION", f"{match.group('prefix')}0.1\n")
     else:
         if any(value is not None for value in (android_build, ios_build, harmony_build)):
             raise ValueError("Platform-specific build options are only available for client")
@@ -269,7 +344,7 @@ def parser():
     show = sub.add_parser("show", help="Show current versions")
     show.add_argument("component", nargs="?", choices=COMPONENT_CHOICES)
     show.add_argument("--json", action="store_true", help="Print machine-readable values")
-    show.add_argument("--field", choices=("version", "build", "native_version", "android_build", "ios_build", "harmony_build"), help="Print one field of one component")
+    show.add_argument("--field", choices=("version", "build", "native_version", "android_build", "ios_build", "harmony_build", "suffix", "full"), help="Print one field of one component")
     check = sub.add_parser("check", help="Validate version formats and synchronized fields")
     check.add_argument("component", nargs="?", choices=COMPONENT_CHOICES)
     for name, description in (("set", "Set an exact version"), ("bump", "Increment a version or mobile build number")):
@@ -278,7 +353,7 @@ def parser():
         if name == "set":
             command.add_argument("version")
         else:
-            command.add_argument("part", choices=("major", "minor", "patch", "build"))
+            command.add_argument("part", nargs="?", choices=("major", "minor", "patch", "build"))
         command.add_argument("--build", help="Explicit mobile build number; app version changes otherwise increment it")
         command.add_argument("--android-build", help="Android build number when setting/bumping client")
         command.add_argument("--ios-build", help="iOS build number when setting/bumping client")
@@ -291,6 +366,21 @@ def main(argv=None, root=ROOT):
     args = parser().parse_args(argv)
     snapshot = Snapshot(root)
     if args.command in ("show", "check"):
+        if args.component == "branch":
+            if args.command == "check":
+                check_fork_updates(snapshot)
+                print("Version checks passed: branch")
+            else:
+                state = branch_state(snapshot)
+                if args.field:
+                    if args.json or args.field not in state:
+                        raise ValueError("--field requires one component with that field and cannot be combined with --json")
+                    print(state[args.field])
+                elif args.json:
+                    print(json.dumps(state, indent=2))
+                else:
+                    print(f"{'branch':8} suffix={state['suffix']}  full={state['full']}")
+            return
         selected = (args.component,) if args.component else COMPONENTS
         values, errors = {}, []
         for component in selected:
@@ -308,10 +398,18 @@ def main(argv=None, root=ROOT):
                 check_tools(snapshot)
             except (ValueError, OSError) as error:
                 errors.append(str(error))
+        if not args.component and not errors and (Path(root) / "BRANCH_VERSION").exists():
+            try:
+                check_fork_updates(snapshot)
+            except (ValueError, OSError) as error:
+                errors.append(f"branch: {error}")
         if errors:
             raise ValueError("\n".join(errors))
         if args.command == "check":
-            print(f"Version checks passed: {', '.join(selected)}")
+            checked = list(selected)
+            if not args.component and (Path(root) / "BRANCH_VERSION").exists():
+                checked.append("branch")
+            print(f"Version checks passed: {', '.join(checked)}")
         elif args.field:
             if not args.component or args.json or args.field not in values[args.component]:
                 raise ValueError("--field requires one component with that field and cannot be combined with --json")
@@ -329,8 +427,32 @@ def main(argv=None, root=ROOT):
             if branch_suffix and not args.component:
                 print(f"{'branch':8} suffix={branch_suffix}")
         return
+    if args.component == "branch":
+        if any(value is not None for value in (args.build, args.android_build, args.ios_build, args.harmony_build)):
+            raise ValueError("--build options are not available for branch")
+        current = branch_state(snapshot)
+        match = validate_branch_suffix(current["suffix"])
+        prefix, major, minor = match.group("prefix"), int(match.group("major")), int(match.group("minor"))
+        if args.command == "bump":
+            part = args.part or "minor"
+            if part == "patch":
+                raise ValueError("bump branch supports 'minor' (default), 'major', or 'build'")
+            next_suffix = f"{prefix}{major + 1}.0" if part == "major" else f"{prefix}{major}.{minor + 1}"
+        else:
+            raw = args.version.strip()
+            if re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", raw):
+                next_suffix = f"{prefix}{raw}"
+            else:
+                validate_branch_suffix(raw)
+                next_suffix = raw
+        snapshot.set("BRANCH_VERSION", next_suffix + "\n")
+        snapshot.save(args.dry_run)
+        print(f"{'Preview' if args.dry_run else 'Current'} branch: " + json.dumps(branch_state(snapshot)))
+        return
     version, build = getattr(args, "version", None), args.build
     if args.command == "bump":
+        if args.part is None:
+            raise ValueError("bump requires part (major, minor, patch, or build) for non-branch components")
         if args.component in CLIENTS:
             snapshot.state("client")
         if args.component in TOOLS:
