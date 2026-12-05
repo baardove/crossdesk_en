@@ -206,6 +206,8 @@ int ConfigCenter::Load() {
   }
   enable_self_hosted_ =
       ini_->GetBoolValue(section_, "enable_self_hosted", enable_self_hosted_);
+  official_gateway_enabled_ = ini_->GetBoolValue(
+      section_, "official_gateway_enabled", official_gateway_enabled_);
 
   const char* signal_server_host_value =
       ini_->GetValue(section_, "signal_server_host", nullptr);
@@ -240,6 +242,11 @@ int ConfigCenter::Load() {
   trusted_devices_only_.store(
       ini_->GetValue(section_, "trusted_devices_only", nullptr) != nullptr &&
       ini_->GetBoolValue(section_, "trusted_devices_only", true));
+  require_host_approval_.store(
+      ini_->GetBoolValue(section_, "require_host_approval", false));
+  support_call_home_url_ = ini_->GetValue(section_, "support_call_home_url", "");
+  support_call_home_token_ =
+      ini_->GetValue(section_, "support_call_home_token", "");
   save_remote_previews_.store(
       ini_->GetBoolValue(section_, "save_remote_previews", true));
   pause_video_when_minimized_.store(
@@ -413,6 +420,49 @@ int ConfigCenter::Load() {
       }
     }
   }
+  auto activate_first_enabled_gateway = [&]() {
+    for (const auto& gw : saved_gateways_) {
+      if (!gw.enabled || gw.host.empty() || gw.port < 1 || gw.port > 65535) {
+        continue;
+      }
+      enable_self_hosted_ = true;
+      signal_server_host_ = gw.host;
+      signal_server_port_ = gw.port;
+      active_gateway_id_ = gw.id;
+      ini_->SetBoolValue(section_, "enable_self_hosted", true);
+      ini_->SetValue(section_, "signal_server_host", signal_server_host_.c_str());
+      ini_->SetLongValue(section_, "signal_server_port", signal_server_port_);
+      ini_->SetValue(section_, "active_gateway_id", active_gateway_id_.c_str());
+      persist_config_migration = true;
+      return true;
+    }
+    return false;
+  };
+  if (enable_self_hosted_) {
+    bool active_disabled = false;
+    for (const auto& gw : saved_gateways_) {
+      const bool matches = !active_gateway_id_.empty()
+                               ? (gw.id == active_gateway_id_)
+                               : (gw.host == signal_server_host_ &&
+                                  gw.port == signal_server_port_);
+      if (matches) {
+        active_disabled = !gw.enabled;
+        break;
+      }
+    }
+    if (active_disabled && !activate_first_enabled_gateway()) {
+      enable_self_hosted_ = false;
+      active_gateway_id_.clear();
+      ini_->SetBoolValue(section_, "enable_self_hosted", false);
+      ini_->SetValue(section_, "active_gateway_id", "");
+      persist_config_migration = true;
+    }
+  } else if (!official_gateway_enabled_) {
+    if (!activate_first_enabled_gateway()) {
+      enable_self_hosted_ = false;
+      active_gateway_id_.clear();
+    }
+  }
 
   if (persist_config_migration && CommitIni() < 0) {
     return -1;
@@ -487,6 +537,8 @@ int ConfigCenter::Save() {
                     turn_mode_ != TURN_MODE::DISABLED);
   ini_->SetBoolValue(section_, "enable_srtp", true);
   ini_->SetBoolValue(section_, "enable_self_hosted", enable_self_hosted_);
+  ini_->SetBoolValue(section_, "official_gateway_enabled",
+                     official_gateway_enabled_);
 
   // only save when self hosted
   if (enable_self_hosted_) {
@@ -507,6 +559,9 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "privacy_black_screen", privacy_black_screen_.load());
   ini_->SetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
   ini_->SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
+  ini_->SetBoolValue(section_, "require_host_approval", require_host_approval_.load());
+  ini_->SetValue(section_, "support_call_home_url", support_call_home_url_.c_str());
+  ini_->SetValue(section_, "support_call_home_token", support_call_home_token_.c_str());
   ini_->SetBoolValue(section_, "save_remote_previews",
                     save_remote_previews_.load());
   ini_->SetBoolValue(section_, "pause_video_when_minimized",
@@ -562,6 +617,8 @@ std::string ConfigCenter::ExportSharedHostConfig() const {
   host.SetUnicode(true);
   host.SetLongValue(section_, "shared_identity_config_version", 1);
   host.SetBoolValue(section_, "enable_self_hosted", enable_self_hosted_);
+  host.SetBoolValue(section_, "official_gateway_enabled",
+                    official_gateway_enabled_);
   host.SetValue(section_, "signal_server_host", signal_server_host_.c_str());
   host.SetLongValue(section_, "signal_server_port", signal_server_port_);
   host.SetLongValue(section_, "turn_mode", static_cast<long>(turn_mode_));
@@ -591,6 +648,8 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
   if (host.LoadData(contents.c_str(), contents.size()) < 0 ||
       host.GetLongValue(section_, "shared_identity_config_version", 0) != 1) return -1;
   const bool self_hosted = host.GetBoolValue(section_, "enable_self_hosted", false);
+  const bool official_gateway_enabled =
+      host.GetBoolValue(section_, "official_gateway_enabled", true);
   const std::string server = host.GetValue(section_, "signal_server_host", "");
   const long port = host.GetLongValue(section_, "signal_server_port", 0);
   const long turn = host.GetLongValue(section_, "turn_mode", static_cast<long>(turn_mode_));
@@ -612,6 +671,8 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
       (self_hosted && (port < 1 || port > 65535 ||
        MiniRtcParseSignalServerAddress(server.data(), server.size(), &address) != 0))) return -1;
   if (StoreValues({{"enable_self_hosted", self_hosted ? "true" : "false"},
+                   {"official_gateway_enabled",
+                    official_gateway_enabled ? "true" : "false"},
                    {"signal_server_host", server}, {"signal_server_port", std::to_string(port)},
                    {"turn_mode", std::to_string(turn)}, {"video_encode_format", std::to_string(static_cast<int>(*format))},
                    {"desktop_realtime_rate_control", realtime_rc ? "true" : "false"},
@@ -625,6 +686,7 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
     return -1;
   }
   enable_self_hosted_ = self_hosted;
+  official_gateway_enabled_ = official_gateway_enabled;
   signal_server_host_ = server;
   signal_server_port_ = static_cast<int>(port);
   turn_mode_ = static_cast<TURN_MODE>(turn);
@@ -894,6 +956,39 @@ int ConfigCenter::SetTrustedDevicesOnly(bool enabled) {
   return 0;
 }
 bool ConfigCenter::IsTrustedDevicesOnly() const { return trusted_devices_only_.load(); }
+
+int ConfigCenter::SetRequireHostApproval(bool enabled) {
+  if (StoreValues({{"require_host_approval", enabled ? "true" : "false"}}) != 0) return -1;
+  require_host_approval_.store(enabled);
+  return 0;
+}
+bool ConfigCenter::IsRequireHostApproval() const {
+  return require_host_approval_.load();
+}
+
+int ConfigCenter::SetSupportCallHomeUrl(const std::string& url) {
+  if (StoreValues({{"support_call_home_url", url}}) != 0) return -1;
+  std::lock_guard lock(file_path_mutex_);
+  support_call_home_url_ = url;
+  return 0;
+}
+
+std::string ConfigCenter::GetSupportCallHomeUrl() const {
+  std::lock_guard lock(file_path_mutex_);
+  return support_call_home_url_;
+}
+
+int ConfigCenter::SetSupportCallHomeToken(const std::string& token) {
+  if (StoreValues({{"support_call_home_token", token}}) != 0) return -1;
+  std::lock_guard lock(file_path_mutex_);
+  support_call_home_token_ = token;
+  return 0;
+}
+
+std::string ConfigCenter::GetSupportCallHomeToken() const {
+  std::lock_guard lock(file_path_mutex_);
+  return support_call_home_token_;
+}
 
 int ConfigCenter::SetLockOnDisconnect(bool enabled) {
   if (StoreValues({{"lock_on_disconnect", enabled ? "true" : "false"}}) != 0)
@@ -1287,5 +1382,25 @@ int ConfigCenter::SetActiveGatewayId(const std::string& id) {
 
 std::string ConfigCenter::GetActiveGatewayId() const {
   return active_gateway_id_;
+}
+
+int ConfigCenter::SetOfficialGatewayEnabled(bool enabled) {
+  if (StoreValues({{"official_gateway_enabled", enabled ? "true" : "false"}}) !=
+      0) {
+    return -1;
+  }
+  official_gateway_enabled_ = enabled;
+  return 0;
+}
+
+bool ConfigCenter::IsOfficialGatewayEnabled() const {
+  return official_gateway_enabled_;
+}
+
+bool ConfigCenter::HasActiveGateway() const {
+  if (enable_self_hosted_) {
+    return !signal_server_host_.empty() && signal_server_port_ > 0;
+  }
+  return official_gateway_enabled_;
 }
 }  // namespace crossdesk

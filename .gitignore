@@ -29,3 +29,6 @@ build_pkg_temp/
 build_pkg_scripts/
 CrossDesk_dmg_temp/
 logs/
+dist/
+__pycache__/
+*.pyc

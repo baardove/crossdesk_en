@@ -2,6 +2,11 @@ import SwiftUI
 
 struct AnnouncementBadge: View {
     @ObservedObject var inbox: AnnouncementInbox
+    @ObservedObject var forkUpdates: ForkUpdatesInbox
+
+    private var totalUnread: Int {
+        inbox.state.unread + forkUpdates.state.unread
+    }
 
     var body: some View {
         Image(systemName: "envelope")
@@ -10,8 +15,8 @@ struct AnnouncementBadge: View {
             .background(Color(.secondarySystemGroupedBackground),
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(alignment: .topTrailing) {
-                if inbox.state.unread > 0 {
-                    Text(inbox.state.unread > 99 ? "99+" : "\(inbox.state.unread)")
+                if totalUnread > 0 {
+                    Text(totalUnread > 99 ? "99+" : "\(totalUnread)")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 4)
@@ -22,7 +27,7 @@ struct AnnouncementBadge: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(NSLocalizedString("通知公告", comment: ""))
-            .accessibilityValue(inbox.state.unread > 0 ? String(format: NSLocalizedString("%1$@ 条未读", comment: ""), String(describing: inbox.state.unread)) : NSLocalizedString("无未读公告", comment: ""))
+            .accessibilityValue(totalUnread > 0 ? String(format: NSLocalizedString("%1$@ 条未读", comment: ""), String(describing: totalUnread)) : NSLocalizedString("无未读公告", comment: ""))
     }
 }
 
@@ -41,91 +46,179 @@ private enum AnnouncementDate {
     static func string(_ item: Announcement) -> String { formatter.string(from: item.date) }
 }
 
+private enum MessagesTab: String, CaseIterable, Identifiable {
+    case original
+    case englishFork
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .original: return NSLocalizedString("Original", comment: "")
+        case .englishFork: return NSLocalizedString("English Fork", comment: "")
+        }
+    }
+}
+
 struct AnnouncementInboxView: View {
     @ObservedObject var session: RemoteSessionModel
     @ObservedObject var inbox: AnnouncementInbox
+    @ObservedObject var forkUpdates: ForkUpdatesInbox
+    @State private var selectedTab: MessagesTab = .original
     @State private var pendingDelete: Announcement?
 
     var body: some View {
         List {
-            if inbox.state.readSaveFailed {
-                Text(NSLocalizedString("无法保存本地阅读状态，请重试。", comment: ""))
-                    .foregroundStyle(.red)
-            }
-            if inbox.state.deleteFailed {
-                Text(NSLocalizedString("无法删除这条公告，请重试。", comment: ""))
-                    .foregroundStyle(.red)
-            }
-            if inbox.state.failed && session.announcementsConnected {
-                HStack {
-                    Text(NSLocalizedString("公告加载失败，请重试。", comment: ""))
-                    Spacer()
-                    Button(NSLocalizedString("重试", comment: "")) { session.refreshAnnouncements() }
-                        .disabled(!session.announcementsConnected)
-                }
-            }
             Section {
-                ForEach(inbox.state.items) { item in
-                    NavigationLink(value: HomeDestination.announcement(
-                        AnnouncementSelection(id: item.id, revision: item.revision))) {
-                        HStack(alignment: .top, spacing: 10) {
-                            Circle()
-                                .fill(item.read ? Color.clear : Color.accentColor)
-                                .frame(width: 7, height: 7)
-                                .padding(.top, 7)
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 7) {
-                                Text(verbatim: item.title)
-                                    .fontWeight(item.read ? .regular : .semibold)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                Text(AnnouncementDate.string(item))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                Picker(NSLocalizedString("通知公告", comment: ""), selection: $selectedTab) {
+                    ForEach(MessagesTab.allCases) { tab in
+                        Text(tab.title).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
+            }
+
+            if selectedTab == .original {
+                if inbox.state.readSaveFailed {
+                    Text(NSLocalizedString("无法保存本地阅读状态，请重试。", comment: ""))
+                        .foregroundStyle(.red)
+                }
+                if inbox.state.deleteFailed {
+                    Text(NSLocalizedString("无法删除这条公告，请重试。", comment: ""))
+                        .foregroundStyle(.red)
+                }
+                if inbox.state.failed && session.announcementsConnected {
+                    HStack {
+                        Text(NSLocalizedString("公告加载失败，请重试。", comment: ""))
+                        Spacer()
+                        Button(NSLocalizedString("重试", comment: "")) { session.refreshAnnouncements() }
+                            .disabled(!session.announcementsConnected)
+                    }
+                }
+                Section {
+                    ForEach(inbox.state.items) { item in
+                        NavigationLink(value: HomeDestination.announcement(
+                            AnnouncementSelection(id: item.id, revision: item.revision))) {
+                            HStack(alignment: .top, spacing: 10) {
+                                Circle()
+                                    .fill(item.read ? Color.clear : Color.accentColor)
+                                    .frame(width: 7, height: 7)
+                                    .padding(.top, 7)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 7) {
+                                    Text(verbatim: item.title)
+                                        .fontWeight(item.read ? .regular : .semibold)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                    Text(AnnouncementDate.string(item))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
+                            .padding(.vertical, 5)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityValue(item.read ? NSLocalizedString("已读", comment: "") : NSLocalizedString("未读", comment: ""))
                         }
-                        .padding(.vertical, 5)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityValue(item.read ? NSLocalizedString("已读", comment: "") : NSLocalizedString("未读", comment: ""))
-                    }
-                    .swipeActions {
-                        Button(NSLocalizedString("删除", comment: ""), role: .destructive) { pendingDelete = item }
-                    }
-                    .contextMenu {
-                        Button(NSLocalizedString("删除公告", comment: ""), role: .destructive) { pendingDelete = item }
-                    }
-                }
-                if inbox.state.loading {
-                    HStack { Spacer(); ProgressView(NSLocalizedString("加载中…", comment: "")); Spacer() }
-                } else if inbox.state.items.count < inbox.state.total && !inbox.state.failed {
-                    Button(NSLocalizedString("加载更多", comment: "")) { inbox.loadMore() }
-                        .frame(maxWidth: .infinity)
-                        .disabled(!session.announcementsConnected)
-                        .onAppear { inbox.loadMore() }
-                } else if inbox.state.loaded && inbox.state.total == 0 &&
-                            !inbox.state.failed && session.announcementsConnected {
-                    Text(NSLocalizedString("暂无公告", comment: ""))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 120)
-                }
-            } header: {
-                HStack(spacing: 8) {
-                    Text(String(format: NSLocalizedString("共 %1$@ 条 · %2$@ 条未读", comment: ""), String(describing: inbox.state.total), String(describing: inbox.state.unread)))
-                    Spacer(minLength: 0)
-                    if inbox.state.unread > 0 {
-                        Button(action: inbox.markAllRead) {
-                            Text(NSLocalizedString("全部已读", comment: ""))
-                                .font(.subheadline.weight(.medium))
-                                .multilineTextAlignment(.trailing)
-                                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                                .contentShape(Rectangle())
+                        .swipeActions {
+                            Button(NSLocalizedString("删除", comment: ""), role: .destructive) { pendingDelete = item }
                         }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(Color.accentColor)
+                        .contextMenu {
+                            Button(NSLocalizedString("删除公告", comment: ""), role: .destructive) { pendingDelete = item }
+                        }
+                    }
+                    if inbox.state.loading {
+                        HStack { Spacer(); ProgressView(NSLocalizedString("加载中…", comment: "")); Spacer() }
+                    } else if inbox.state.items.count < inbox.state.total && !inbox.state.failed {
+                        Button(NSLocalizedString("加载更多", comment: "")) { inbox.loadMore() }
+                            .frame(maxWidth: .infinity)
+                            .disabled(!session.announcementsConnected)
+                            .onAppear { inbox.loadMore() }
+                    } else if inbox.state.loaded && inbox.state.total == 0 &&
+                                !inbox.state.failed && session.announcementsConnected {
+                        Text(NSLocalizedString("暂无公告", comment: ""))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 120)
+                    }
+                } header: {
+                    HStack(spacing: 8) {
+                        Text(String(format: NSLocalizedString("共 %1$@ 条 · %2$@ 条未读", comment: ""), String(describing: inbox.state.total), String(describing: inbox.state.unread)))
+                        Spacer(minLength: 0)
+                        if inbox.state.unread > 0 {
+                            Button(action: inbox.markAllRead) {
+                                Text(NSLocalizedString("全部已读", comment: ""))
+                                    .font(.subheadline.weight(.medium))
+                                    .multilineTextAlignment(.trailing)
+                                    .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .frame(minHeight: 44)
+                    .textCase(nil)
+                }
+            } else {
+                if forkUpdates.state.failed && session.hasNetworkConsent {
+                    HStack {
+                        Text(NSLocalizedString("公告加载失败，请重试。", comment: ""))
+                        Spacer()
+                        Button(NSLocalizedString("重试", comment: "")) { session.refreshForkUpdates() }
                     }
                 }
-                .frame(minHeight: 44)
-                .textCase(nil)
+                Section {
+                    ForEach(forkUpdates.state.items) { item in
+                        let isRead = forkUpdates.isRead(item)
+                        NavigationLink(value: HomeDestination.forkUpdate(item.id)) {
+                            HStack(alignment: .top, spacing: 10) {
+                                Circle()
+                                    .fill(isRead ? Color.clear : Color.accentColor)
+                                    .frame(width: 7, height: 7)
+                                    .padding(.top, 7)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 7) {
+                                    Text(verbatim: item.title)
+                                        .fontWeight(isRead ? .regular : .semibold)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                    Text(item.date)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 5)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityValue(isRead ? NSLocalizedString("已读", comment: "") : NSLocalizedString("未读", comment: ""))
+                        }
+                    }
+                    if forkUpdates.state.loading {
+                        HStack { Spacer(); ProgressView(NSLocalizedString("加载中…", comment: "")); Spacer() }
+                    } else if forkUpdates.state.loaded && forkUpdates.state.items.isEmpty && !forkUpdates.state.failed {
+                        Text(NSLocalizedString("暂无公告", comment: ""))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 120)
+                    }
+                } header: {
+                    HStack(spacing: 8) {
+                        Text(String(format: NSLocalizedString("共 %1$@ 条 · %2$@ 条未读", comment: ""), String(describing: forkUpdates.state.items.count), String(describing: forkUpdates.state.unread)))
+                        Spacer(minLength: 0)
+                        if forkUpdates.state.unread > 0 {
+                            Button(action: forkUpdates.markAllRead) {
+                                Text(NSLocalizedString("全部已读", comment: ""))
+                                    .font(.subheadline.weight(.medium))
+                                    .multilineTextAlignment(.trailing)
+                                    .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .frame(minHeight: 44)
+                    .textCase(nil)
+                }
             }
         }
         .readableContentWidth()
@@ -134,20 +227,38 @@ struct AnnouncementInboxView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button { session.refreshAnnouncements() } label: {
+                Button {
+                    if selectedTab == .original {
+                        session.refreshAnnouncements()
+                    } else {
+                        session.refreshForkUpdates()
+                    }
+                } label: {
                     Image(systemName: "arrow.clockwise")
                 }
                 .accessibilityLabel(NSLocalizedString("刷新公告", comment: ""))
-                .disabled(inbox.state.loading || !session.announcementsConnected)
+                .disabled(selectedTab == .original
+                          ? (inbox.state.loading || !session.announcementsConnected)
+                          : (forkUpdates.state.loading || !session.hasNetworkConsent))
             }
         }
         .refreshable {
-            session.refreshAnnouncements()
-            while inbox.state.loading && !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+            if selectedTab == .original {
+                session.refreshAnnouncements()
+                while inbox.state.loading && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            } else {
+                session.refreshForkUpdates()
+                while forkUpdates.state.loading && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
             }
         }
-        .onAppear { session.refreshAnnouncements() }
+        .onAppear {
+            session.refreshAnnouncements()
+            session.refreshForkUpdates()
+        }
         .alert(NSLocalizedString("删除公告", comment: ""), isPresented: Binding(
             get: { pendingDelete != nil },
             set: { if !$0 { pendingDelete = nil } }
@@ -159,6 +270,51 @@ struct AnnouncementInboxView: View {
             }
         } message: {
             Text(NSLocalizedString("删除这条公告？", comment: ""))
+        }
+    }
+}
+
+struct ForkUpdateDetailView: View {
+    @ObservedObject var inbox: ForkUpdatesInbox
+    let updateID: String
+    @Environment(\.openURL) private var openURL
+
+    private var item: ForkUpdateItem? {
+        inbox.state.items.first { $0.id == updateID }
+    }
+
+    var body: some View {
+        ScrollView {
+            if let item {
+                let isRead = inbox.isRead(item)
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(verbatim: item.title)
+                        .font(.title2.weight(.semibold))
+                    Text("\(item.date) · \(NSLocalizedString(isRead ? "已读" : "未读", comment: ""))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(AnnouncementText.format(item.body))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .environment(\.openURL, OpenURLAction { url in
+                            guard AnnouncementText.isWebURL(url) else { return .discarded }
+                            openURL(url)
+                            return .handled
+                        })
+                }
+                .padding(20)
+                .readableContentWidth()
+            } else {
+                Text(NSLocalizedString("这条公告已更新或删除，请返回公告列表查看。", comment: ""))
+                    .foregroundStyle(.secondary)
+                    .padding(20)
+                    .readableContentWidth()
+            }
+        }
+        .navigationTitle(NSLocalizedString("公告详情", comment: ""))
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if let item { inbox.markRead(item) }
         }
     }
 }

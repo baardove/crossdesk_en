@@ -26,21 +26,34 @@ bool SupportsServiceAutostart() {
 
 namespace {
 
-enum class StartupChange { enable, disable, migrate_at_install, migrate_in_gui };
+enum class StartupChange {
+  enable,
+  disable,
+  migrate_at_install,
+  migrate_in_gui,
+  service_mode_enable,
+  service_mode_disable
+};
 
-bool ApplyServiceAutostart(StartupChange change, std::string& error) {
+bool ApplyServiceAutostart(StartupChange change,
+                           std::optional<bool> start_gui_on_login,
+                           std::string& error) {
   error.clear();
   const bool migrate = change == StartupChange::migrate_at_install ||
                        change == StartupChange::migrate_in_gui;
+  const bool is_enable = change == StartupChange::enable ||
+                         change == StartupChange::service_mode_enable;
+  const bool is_disable = change == StartupChange::disable ||
+                          change == StartupChange::service_mode_disable;
   if (!SupportsServiceAutostart()) {
     if (migrate) return true;
-    if (change == StartupChange::enable) {
-      error = "Unattended startup requires the installed Release build";
+    if (is_enable) {
+      error = "Unattended Service Mode requires the installed Release build";
       return false;
     }
   }
   if (!IsAdministratorProcess()) {
-    error = "Administrator privileges are required to configure boot startup";
+    error = "Administrator privileges are required to configure Service Mode";
     return false;
   }
   // GUI and CLI use the same operation and command lease. No second GUI
@@ -51,12 +64,15 @@ bool ApplyServiceAutostart(StartupChange change, std::string& error) {
     if (error.empty()) error = "Another service configuration is in progress";
     return false;
   }
-  if (change == StartupChange::disable) {
+  if (is_disable) {
     // Disarm the host without stopping the lock-screen service used by GUI
     // sessions. A missing service/binary must not prevent disabling startup.
-    if (SetUnattendedEnabled(false) && SetCrossDeskServiceAutoStart(false) &&
-        platform::RemoveInstalledAutostart("CrossDesk")) return true;
-    error = "Could not disable unattended startup";
+    bool ok = SetUnattendedEnabled(false) && SetCrossDeskServiceAutoStart(false);
+    if (ok && (change == StartupChange::disable || start_gui_on_login == false)) {
+      ok = platform::RemoveInstalledAutostart("CrossDesk");
+    }
+    if (ok) return true;
+    error = "Could not disable background Service Mode";
     return false;
   }
 
@@ -118,7 +134,7 @@ bool ApplyServiceAutostart(StartupChange change, std::string& error) {
   if (change != StartupChange::migrate_in_gui && !SharedHostIdentity::GuiPresent() &&
       bootstrap_client.TryAcquire(platform::InstanceRole::kClient, error) !=
           platform::InstanceResult::kAcquired) {
-    error = "Enable boot startup from the running GUI settings, or close the GUI first";
+    error = "Enable Service Mode from the running GUI settings, or close the GUI first";
     return false;
   }
   DWORD start_type = SERVICE_DEMAND_START;
@@ -139,29 +155,92 @@ bool ApplyServiceAutostart(StartupChange change, std::string& error) {
     return false;
   }
   ResolveVirtualDisplayMode();  // Persist the console mode while enabling boot startup.
+  const bool update_gui_autostart =
+      change == StartupChange::enable || start_gui_on_login.has_value();
+  const bool desired_gui_autostart =
+      change == StartupChange::enable || start_gui_on_login.value_or(false);
+  const auto sync_gui_autostart = [&]() -> bool {
+    if (!update_gui_autostart) return true;
+    return desired_gui_autostart
+        ? platform::EnableAutostart("CrossDesk", executable)
+        : platform::RemoveInstalledAutostart("CrossDesk");
+  };
   if (SetUnattendedEnabled(true) &&
       ((current && start_type == SERVICE_AUTO_START) || InstallCrossDeskService(service.wstring())) &&
       StartCrossDeskService() &&
-      (migrate || platform::EnableAutostart("CrossDesk", executable))) return true;
+      (migrate || sync_gui_autostart())) return true;
 
   const bool restored_flag = SetUnattendedEnabled(previous);
   const bool restored_start = SetCrossDeskServiceAutoStart(start_type == SERVICE_AUTO_START);
   if (!restored_flag || !restored_start)
     LOG_ERROR("Could not restore the previous unattended startup configuration");
-  error = "Could not enable persistent host startup and the user-session GUI";
+  error = "Could not enable background Service Mode";
   return false;
 }
 
 }  // namespace
 
 bool SetServiceAutostart(bool enabled, std::string& error) {
-  return ApplyServiceAutostart(enabled ? StartupChange::enable : StartupChange::disable, error);
+  return ApplyServiceAutostart(enabled ? StartupChange::enable : StartupChange::disable,
+                               std::nullopt, error);
+}
+
+bool SetWindowsServiceMode(bool enabled, std::optional<bool> start_gui_on_login,
+                           std::string& error) {
+  return ApplyServiceAutostart(
+      enabled ? StartupChange::service_mode_enable : StartupChange::service_mode_disable,
+      start_gui_on_login, error);
+}
+
+bool RepairWindowsServiceMode(std::string& error) {
+  error.clear();
+  if (!SupportsServiceAutostart()) {
+    error = "Repairing the service requires the installed Release build";
+    return false;
+  }
+  if (!IsAdministratorProcess()) {
+    error = "Administrator privileges are required to repair the service";
+    return false;
+  }
+  platform::SingleInstanceGuard command;
+  if (command.TryAcquire(platform::InstanceRole::kServiceCli, error) !=
+      platform::InstanceResult::kAcquired) {
+    if (error.empty()) error = "Another service configuration is in progress";
+    return false;
+  }
+  const auto service = platform::SiblingExecutablePath(L"crossdesk_service.exe");
+  if (service.empty() || !RepairCrossDeskService(service.wstring())) {
+    error = "Failed to repair CrossDesk Service. Check that service files exist.";
+    return false;
+  }
+  return true;
+}
+
+bool UninstallWindowsServiceMode(std::string& error) {
+  error.clear();
+  if (!IsAdministratorProcess()) {
+    error = "Administrator privileges are required to uninstall the service";
+    return false;
+  }
+  platform::SingleInstanceGuard command;
+  if (command.TryAcquire(platform::InstanceRole::kServiceCli, error) !=
+      platform::InstanceResult::kAcquired) {
+    if (error.empty()) error = "Another service configuration is in progress";
+    return false;
+  }
+  if (!SetUnattendedEnabled(false) || !StopCrossDeskService(20000) ||
+      !UninstallCrossDeskService()) {
+    error = "Could not stop or remove CrossDesk Service";
+    return false;
+  }
+  return true;
 }
 
 bool MigrateServiceAutostart(bool running_gui) {
   std::string error;
   if (ApplyServiceAutostart(running_gui ? StartupChange::migrate_in_gui
-                                       : StartupChange::migrate_at_install, error)) return true;
+                                       : StartupChange::migrate_at_install,
+                            std::nullopt, error)) return true;
   LOG_WARN("Could not migrate the previous autostart setting: {}", error);
   return false;
 }

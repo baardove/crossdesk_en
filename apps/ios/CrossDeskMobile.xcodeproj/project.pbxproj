@@ -32,6 +32,8 @@
 		10000000000000000000001A /* AnnouncementText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000001A /* AnnouncementText.swift */; };
 		10000000000000000000001B /* AnnouncementInboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000001B /* AnnouncementInboxView.swift */; };
 		10000000000000000000001C /* AppUpdateChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000001C /* AppUpdateChecker.swift */; };
+		100000000000000000000035 /* GatewayConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000035 /* GatewayConfiguration.swift */; };
+		100000000000000000000036 /* ForkUpdatesInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000036 /* ForkUpdatesInbox.swift */; };
 		10000000000000000000001D /* RemoteMouseInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000001D /* RemoteMouseInput.swift */; };
 		100000000000000000000034 /* RemotePhysicalKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000034 /* RemotePhysicalKeyboard.swift */; };
 		10000000000000000000001E /* VirtualMouseBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000001E /* VirtualMouseBar.swift */; };
@@ -100,6 +102,8 @@
 		20000000000000000000001A /* AnnouncementText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnouncementText.swift; sourceTree = "<group>"; };
 		20000000000000000000001B /* AnnouncementInboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnouncementInboxView.swift; sourceTree = "<group>"; };
 		20000000000000000000001C /* AppUpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdateChecker.swift; sourceTree = "<group>"; };
+		200000000000000000000035 /* GatewayConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GatewayConfiguration.swift; sourceTree = "<group>"; };
+		200000000000000000000036 /* ForkUpdatesInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForkUpdatesInbox.swift; sourceTree = "<group>"; };
 		20000000000000000000001D /* RemoteMouseInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteMouseInput.swift; sourceTree = "<group>"; };
 		200000000000000000000034 /* RemotePhysicalKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemotePhysicalKeyboard.swift; sourceTree = "<group>"; };
 		20000000000000000000001E /* VirtualMouseBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualMouseBar.swift; sourceTree = "<group>"; };
@@ -155,6 +159,8 @@
 				200000000000000000000012 /* PrivacyPreferences.swift */,
 				200000000000000000000002 /* RemoteSessionModel.swift */,
 				200000000000000000000019 /* AnnouncementInbox.swift */,
+				200000000000000000000036 /* ForkUpdatesInbox.swift */,
+				200000000000000000000035 /* GatewayConfiguration.swift */,
 				20000000000000000000001A /* AnnouncementText.swift */,
 				20000000000000000000001B /* AnnouncementInboxView.swift */,
 				20000000000000000000001C /* AppUpdateChecker.swift */,
@@ -368,6 +374,8 @@
 				100000000000000000000001 /* CrossDeskMobileApp.swift in Sources */,
 				100000000000000000000002 /* RemoteSessionModel.swift in Sources */,
 				100000000000000000000019 /* AnnouncementInbox.swift in Sources */,
+				100000000000000000000036 /* ForkUpdatesInbox.swift in Sources */,
+				100000000000000000000035 /* GatewayConfiguration.swift in Sources */,
 				10000000000000000000001A /* AnnouncementText.swift in Sources */,
 				10000000000000000000001B /* AnnouncementInboxView.swift in Sources */,
 				10000000000000000000001C /* AppUpdateChecker.swift in Sources */,
@@ -546,7 +554,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				ENABLE_BITCODE = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -598,7 +606,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				ENABLE_BITCODE = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				FRAMEWORK_SEARCH_PATHS = (

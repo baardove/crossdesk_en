@@ -62,9 +62,11 @@ int GuiApplication::RunUnattended(void* stop_event, void* heartbeat) {
     HandleCredentialRecovery();
     TickLocalHost();
     const auto now = GetTickCount64();
-    if (!peer_ && now >= next_peer_attempt) {
+    if (!peer_ && config_center_->HasActiveGateway() && now >= next_peer_attempt) {
       next_peer_attempt = now + 3000;
       if (CreateConnectionPeer() != 0) CloseConnectionPeer();
+    } else if (peer_ && !config_center_->HasActiveGateway()) {
+      CloseConnectionPeer();
     }
     TickControllerTrust();
     // The GUI owns presence/announcement subscriptions on this transport.

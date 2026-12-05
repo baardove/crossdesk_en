@@ -27,6 +27,10 @@ struct RecentConnection: Codable, Identifiable, Equatable {
     var fingerprint: String?
     var usesLegacyPassword: Bool?
     var platform: RemoteHostPlatform
+    var gatewayID: String?
+    var gatewayName: String?
+    var gatewayHost: String?
+    var gatewayPort: Int?
 
     var id: String { remoteID }
     var boundFingerprint: String? {
@@ -53,6 +57,7 @@ struct RecentConnection: Codable, Identifiable, Equatable {
         case hostName = "displayName"
         case credentialRef, fingerprint
         case remoteID, alias, groups, lastConnectedAt, remembersPassword, thumbnailFileName, platform, usesLegacyPassword
+        case gatewayID, gatewayName, gatewayHost, gatewayPort
     }
 
     init(from decoder: Decoder) throws {
@@ -69,6 +74,10 @@ struct RecentConnection: Codable, Identifiable, Equatable {
         usesLegacyPassword = try values.decodeIfPresent(Bool.self, forKey: .usesLegacyPassword)
         // Adding platform metadata must not discard records saved by older apps.
         platform = (try? values.decode(RemoteHostPlatform.self, forKey: .platform)) ?? .unknown
+        gatewayID = try values.decodeIfPresent(String.self, forKey: .gatewayID)
+        gatewayName = try values.decodeIfPresent(String.self, forKey: .gatewayName)
+        gatewayHost = try values.decodeIfPresent(String.self, forKey: .gatewayHost)
+        gatewayPort = try values.decodeIfPresent(Int.self, forKey: .gatewayPort)
     }
 
     mutating func updateHostInfo(name: String, platform: RemoteHostPlatform) {

@@ -419,6 +419,7 @@ jobs:
     env:
       VERSION_NUM: ${{ needs.prepare-version.outputs.version }}
       XMAKE_GLOBALDIR: D:\xmake_global
+      CROSSDESK_NO_BRANCH_BUMP: "1"
     steps:
       - name: Cache xmake dependencies
         uses: actions/cache@v5

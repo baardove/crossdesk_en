@@ -111,6 +111,10 @@ struct RTCState {
   uint64_t pending_controller_generation = 0;
   std::string pending_password, expected_host_key;
   bool using_saved_password = false;
+  bool awaiting_handshake = false;
+  bool pending_probe = false;
+  int negotiated_control_protocol = 0;
+  int negotiated_host_approval_protocol = 0;
   std::string transmission_id;
   std::string log_path;
   std::unordered_map<uint32_t, IncomingFile> incoming_files;
@@ -942,11 +946,40 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     self->_state->pending_password = password_value;
     self->_state->expected_host_key = expectedKey.UTF8String ?: "";
     self->_state->using_saved_password = saved;
+    const bool direct = identifier.find(':') != std::string::npos;
+    self->_state->awaiting_handshake = !direct && password_value.empty();
+    self->_state->pending_probe = false;
     [self destroyControllerPeer];
-    if (identifier.find(':') != std::string::npos ||
+    if (direct ||
         (self->_state->identity_ready && !self->_state->identity_base.empty())) {
       [self createControllerPeer];
     }
+  });
+}
+
+- (void)probeDirectEndpoint:(NSString *)endpoint
+                expectedKey:(NSString *)expectedKey {
+  NSString *cleanEndpoint = [endpoint
+      stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  const char *endpoint_c_string = cleanEndpoint.UTF8String;
+  const std::string target = endpoint_c_string ? endpoint_c_string : "";
+  if (target.empty() || target.find(':') == std::string::npos) return;
+
+  const uint64_t generation = _controllerGenerationCounter.fetch_add(1) + 1;
+  _activeControllerGeneration.store(0);
+  NSString *expected = [expectedKey copy];
+  dispatch_async(_rtcQueue, ^{
+    if (generation != self->_controllerGenerationCounter.load()) return;
+    self->_state->pending_remote_id = target;
+    self->_state->preferred_display_resolutions.clear();
+    self->_state->pending_controller_generation = generation;
+    self->_state->pending_password.clear();
+    self->_state->expected_host_key = expected.UTF8String ?: "";
+    self->_state->using_saved_password = false;
+    self->_state->awaiting_handshake = false;
+    self->_state->pending_probe = true;
+    [self destroyControllerPeer];
+    [self createControllerPeer];
   });
 }
 
@@ -1344,6 +1377,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 
 - (void)createControllerPeer {
   const bool direct = _state->pending_remote_id.find(':') != std::string::npos;
+  const bool probe = _state->pending_probe;
   if (_state->controller_peer || _state->pending_remote_id.empty() ||
       (!direct && _state->identity_base.empty())) {
     return;
@@ -1358,9 +1392,25 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   _state->controller_peer = MiniRtcCreatePeer(&params);
   if (!_state->controller_peer) {
     _activeControllerGeneration.store(0);
-    [self handleConnectionState:CrossDeskConnectionStateFailed
-                        remoteID:_state->pending_remote_id
-                      generation:generation];
+    if (probe) {
+      NSString *remote = [NSString stringWithUTF8String:_state->pending_remote_id.c_str()];
+      _state->pending_probe = false;
+      DispatchMain(^{
+        if (![self isControllerGenerationCurrent:generation]) return;
+        id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(rtcBridge:didCompleteHandshakeProbeForRemoteID:success:status:detail:)]) {
+          [delegate rtcBridge:self
+              didCompleteHandshakeProbeForRemoteID:remote ?: @""
+                                           success:NO
+                                            status:CrossDeskConnectionStateFailed
+                                            detail:@""];
+        }
+      });
+    } else {
+      [self handleConnectionState:CrossDeskConnectionStateFailed
+                          remoteID:_state->pending_remote_id
+                        generation:generation];
+    }
     return;
   }
 
@@ -1374,6 +1424,42 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   MiniRtcAddDataStream(_state->controller_peer, kFileStream, true);
   MiniRtcAddDataStream(_state->controller_peer, kFileFeedbackStream, true);
   MiniRtcAddDataStream(_state->controller_peer, kClipboardStream, true);
+
+  if (direct && probe) {
+    __weak CrossDeskRTCBridge *owner = self;
+    const auto endpoint = _state->pending_remote_id;
+    dispatch_queue_t queue = _rtcQueue;
+    auto notify = [owner, queue, endpoint, generation](bool success,
+                                                       MiniRtcConnectionStatus status,
+                                                       const std::string &detail) {
+      NSString *info = [NSString stringWithUTF8String:detail.c_str()] ?: @"";
+      NSString *remote = [NSString stringWithUTF8String:endpoint.c_str()] ?: @"";
+      dispatch_async(queue, ^{
+        CrossDeskRTCBridge *strongOwner = owner;
+        if (!strongOwner || ![strongOwner isControllerGenerationActive:generation]) return;
+        strongOwner->_state->pending_probe = false;
+        strongOwner->_state->pending_remote_id.clear();
+        [strongOwner destroyControllerPeer];
+        DispatchMain(^{
+          if (![strongOwner isControllerGenerationCurrent:generation]) return;
+          id<CrossDeskRTCBridgeDelegate> delegate = strongOwner.delegate;
+          if ([delegate respondsToSelector:@selector(rtcBridge:didCompleteHandshakeProbeForRemoteID:success:status:detail:)]) {
+            [delegate rtcBridge:strongOwner
+                didCompleteHandshakeProbeForRemoteID:remote
+                                             success:success
+                                              status:static_cast<CrossDeskConnectionState>(status)
+                                              detail:info];
+          }
+        });
+      });
+    };
+    if (!_state->trust ||
+        !_state->direct.Probe(_state->controller_peer, endpoint,
+                              _state->expected_host_key, notify)) {
+      notify(false, MiniRtcConnectionFailed, {});
+    }
+    return;
+  }
 
   if (direct) {
     __weak CrossDeskRTCBridge *owner = self;
@@ -1428,6 +1514,8 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 - (void)destroyControllerPeer {
   _state->GameEvent(crossdesk::mobile_controller::GameControl::reset);
   _state->game_pointer = {};
+  _state->negotiated_control_protocol = 0;
+  _state->negotiated_host_approval_protocol = 0;
   _activeControllerGeneration.store(0);
   if (_state->controller_peer) {
     _state->direct.Stop();
@@ -1553,8 +1641,46 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     NSString *remote = object[@"transmission_id"];
     NSString *status = nil;
     if ([type isEqualToString:@"join_delivery"]) status = object[@"status"];
-    if ([type isEqualToString:@"user_join_transmission"] &&
-        [object[@"error_code"] isEqual:@"REMOTE_UNRESPONSIVE"]) status = @"unresponsive";
+    if ([type isEqualToString:@"user_join_transmission"]) {
+      if ([object[@"error_code"] isEqual:@"REMOTE_UNRESPONSIVE"]) {
+        status = @"unresponsive";
+      } else {
+        const auto failure = MiniRtcParseJoinFailure(message, size);
+        if (failure.kind == MiniRtcJoinFailureKind::PasswordRequired ||
+            failure.kind == MiniRtcJoinFailureKind::AuthenticationFailed ||
+            failure.kind == MiniRtcJoinFailureKind::Throttled) {
+          NSString *remoteCopy = [remote isKindOfClass:NSString.class] ? [remote copy] : @"";
+          const auto kind = failure.kind;
+          const NSInteger retryAfter = failure.retry_after;
+          dispatch_async(_rtcQueue, ^{
+            if (![self isControllerGenerationActive:generation]) return;
+            const bool wasHandshake = self->_state->awaiting_handshake;
+            if (!wasHandshake && kind == MiniRtcJoinFailureKind::AuthenticationFailed &&
+                retryAfter <= 0) {
+              // Let MiniRTC's IncorrectPassword connection status handle wrong user-entered passwords.
+              return;
+            }
+            self->_state->awaiting_handshake = false;
+            self->_state->pending_remote_id.clear();
+            self->_state->pending_password.clear();
+            self->_controllerGenerationCounter.fetch_add(1);
+            [self destroyControllerPeer];
+            const BOOL incorrect = !wasHandshake &&
+                kind == MiniRtcJoinFailureKind::AuthenticationFailed;
+            DispatchMain(^{
+              id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+              if ([delegate respondsToSelector:@selector(rtcBridge:didRequirePasswordForRemoteID:incorrectPassword:retryAfter:)]) {
+                [delegate rtcBridge:self
+                    didRequirePasswordForRemoteID:remoteCopy
+                                incorrectPassword:incorrect
+                                       retryAfter:retryAfter];
+              }
+            });
+          });
+          return;
+        }
+      }
+    }
     if ([remote isKindOfClass:NSString.class] && [status isKindOfClass:NSString.class]) {
       DispatchMain(^{
         if ([self isControllerGenerationActive:generation] &&
@@ -1691,6 +1817,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       action.i.platform = crossdesk::HostPlatform::IOS;
       action.i.supports_privacy_screen = true;
       action.i.supports_video_codec_status = true;
+      action.i.protocol_version = 1;
       CopyCString(action.i.host_name, sizeof(action.i.host_name),
                   controller_name);
       action.i.host_name_size = std::strlen(action.i.host_name);
@@ -1986,6 +2113,46 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       });
       return;
     }
+    NSData *controlData = [NSData dataWithBytes:data length:size];
+    NSDictionary *controlJSON = nil;
+    if (size > 0 && data[0] == '{') {
+      id parsed = [NSJSONSerialization JSONObjectWithData:controlData options:0 error:nil];
+      if ([parsed isKindOfClass:NSDictionary.class]) {
+        controlJSON = static_cast<NSDictionary *>(parsed);
+      }
+    }
+    NSString *controlType = [controlJSON[@"type"] isKindOfClass:NSString.class]
+        ? controlJSON[@"type"] : nil;
+    if ([controlType isEqualToString:@"host_approval_pending"] ||
+        [controlType isEqualToString:@"host_approval_accepted"] ||
+        [controlType isEqualToString:@"host_approval_rejected"]) {
+      NSNumber *versionNumber = controlJSON[@"version"];
+      if (versionNumber && (![versionNumber isKindOfClass:NSNumber.class] ||
+                            versionNumber.integerValue != 1)) {
+        return;
+      }
+      CrossDeskHostApprovalState approvalState = CrossDeskHostApprovalPending;
+      if ([controlType isEqualToString:@"host_approval_accepted"]) {
+        approvalState = CrossDeskHostApprovalAccepted;
+      } else if ([controlType isEqualToString:@"host_approval_rejected"]) {
+        approvalState = CrossDeskHostApprovalRejected;
+      }
+      NSString *reason = [controlJSON[@"reason"] isKindOfClass:NSString.class]
+          ? controlJSON[@"reason"] : @"";
+      NSInteger timeoutSec = [controlJSON[@"timeout_sec"] isKindOfClass:NSNumber.class]
+          ? [controlJSON[@"timeout_sec"] integerValue] : 60;
+      DispatchMain(^{
+        if (![self isControllerGenerationActive:generation]) return;
+        id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(rtcBridge:didUpdateHostApproval:reason:timeoutSeconds:)]) {
+          [delegate rtcBridge:self
+              didUpdateHostApproval:approvalState
+                             reason:reason
+                     timeoutSeconds:timeoutSec];
+        }
+      });
+      return;
+    }
     RemoteAction action{};
     if (!action.from_json(std::string(data, size))) return;
     if (action.type == ControlType::video_codec_status) {
@@ -2043,9 +2210,27 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     const BOOL supports_text_input = action.i.supports_text_input;
     const BOOL supports_touch = action.i.supports_native_touch;
     const BOOL supports_relative_mouse = action.i.supports_relative_mouse;
+    int remoteControlProto = action.i.protocol_version > 0 ? action.i.protocol_version : 0;
+    int remoteApprovalProto = 0;
+    if (controlJSON) {
+      NSDictionary *pv = [controlJSON[@"protocol_versions"] isKindOfClass:NSDictionary.class]
+          ? controlJSON[@"protocol_versions"] : nil;
+      if ([pv[@"control"] isKindOfClass:NSNumber.class]) {
+        const NSInteger v = [pv[@"control"] integerValue];
+        if (v > 0) remoteControlProto = static_cast<int>(v);
+      }
+      if ([pv[@"host_approval"] isKindOfClass:NSNumber.class]) {
+        const NSInteger v = [pv[@"host_approval"] integerValue];
+        if (v > 0) remoteApprovalProto = static_cast<int>(v);
+      }
+    }
+    const int negotiatedControl = std::min(1, remoteControlProto);
+    const int negotiatedApproval = std::min(1, remoteApprovalProto);
     dispatch_async(_rtcQueue, ^{
       if (![self isControllerGenerationActive:generation]) return;
       self->_state->game_pointer.relative = supports_relative_mouse;
+      self->_state->negotiated_control_protocol = negotiatedControl;
+      self->_state->negotiated_host_approval_protocol = negotiatedApproval;
     });
     NSString *platform = [NSString stringWithUTF8String:
         crossdesk::HostPlatformName(action.i.platform)];

@@ -1,6 +1,7 @@
 #include "runtime/peer_event_handler.h"
 
 #include <remote_action.h>
+#include <protocol_version.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -289,14 +290,35 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
       SendClientInfo(props->peer_, client_id);
     } else if (MiniRtcSignalStatus::MiniRtcSignalFailed == status) {
       props->signal_connected_ = false;
+      if (!props->connection_established_ &&
+          props->connection_status_.load() ==
+              MiniRtcConnectionStatus::MiniRtcConnectionConnecting) {
+        props->connection_status_.store(
+            MiniRtcConnectionStatus::MiniRtcConnectionFailed);
+        props->connection_auth_.Complete();
+      }
     } else if (MiniRtcSignalStatus::MiniRtcSignalClosed == status) {
       props->signal_connected_ = false;
     } else if (MiniRtcSignalStatus::MiniRtcSignalReconnecting == status) {
       props->signal_connected_ = false;
     } else if (MiniRtcSignalStatus::MiniRtcSignalServerClosed == status) {
       props->signal_connected_ = false;
+      if (!props->connection_established_ &&
+          props->connection_status_.load() ==
+              MiniRtcConnectionStatus::MiniRtcConnectionConnecting) {
+        props->connection_status_.store(
+            MiniRtcConnectionStatus::MiniRtcConnectionFailed);
+        props->connection_auth_.Complete();
+      }
     } else if (MiniRtcSignalStatus::MiniRtcSignalTlsCertError == status) {
       props->signal_connected_ = false;
+      if (!props->connection_established_ &&
+          props->connection_status_.load() ==
+              MiniRtcConnectionStatus::MiniRtcConnectionConnecting) {
+        props->connection_status_.store(
+            MiniRtcConnectionStatus::MiniRtcConnectionFailed);
+        props->connection_auth_.Complete();
+      }
     }
   }
 }
@@ -676,6 +698,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.supports_file_clipboard = UserSessionFeaturesAvailable();
   action.i.file_clipboard_version = action.i.supports_file_clipboard ? 2 : 0;
 #endif
+  action.i.protocol_version = protocol::kControlProtocolVersion;
   for (std::size_t i = 0; i < action.i.display_num; ++i)
     LOG_INFO("Local display [{}:{}]", i + 1, action.i.display_list[i]);
   auto message = action.to_json();
@@ -684,6 +707,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // Older desktop builds advertise native directory RPC, but their Web
   // control router cannot carry it. Negotiate the Web route independently.
   information["host_info"]["supports_web_file_browser"] = UserSessionFeaturesAvailable();
+  information["protocol_versions"] = protocol::BuildProtocolVersionsJson();
   if (advertise_trust) information["device_trust_version"] = 1;
 
   // Advertise all available connection methods and this host's preferred
@@ -734,7 +758,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
                               {"priority", m.priority}});
     }
     information["connection_handshake"] = {
-        {"version", 1},
+        {"version", protocol::kConnectionHandshakeVersion},
         {"machine_id", machine_id},
         {"gateway_id",
          gallery::Workspace::ValidId(gateway_id) ? gateway_id : ""},

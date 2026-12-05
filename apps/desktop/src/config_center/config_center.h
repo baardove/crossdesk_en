@@ -115,6 +115,9 @@ class ConfigCenter {
 #endif
   int SetLockOnDisconnect(bool enabled);
   int SetTrustedDevicesOnly(bool enabled);
+  int SetRequireHostApproval(bool enabled);
+  int SetSupportCallHomeUrl(const std::string& url);
+  int SetSupportCallHomeToken(const std::string& token);
   int SetSaveRemotePreviews(bool enabled);
   int SetPauseVideoWhenMinimized(bool enabled);
   int SetInputSensitivity(const std::string& device, int mouse_percent, int wheel_percent);
@@ -133,6 +136,7 @@ class ConfigCenter {
   int SetAiLlmConfig(const AiLlmConfig& config);
   int SetSavedGateways(const std::vector<SavedGateway>& gateways);
   int SetActiveGatewayId(const std::string& id);
+  int SetOfficialGatewayEnabled(bool enabled);
 
   // read config
 
@@ -164,6 +168,9 @@ class ConfigCenter {
   bool IsPrivacyBlackScreen() const { return privacy_black_screen_.load(); }
   bool IsLockOnDisconnect() const;
   bool IsTrustedDevicesOnly() const;
+  bool IsRequireHostApproval() const;
+  std::string GetSupportCallHomeUrl() const;
+  std::string GetSupportCallHomeToken() const;
   bool IsSaveRemotePreviews() const;
   bool IsPauseVideoWhenMinimized() const;
   int GetMouseSensitivityPercent() const { return mouse_sensitivity_percent_.load(); }
@@ -183,6 +190,8 @@ class ConfigCenter {
   AiLlmConfig GetAiLlmConfig() const;
   std::vector<SavedGateway> GetSavedGateways() const;
   std::string GetActiveGatewayId() const;
+  bool IsOfficialGatewayEnabled() const;
+  bool HasActiveGateway() const;
 
   int Load();
   int Save();
@@ -226,6 +235,9 @@ class ConfigCenter {
 #endif
   std::atomic<bool> lock_on_disconnect_{false};
   std::atomic<bool> trusted_devices_only_{false};
+  std::atomic<bool> require_host_approval_{false};
+  std::string support_call_home_url_;
+  std::string support_call_home_token_;
   std::atomic<bool> save_remote_previews_{true};
   std::atomic<bool> pause_video_when_minimized_{true};
   std::atomic<int> mouse_sensitivity_percent_{100};
@@ -245,6 +257,7 @@ class ConfigCenter {
   AiLlmConfig ai_llm_config_;
   std::vector<SavedGateway> saved_gateways_;
   std::string active_gateway_id_;
+  bool official_gateway_enabled_ = true;
 };
 }  // namespace crossdesk
 #endif

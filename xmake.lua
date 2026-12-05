@@ -74,7 +74,8 @@ if is_plat("iphoneos") then
         add_mobile_direct_connection(source_dir)
         set_kind("static")
         add_packages("nlohmann_json", "openssl3")
-        add_includedirs(path.join(source_dir, "libs/controller/include"))
+        add_includedirs(path.join(source_dir, "libs/controller/include"),
+            path.join(source_dir, "libs/wire/include"))
         add_files(path.join(source_dir, "libs/controller/src/mobile_device_trust.cpp"))
         add_files(path.join(source_dir, "libs/controller/src/mobile_game_layout.cpp"))
     target_end()
@@ -103,6 +104,14 @@ if os.isdir(path.join(wire_dir, "tests")) then
         add_deps("crossdesk_wire")
         add_files(path.join(wire_dir,
             "tests/keyboard_state_wire_test.cpp"))
+    target_end()
+
+    target("protocol_version_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("crossdesk_wire")
+        add_files(path.join(wire_dir,
+            "tests/protocol_version_test.cpp"))
     target_end()
 end
 

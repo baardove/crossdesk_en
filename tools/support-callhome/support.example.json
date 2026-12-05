@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "lock_gateway": true,
+  "require_host_approval": true,
+  "title": "Acme IT Quick Support",
+  "subtitle": "Share this session with your support technician",
+  "gateway_host": "crossdesk.example.com",
+  "gateway_port": 9099,
+  "self_hosted": true,
+  "call_home_url": "https://support-queue.example.com",
+  "call_home_token": "replace-with-shared-bearer-token",
+  "default_note": "",
+  "call_home_interval_sec": 10
+}

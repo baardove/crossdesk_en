@@ -1,10 +1,10 @@
 # CrossDesk Mobile (native iOS)
 
-[App Store](https://apps.apple.com/app/id6828859211) · [User guide](../../docs/USER_GUIDE_EN.md#ios) · [Build and signing](#build) · [Licenses](#third-party-licenses)
+[App Store](https://apps.apple.com/app/id6828859211) · [Fork Releases](https://github.com/baardove/crossdesk_en/releases) · [User guide](../../docs/USER_GUIDE_EN.md#ios) · [Build and signing](#build) · [Licenses](#third-party-licenses)
 
-The native iPhone and iPad app controls remote computers. Install from the App Store or build and sign a copy with the steps below.
+The native iPhone and iPad app controls remote computers. This is part of the **CrossDesk English Fork** (`baardove/crossdesk_en`), built on upstream [CrossDesk](https://github.com/kunkundi/crossdesk) and [MiniRTC](https://github.com/kunkundi/minirtc). Install from the App Store or build and sign a copy with the steps below.
 
-On the home screen, enter the computer’s nine-digit device ID and connection password. For a reachable LAN host, paste the address shown in its direct IP mode and use its separate direct IP password. Allow Local Network access when prompted. During a session, choose **Native touch** in the floating menu to send finger gestures to a host that supports touch input. See [direct IP connections](../../docs/USER_GUIDE_EN.md#lan-direct) and [mobile input modes](../../docs/USER_GUIDE_EN.md#mobile-input).
+On the home screen, enter the computer’s nine-digit device ID and tap **Connect** (or paste the address shown by a reachable LAN host in direct IP mode). Connections verify reachability and complete the initial signaling/TLS handshake before prompting for a password. Direct IP supports 6–10 character ASCII alphanumeric passwords. Allow Local Network access when prompted. During a session, choose **Native touch** in the floating menu to send finger gestures to a host that supports touch input. See [direct IP connections](../../docs/USER_GUIDE_EN.md#lan-direct) and [mobile input modes](../../docs/USER_GUIDE_EN.md#mobile-input).
 
 This target is a native MiniRTC controller. It uses the same WebSocket
 signaling, libnice ICE, SRTP/RTP and data-stream protocol as the desktop app.
@@ -13,6 +13,16 @@ There is no `WKWebView` or browser runtime.
 UPnP discovery and router port mapping are disabled in iOS builds, matching
 Android. Local connections, ICE/STUN hole punching, and TURN UDP/TCP relay
 remain available. The native archive excludes GUPnP and its HTTP/XML dependencies.
+
+## English Fork updates and protocol parity
+
+- **English-first & Norwegian Bokmål (`nb`) localization:** Ships with complete English and Norwegian Bokmål (`nb`) UI strings alongside all 13 supported interface languages (`localization/catalog.json`), English `Info.plist` usage descriptions, and English-only open-source notices.
+- **Fork versioning:** Builds embed `BRANCH_VERSION` (`-BOM-branch-X.Y`, e.g. `1.7.8-BOM-branch-0.12`) via `SourceMetadata.json` (`forkVersion`) and display the full fork version in **Settings → About**.
+- **Multi-Gateway Manager & Official Gateway opt-out:** Manage multiple custom signaling gateways under **Settings → Gateways** (add, edit, delete, enable/disable, and switch active gateways) and toggle the built-in **Official** gateway (`api.crossdesk.cn:9099`). When **Official** is disabled, iOS never connects or falls back to `api.crossdesk.cn:9099`, entering **No Gateway** mode while keeping Direct IP / LAN connections fully functional. Recent connections also record the gateway used.
+- **Handshake-first remote connections:** Both Gateway ID (`remote_id@`) and Direct IP / LAN (`DirectConnection::Probe`) complete the initial signaling or TLS/port reachability handshake before opening the password sheet. Unreachable, offline, or rejected targets report their error immediately without prompting for a password first.
+- **Explicit protocol versioning & upstream fallback:** Advertises and negotiates Control (`v1`), Connection Handshake (`v1`), Host Approval (`v1`), and LAN Extension (`v1`) protocols via `host_info` and `lan_protocol_version`, strictly falling back to `0` (original upstream CrossDesk behavior) when communicating with unmodified hosts or gateways.
+- **Host Approval support:** Handles `host_approval_pending`, `host_approval_accepted`, and `host_approval_rejected` control messages for desktop hosts using **Require Host Approval** or **Quick-Support** mode, showing a dedicated waiting overlay with a cancel option until the host accepts, declines, or times out.
+- **Messages → Original & English Fork tabs:** The home toolbar's inbox shows both signaling server announcements (**Original**) and live fork release notes fetched from `baardove/crossdesk_en` (`FORK_UPDATES.json`, with GitHub Releases API fallback) under **English Fork**, sharing a combined unread badge.
 
 ## Touch controls for games
 
@@ -81,15 +91,14 @@ Clone the repository with its submodules. Run these commands from the parent
 directory where you want to place the checkout:
 
 ```sh
-git clone --recurse-submodules https://github.com/kunkundi/crossdesk.git
-cd crossdesk
+git clone --recurse-submodules https://github.com/baardove/crossdesk_en.git
+cd crossdesk_en
 ```
 
 For an existing checkout, run `git submodule update --init --recursive` from
 the repository root. All remaining commands below use that root directory.
-For a released app, select the tag shown in **Settings → About and open-source
-licenses** when cloning: `git clone --branch <source-tag> --recurse-submodules
-https://github.com/kunkundi/crossdesk.git`. Combined releases share the desktop
+For a released app, select the tag shown in **Settings → About → Source code and build instructions** when cloning: `git clone --branch <source-tag> --recurse-submodules
+https://github.com/baardove/crossdesk_en.git`. Combined releases share the desktop
 tag's numeric version. Use the source tag or commit recorded in the app to
 identify its exact source.
 
@@ -277,8 +286,8 @@ portrait home screen and two-column recent-connection grid.
 On iPhone, connecting hides the status bar and lets the Home indicator fade.
 Leaving the session restores the system bars.
 
-On iPhone, Settings → Screen orientation (屏幕方向) → Lock landscape after connecting
-(连接建立后锁定横屏) is disabled by default and saved locally. When enabled, the session
+On iPhone, **Settings → Screen orientation → Lock landscape after connecting**
+is disabled by default and saved locally. When enabled, the session
 enters and stays in landscape; when disabled, it follows the device orientation.
 Leaving the session restores portrait, and returning to a background session keeps
 that session's orientation setting. The physical-device monitoring that released
@@ -309,7 +318,7 @@ the insertion point, and Return starts a new context. Text edited directly on
 the host is not mirrored back; automatic corrections assume the remote caret
 still follows the text entered from the phone.
 
-The 44-point native input row contains the **电脑键盘** switch, a horizontally
+The 44-point native input row contains the **Computer keyboard** switch, a horizontally
 scrollable favorites bar (Escape, Tab, Copy and Paste by default), More and Hide.
 It is anchored to `UIKeyboardLayoutGuide`. Its background continues
 behind the system keyboard; no input accessory slot is reserved. The IME's
@@ -322,8 +331,8 @@ Switching between the system and computer keyboards replaces the panel in place
 in both directions. Opening the system keyboard after it has been hidden keeps
 the normal iOS presentation animation.
 
-The computer keyboard has two pages: **字母数字** for letters and numbers,
-and **符号功能** for punctuation, F1–F12 and navigation. Keys fill each row
+The computer keyboard has two pages: **Letters & numbers** for letters and numbers,
+and **Symbols & Fn** for punctuation, F1–F12 and navigation. Keys fill each row
 with consistent 5-point horizontal and 6-point vertical gaps; there are no
 fixed keycap size limits or extra spacing around individual rows. The second
 page uses two function-key rows in portrait and one in landscape.
@@ -359,7 +368,7 @@ sent; text is limited to 16 KiB and deletions to 16,384 characters per update.
 Hosts without this capability retain ASCII key input. Unsupported input is
 rejected with an explanation and is not queued for later replay. For hosts
 without text input support on an ordinary desktop, send text with
-**剪贴板** in the remote session menu, then use the computer keyboard's paste
+**Clipboard** in the remote session menu, then use the computer keyboard's paste
 shortcut.
 
 This development build forwards complete UTF-8 commits through the Windows
@@ -376,7 +385,7 @@ After network consent, the app queries Apple's public Lookup API on launch,
 on return from the background, and after a remote connection ends while active.
 Successful results are reused in memory for six hours; failed checks defer the
 next automatic attempt for 15 minutes. There is no timer or automatic retry.
-**检查更新** bypasses this cooldown. Concurrent triggers share the pending
+**Check for updates** bypasses this cooldown. Concurrent triggers share the pending
 request. Backgrounding or withdrawing consent cancels requests and ignores
 stale replies; failures retain an already discovered update.
 
@@ -395,14 +404,14 @@ up-to-date message. A newer release requiring a newer iOS version shows that
 requirement without an installable-update badge.
 
 Installable new releases show the existing red badge on the home Settings
-button and “新版本” with a red dot in Settings → About. About shows the version
-and **前往 App Store 更新**, linking directly to the application's App Store
-page. The remote desktop's separate upgrade check still uses the CrossDesk
-version manifest.
+button and “New version” with a red dot in **Settings → About**. About shows the version
+and **Update on the App Store**, linking directly to the application's App Store
+page. The remote desktop's separate upgrade check queries the `baardove/crossdesk_en`
+latest GitHub release metadata.
 
 ## Announcements
 
-The home toolbar's bell opens **通知公告** and shows the unread count (capped
+The home toolbar's envelope icon opens **Announcements** (with **Original** and **English Fork** tabs) and shows the combined unread count (capped
 at `99+` on the badge). The identity peer sends its cached catalog ID and revision at login.
 A matching catalog needs no additional network request. For a missing or
 changed catalog, the server sends paced pages of titles, timestamps, IDs and
@@ -437,7 +446,7 @@ and rejects a build if they are present, including in cached archives.
 
 ## Third-party licenses
 
-**设置 → 关于** shows the app version and links to the application's
+**Settings → About** shows the app version (preferring the embedded fork version from `SourceMetadata.json` when available) and links to the application's
 license, open-source components, and source/build information. `crossdesk_wire`
 is part of CrossDesk's own source and is covered by its application license,
 not a separate third-party entry. OpenFEC is acknowledged at the top of the
@@ -528,9 +537,9 @@ withdraw consent to stop both the persistent identity peer and remote session. C
 again before reconnecting; foregrounding or relaunching does not grant it.
 
 The notice opens as a native large sheet with a scrolling document above a fixed
-consent area. The agreement checkbox starts unchecked; **同意并继续** stays
+consent area. The agreement checkbox starts unchecked; **Agree and continue** stays
 disabled until it is selected and the bundled policy is available.
-**暂不同意** dismisses the sheet for this visit. Swipe-to-dismiss is disabled
+**Not now** dismisses the sheet for this visit. Swipe-to-dismiss is disabled
 so either action is explicit.
 
 Remote desktop previews default to off, including on upgrade. Enabling and
@@ -566,7 +575,7 @@ remote frame arrives. Drag its top strip to aim the arrow at its upper-left
 corner. Tapping the remote view or pressing the left button clicks at the arrow
 tip. The right button right-clicks there. At the screen edges the video pans
 to keep the buttons within reach.
-Use **收起鼠标** in the floating menu to hide the bar. Opening it again in the
+Use **Hide mouse** in the floating menu to hide the bar. Opening it again in the
 same session restores its position. The bar overlays
 the video without resizing it and avoids the computer keyboard. Hold either mouse
 button and drag the same finger, including beyond the key bounds, to drag at the
@@ -589,8 +598,8 @@ build. Test the features in this order so a media problem is not confused with
 a data-channel problem:
 
 1. **Video:** after the session connects, the waiting panel should be replaced
-   by the remote desktop. Tap the floating icon, then **网络状态** (Network
-   status), to see video/audio/data/total receive and send bitrates, receive
+   by the remote desktop. Tap the floating icon, then **Network status**,
+   to see video/audio/data/total receive and send bitrates, receive
    loss rates, submitted FPS, decoded resolution, video delay, connection RTT,
    P2P/TURN mode, and the actual SRTP encryption state. Scroll the panel in
    either orientation to see all metrics.
@@ -599,12 +608,12 @@ a data-channel problem:
    16-bit PCM through `AVAudioEngine`.
 3. **Clipboard:** copy a short text value on the remote desktop, then paste it
    into a text field on the phone to verify reception. Text is limited to
-   128 KiB. Tap **剪贴板** in the floating menu to send local clipboard text,
+   128 KiB. Tap **Clipboard** in the floating menu to send local clipboard text,
    then paste it on the remote desktop. Empty or oversized text displays a hint.
 4. **Displays:** open the display menu, switch every listed monitor, and check
    that the selected monitor appears and the displayed resolution updates
    after a new key frame.
-5. **Files:** choose **发送文件** (Send file) from the floating menu to pick a
+5. **Files:** choose **Send file** from the floating menu to pick a
    small file, then send a file back
    from the desktop. Progress is ACK-driven. Received files are stored in the
    app's `Documents/Received` directory and can be exported with the share
@@ -630,13 +639,13 @@ overall loss rate.
 The reliable control channel's `host_info` also advertises `platform` as
 `windows`, `linux`, `macos`, `ios`, or `unknown`. Desktop and iOS controllers
 retain the received platform for the current session. Missing, malformed, or
-unrecognized values from older or other peers map to unknown (`未知` on iOS),
+unrecognized values from older or other peers map to unknown (`Unknown` on iOS),
 without rejecting the remaining host information. Reconnecting clears the
 previous peer's platform; iOS sends `ios` in its own host information.
 On iOS, the received platform is also saved with each recent connection.
 When preview saving is off or no preview is available, the thumbnail placeholder
 shows the platform name. Existing history without platform metadata shows
-`未知` until host information is received from a subsequent connection.
+`Unknown` until host information is received from a subsequent connection.
 
 For black-screen diagnosis, keep Xcode's debug console open and look for
 `CrossDesk` and `VideoToolbox` messages. With VideoToolbox H.264 decoding selected, look for

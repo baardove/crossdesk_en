@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 
+#include <protocol_version.h>
 #include "desktop_automation.h"
 #include "features/clipboard/clipboard_controller.h"
 #include "features/devices/session_device_manager.h"
@@ -23,6 +24,7 @@
 #include "features/input/remote_input_dispatcher.h"
 #include "features/settings/settings_manager.h"
 #include "features/settings/remote_resolution_store.h"
+#include "features/support/support_mode.h"
 #include "network/lan/lan_session_manager.h"
 #include "privacy_controller.h"
 #include "runtime/gui_state.h"
@@ -71,6 +73,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   void BeginShutdown();
   bool ShutdownDrained();
   void RegisterStreams(MiniRtcPeerPtr* peer, size_t display_count);
+  void ProbeLan(const std::string& address, unsigned port);
   void ConnectLan(const std::string& address, unsigned port,
                   std::string password, bool remember_password, bool background);
   int WithController(
@@ -137,6 +140,19 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool PublishSharedIdentity(bool include_config = false);
   bool PrepareSharedGuiIdentity(bool import_existing,
                                 std::string* error_out = nullptr);
+  bool RequiresHostApproval() const {
+    return !unattended_host_ &&
+           ((support_config_.enabled && support_config_.require_host_approval) ||
+            (config_center_ && config_center_->IsRequireHostApproval()));
+  }
+  struct PendingApprovalRequest {
+    std::string remote_id;
+    std::string display_name;
+    int remaining_seconds = 0;
+  };
+  std::optional<PendingApprovalRequest> CurrentPendingApproval();
+  void RespondToHostApproval(const std::string& remote_id, bool accept);
+
   bool TrustedControllerAllowed(const std::string& remote_id);
   bool BeginControllerTrust(const std::string& remote_id, PeerEventHandler* events);
   void ForgetControllerTrust(const std::string& remote_id, PeerEventHandler* events);
@@ -157,6 +173,16 @@ class GuiRuntime : protected gui_detail::GuiState {
     const char* failure_reason = nullptr;
     std::chrono::steady_clock::time_point deadline{}, next_challenge{};
     bool pending = false, invalid = false, closing = false, capable = false;
+    bool approval_required = false;
+    bool approval_granted = false;
+    bool approval_denied = false;
+    bool approval_notified = false;
+    bool approval_reject_sent = false;
+    const char* approval_reject_reason = "declined";
+    std::string controller_host_name;
+    std::chrono::steady_clock::time_point approval_deadline{};
+    std::chrono::steady_clock::time_point approval_disconnect_at{};
+    protocol::NegotiatedProtocols protocols;
     bool IsTrusted(const TrustedDevices* devices) const {
       return devices && !invalid && !closing && verified &&
              devices->Contains(verified->public_key);
@@ -240,6 +266,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   // Set before initializing callbacks; immutable for the process lifetime.
   bool unattended_host_ = false;
   bool managed_host_frontend_ = false;
+  SupportConfig support_config_;
   std::string BuildHostInformation(bool advertise_trust = false,
       const std::vector<DisplayResolutionPreference>& preferences = {});
   void AnnounceHostCapabilities(const std::string& id);

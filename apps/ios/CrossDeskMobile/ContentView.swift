@@ -30,6 +30,7 @@ enum HomeDestination: Hashable {
     case settings
     case announcements
     case announcement(AnnouncementSelection)
+    case forkUpdate(String)
 }
 
 struct ContentView: View {
@@ -54,9 +55,11 @@ struct ContentView: View {
                             case .settings:
                                 ServerSettingsView(session: session)
                             case .announcements:
-                                AnnouncementInboxView(session: session, inbox: session.announcements)
+                                AnnouncementInboxView(session: session, inbox: session.announcements, forkUpdates: session.forkUpdates)
                             case .announcement(let selection):
                                 AnnouncementDetailView(inbox: session.announcements, selection: selection)
+                            case .forkUpdate(let updateID):
+                                ForkUpdateDetailView(inbox: session.forkUpdates, updateID: updateID)
                             }
                         }
                 }
@@ -398,7 +401,7 @@ private struct ConnectionHomeView: View {
         }
         ToolbarItem(placement: announcementPlacement) {
             NavigationLink(value: HomeDestination.announcements) {
-                AnnouncementBadge(inbox: session.announcements)
+                AnnouncementBadge(inbox: session.announcements, forkUpdates: session.forkUpdates)
             }
             .foregroundStyle(.primary)
             .disabled(session.isConnecting)
@@ -490,7 +493,8 @@ private struct ConnectionHomeView: View {
                             radius: 8, y: 2)
 
                 Button {
-                    presentPasswordPrompt(for: trimmedRemoteID)
+                    remoteIDFocused = false
+                    session.beginHandshakeOrConnect(for: trimmedRemoteID)
                 } label: {
                     Text(NSLocalizedString("连接", comment: ""))
                         .font(.system(size: 16, weight: .bold))
@@ -734,13 +738,7 @@ private struct ConnectionHomeView: View {
         guard !passwordPromptVisible, session.canStartConnection else { return }
         session.remoteID = connection.remoteID
         remoteIDFocused = false
-
-        if connection.remembersPassword,
-           let savedPassword = session.savedCredential(for: connection.remoteID) {
-            session.connect(password: savedPassword, rememberPassword: true, saved: true)
-        } else {
-            presentPasswordPrompt(for: connection.remoteID)
-        }
+        session.beginHandshakeOrConnect(for: connection.remoteID)
     }
 }
 
@@ -1017,7 +1015,7 @@ private struct PasswordPromptView: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: 48)
             }
-            .disabled(remoteID.contains(":") && password.range(of: "^[A-Za-z0-9]{6}$", options: .regularExpression) == nil)
+            .disabled(remoteID.contains(":") && password.range(of: "^[A-Za-z0-9]{6,10}$", options: .regularExpression) == nil)
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.roundedRectangle(radius: 10))
         }
@@ -1061,27 +1059,90 @@ private struct DevicePairingView: View {
     private func load() { info = CrossDeskRTCBridge.deviceTrustInfo(forDeviceID: deviceID); copied = false }
 }
 
+private struct GatewayEditorDraft: Identifiable {
+    let id: String?
+    var name: String
+    var host: String
+    var port: String
+}
+
+private struct GatewayEditorSheet: View {
+    let draft: GatewayEditorDraft
+    let onSave: (String, String, Int) -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var host: String
+    @State private var port: String
+    @State private var errorMessage: String?
+
+    init(draft: GatewayEditorDraft, onSave: @escaping (String, String, Int) -> Bool) {
+        self.draft = draft
+        self.onSave = onSave
+        _name = State(initialValue: draft.name)
+        _host = State(initialValue: draft.host)
+        _port = State(initialValue: draft.port)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LabeledContent(NSLocalizedString("Name", comment: "")) {
+                        TextField(NSLocalizedString("Optional label", comment: ""), text: $name)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent(NSLocalizedString("地址", comment: "")) {
+                        TextField(NSLocalizedString("填写服务器地址", comment: ""), text: $host)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent(NSLocalizedString("端口", comment: "")) {
+                        TextField("9099", text: $port)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                    }
+                } footer: {
+                    if let errorMessage {
+                        Text(errorMessage).foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle(draft.id == nil ? NSLocalizedString("Add Gateway", comment: "") : NSLocalizedString("Edit Gateway", comment: ""))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(NSLocalizedString("取消", comment: "")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(NSLocalizedString("保存", comment: "")) {
+                        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmedHost.isEmpty else {
+                            errorMessage = NSLocalizedString("请输入服务器地址", comment: "")
+                            return
+                        }
+                        guard let portNumber = Int(trimmedPort), (1...65535).contains(portNumber) else {
+                            errorMessage = NSLocalizedString("请输入 1–65535 范围内的端口", comment: "")
+                            return
+                        }
+                        if onSave(name, trimmedHost, portNumber) {
+                            dismiss()
+                        } else {
+                            errorMessage = NSLocalizedString("保存失败，请重试", comment: "")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private struct ServerSettingsView: View {
     @EnvironmentObject private var appUpdates: AppUpdateChecker
     @ObservedObject var session: RemoteSessionModel
-    @State private var serverConfigurationExpanded = false
-    @State private var usesCustomServer: Bool
-    @State private var customServerHost: String
-    @State private var customServerPort: String
-    @State private var serverConfigurationError: String?
-    @FocusState private var focusedServerField: ServerField?
-
-    private enum ServerField: Hashable {
-        case host, port
-    }
-
-    init(session: RemoteSessionModel) {
-        self.session = session
-        let server = session.customServer
-        _usesCustomServer = State(initialValue: server != nil)
-        _customServerHost = State(initialValue: server?.host ?? "")
-        _customServerPort = State(initialValue: server.map { String($0.signalPort) } ?? "")
-    }
+    @State private var gatewayDraft: GatewayEditorDraft?
 
     var body: some View {
         Form {
@@ -1109,47 +1170,116 @@ private struct ServerSettingsView: View {
                 Text(NSLocalizedString("默认关闭。开启后，iPhone 连接时进入并保持横屏；关闭时跟随设备方向。iPad 不受影响。", comment: ""))
             }
             Section {
-                DisclosureGroup(isExpanded: $serverConfigurationExpanded) {
-                    Toggle(NSLocalizedString("使用自定义服务器", comment: ""), isOn: $usesCustomServer)
-                    if usesCustomServer {
-                        LabeledContent(NSLocalizedString("地址", comment: "")) {
-                            TextField(NSLocalizedString("填写服务器地址", comment: ""), text: $customServerHost)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.URL)
-                                .multilineTextAlignment(.trailing)
-                                .focused($focusedServerField, equals: .host)
-                                .submitLabel(.next)
-                                .onSubmit { focusedServerField = .port }
-                                .accessibilityLabel(NSLocalizedString("服务器地址", comment: ""))
+                HStack(spacing: 10) {
+                    Button {
+                        session.selectGateway(id: GatewayManager.officialGatewayID)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: session.activeGatewaySelection == .official ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(session.activeGatewaySelection == .official ? Color.accentColor : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(NSLocalizedString("Official", comment: ""))
+                                    .foregroundStyle(.primary)
+                                Text("\(GatewayManager.officialHost):\(GatewayManager.officialPort)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
                         }
-                        LabeledContent(NSLocalizedString("端口", comment: "")) {
-                            TextField(NSLocalizedString("填写端口", comment: ""), text: $customServerPort)
-                                .keyboardType(.numberPad)
-                                .multilineTextAlignment(.trailing)
-                                .focused($focusedServerField, equals: .port)
-                                .accessibilityLabel(NSLocalizedString("服务器端口", comment: ""))
-                        }
+                        .contentShape(Rectangle())
                     }
-                } label: {
-                    HStack {
-                        Text(NSLocalizedString("服务器", comment: ""))
-                        Spacer()
-                        Text(usesCustomServer ? NSLocalizedString("自定义", comment: "") : NSLocalizedString("默认", comment: ""))
-                            .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+                    .disabled(!session.officialGatewayEnabled)
+
+                    Toggle("", isOn: Binding(
+                        get: { session.officialGatewayEnabled },
+                        set: { session.setOfficialGatewayEnabled($0) }
+                    ))
+                    .labelsHidden()
+                    .accessibilityLabel(NSLocalizedString("Enable Official Gateway", comment: ""))
+                }
+
+                ForEach(session.savedGateways) { gateway in
+                    let isActive = session.activeGatewaySelection == .custom(gateway)
+                    HStack(spacing: 10) {
+                        Button {
+                            session.selectGateway(id: gateway.id)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(gateway.name)
+                                        .foregroundStyle(gateway.enabled ? .primary : .secondary)
+                                    Text("\(gateway.host):\(gateway.port)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!gateway.enabled)
+
+                        Toggle("", isOn: Binding(
+                            get: { gateway.enabled },
+                            set: { session.setGatewayEnabled(id: gateway.id, enabled: $0) }
+                        ))
+                        .labelsHidden()
+                        .accessibilityLabel(gateway.name)
+                    }
+                    .swipeActions {
+                        Button(NSLocalizedString("删除", comment: ""), role: .destructive) {
+                            session.deleteGateway(id: gateway.id)
+                        }
+                        Button(NSLocalizedString("Edit", comment: "")) {
+                            gatewayDraft = GatewayEditorDraft(
+                                id: gateway.id,
+                                name: gateway.name,
+                                host: gateway.host,
+                                port: String(gateway.port)
+                            )
+                        }
+                        .tint(.blue)
+                    }
+                    .contextMenu {
+                        Button {
+                            gatewayDraft = GatewayEditorDraft(
+                                id: gateway.id,
+                                name: gateway.name,
+                                host: gateway.host,
+                                port: String(gateway.port)
+                            )
+                        } label: {
+                            Label(NSLocalizedString("Edit", comment: ""), systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            session.deleteGateway(id: gateway.id)
+                        } label: {
+                            Label(NSLocalizedString("删除", comment: ""), systemImage: "trash")
+                        }
                     }
                 }
+
+                Button {
+                    gatewayDraft = GatewayEditorDraft(id: nil, name: "", host: "", port: "9099")
+                } label: {
+                    Label(NSLocalizedString("Add Gateway", comment: ""), systemImage: "plus.circle")
+                }
+            } header: {
+                Text(NSLocalizedString("Gateways", comment: ""))
             } footer: {
-                if let serverConfigurationError {
-                    Text(serverConfigurationError)
-                        .foregroundStyle(.red)
+                if session.activeGatewaySelection == .none {
+                    Text(NSLocalizedString("No gateway is enabled. Direct IP connections still work.", comment: ""))
+                        .foregroundStyle(.orange)
                 }
                 if let warning = session.identityStorageWarning {
                     Text(warning)
                         .foregroundStyle(.orange)
                 }
                 VStack(spacing: 4) {
-                    Text(!session.hasNetworkConsent ? NSLocalizedString("完成隐私授权后登记本机身份", comment: "") : session.localIdentity.isEmpty
+                    Text(!session.hasNetworkConsent ? NSLocalizedString("完成隐私授权后登记本机身份", comment: "") : session.activeGatewaySelection == .none ? NSLocalizedString("No Gateway", comment: "") : session.localIdentity.isEmpty
                          ? NSLocalizedString("正在获取本机 ID…", comment: "")
                          : String(format: NSLocalizedString("本机 ID  %1$@", comment: ""), String(describing: session.localIdentity)))
                         .monospacedDigit()
@@ -1188,63 +1318,14 @@ private struct ServerSettingsView: View {
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(NSLocalizedString("设置", comment: ""))
         .navigationBarTitleDisplayMode(.inline)
-        .scrollDismissesKeyboard(.interactively)
-        .background {
-            KeyboardDismissTapView {
-                focusedServerField = nil
-            }
-            .allowsHitTesting(false)
-        }
-        .onValueChange(of: serverConfigurationExpanded) { expanded in
-            if !expanded {
-                focusedServerField = nil
-                validateAndApplyServerConfiguration()
-            }
-        }
-        .onValueChange(of: usesCustomServer) { isCustom in
-            if !isCustom { useDefaultServer() }
-        }
-        .onValueChange(of: focusedServerField) { field in
-            if field == nil { validateAndApplyServerConfiguration() }
-        }
-        .onDisappear {
-            // Native back navigation can remove the view before focus updates.
-            focusedServerField = nil
-            validateAndApplyServerConfiguration()
-        }
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button(NSLocalizedString("完成", comment: "")) {
-                    focusedServerField = nil
+        .sheet(item: $gatewayDraft) { draft in
+            GatewayEditorSheet(draft: draft) { name, host, port in
+                if let id = draft.id {
+                    return session.updateGateway(id: id, name: name, host: host, port: port)
                 }
+                return session.addGateway(name: name, host: host, port: port)
             }
+            .presentationDetents([.medium])
         }
-    }
-
-    private func useDefaultServer() {
-        serverConfigurationError = nil
-        focusedServerField = nil
-        customServerHost = ""
-        customServerPort = ""
-        session.setCustomServer(nil)
-    }
-
-    private func validateAndApplyServerConfiguration() {
-        guard usesCustomServer else { return }
-        let host = customServerHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        let port = customServerPort.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty else {
-            serverConfigurationError = NSLocalizedString("请输入服务器地址，或关闭“使用自定义服务器”。", comment: "")
-            return
-        }
-        guard let portNumber = Int(port), (1...65535).contains(portNumber) else {
-            serverConfigurationError = NSLocalizedString("请输入 1–65535 范围内的端口，或关闭“使用自定义服务器”。", comment: "")
-            return
-        }
-        serverConfigurationError = nil
-        customServerHost = host
-        customServerPort = String(portNumber)
-        session.setCustomServer(SignalServerConfiguration(host: host, signalPort: portNumber))
     }
 }

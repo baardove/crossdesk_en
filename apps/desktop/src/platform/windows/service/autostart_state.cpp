@@ -1,5 +1,7 @@
 #include "platform/windows/service/autostart_control.h"
 
+#include <nlohmann/json.hpp>
+
 #include "platform/autostart_backend.h"
 #include "platform/windows/autostart_task.h"
 #include "platform/windows/executable_path.h"
@@ -47,7 +49,51 @@ bool ServiceAutostartMatches(bool enabled) {
   return SharedHostArmed() &&
          QueryCrossDeskServiceRegistration(ServiceExecutable(), nullptr, &start_type) ==
              ServiceRegistrationState::current &&
-         start_type == SERVICE_AUTO_START && platform::IsAutostartEnabled("CrossDesk");
+         start_type == SERVICE_AUTO_START;
+}
+
+WindowsServiceModeStatus QueryWindowsServiceModeStatus() {
+  WindowsServiceModeStatus status;
+  status.supported = SupportsServiceAutostart();
+  status.gui_autostart_enabled = platform::IsAutostartEnabled("CrossDesk");
+  const auto service = ServiceExecutable();
+  DWORD start_type = SERVICE_DEMAND_START;
+  DWORD reg_error = ERROR_SUCCESS;
+  const auto registration = service.empty()
+      ? ServiceRegistrationState::query_failed
+      : QueryCrossDeskServiceRegistration(service, &reg_error, &start_type);
+  status.installed = registration != ServiceRegistrationState::not_installed &&
+                     registration != ServiceRegistrationState::query_failed;
+  status.needs_repair = registration == ServiceRegistrationState::repair_required ||
+                        registration == ServiceRegistrationState::query_failed;
+  status.running = status.installed && IsCrossDeskServiceRunning();
+  status.service_mode_enabled =
+      SharedHostArmed() && status.installed && !status.needs_repair &&
+      start_type == SERVICE_AUTO_START;
+  if (status.running) {
+    const auto presence = nlohmann::json::parse(
+        QueryCrossDeskService("host-presence", 500), nullptr, false);
+    if (presence.is_object() && presence.value("ok", false)) {
+      status.host_online = presence.value("online", false);
+    }
+  }
+  if (!status.supported) {
+    status.detail = "Service Mode requires the installed Release build";
+  } else if (status.needs_repair) {
+    status.detail = "Service registration needs repair";
+  } else if (!status.installed) {
+    status.detail = "Not installed";
+  } else if (status.service_mode_enabled) {
+    status.detail = status.host_online
+        ? "Running in background (Online)"
+        : (status.running ? "Running in background (Connecting...)"
+                          : "Enabled for boot startup (Stopped)");
+  } else {
+    status.detail = status.running
+        ? "Installed (On-demand while app is open)"
+        : "Installed (On-demand)";
+  }
+  return status;
 }
 
 }  // namespace crossdesk

@@ -42,6 +42,13 @@ typedef NS_ENUM(NSInteger, CrossDeskVideoAdaptationPolicy) {
   CrossDeskVideoAdaptationPolicyBalanced,
 };
 
+typedef NS_ENUM(NSInteger, CrossDeskHostApprovalState) {
+  CrossDeskHostApprovalNone = 0,
+  CrossDeskHostApprovalPending,
+  CrossDeskHostApprovalAccepted,
+  CrossDeskHostApprovalRejected,
+};
+
 @class CrossDeskRTCBridge;
 
 typedef NS_ENUM(NSInteger, CrossDeskTraversalMode) {
@@ -153,6 +160,22 @@ typedef struct {
     NS_SWIFT_NAME(rtcBridge(_:didUpdateNetworkStats:localDecoder:localEndpoint:remoteEndpoint:));
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didUpdateRemoteVideoEncoder:(NSString *)encoder;
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didCompleteHandshakeProbeForRemoteID:(NSString *)remoteID
+                                 success:(BOOL)success
+                                  status:(CrossDeskConnectionState)status
+                                  detail:(NSString *)detail
+    NS_SWIFT_NAME(rtcBridge(_:didCompleteHandshakeProbeForRemoteID:success:status:detail:));
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didRequirePasswordForRemoteID:(NSString *)remoteID
+                incorrectPassword:(BOOL)incorrectPassword
+                       retryAfter:(NSInteger)retryAfter
+    NS_SWIFT_NAME(rtcBridge(_:didRequirePasswordForRemoteID:incorrectPassword:retryAfter:));
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didUpdateHostApproval:(CrossDeskHostApprovalState)state
+                   reason:(NSString *)reason
+           timeoutSeconds:(NSInteger)timeoutSeconds
+    NS_SWIFT_NAME(rtcBridge(_:didUpdateHostApproval:reason:timeoutSeconds:));
 @end
 
 /// Objective-C++ boundary around the native MiniRTC C API.
@@ -199,6 +222,9 @@ typedef struct {
               expectedKey:(NSString *)expectedKey
                     saved:(BOOL)saved
        displayResolutions:(NSData *)displayResolutions;
+- (void)probeDirectEndpoint:(NSString *)endpoint
+                expectedKey:(NSString *)expectedKey
+    NS_SWIFT_NAME(probeDirectEndpoint(_:expectedKey:));
 - (void)disconnect;
 // Close both session and signaling peers, including automatic reconnection.
 - (void)verifySignaling;

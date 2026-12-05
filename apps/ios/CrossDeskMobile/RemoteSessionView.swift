@@ -201,9 +201,23 @@ struct RemoteSessionView: View {
                 VStack(spacing: 12) {
                     ProgressView()
                         .tint(.white)
-                    Text(session.videoStatus)
+                    Text(session.hostApprovalPending
+                         ? NSLocalizedString("Waiting for host approval…", comment: "")
+                         : session.videoStatus)
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                    if session.hostApprovalPending {
+                        Button(role: .cancel, action: session.disconnect) {
+                            Text(NSLocalizedString("取消连接", comment: ""))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(.white.opacity(0.18), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(20)
                 .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))

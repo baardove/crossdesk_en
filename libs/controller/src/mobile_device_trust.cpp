@@ -1,6 +1,7 @@
 #include "mobile_device_trust.h"
 
 #include <nlohmann/json.hpp>
+#include <protocol_version.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
@@ -124,6 +125,10 @@ std::optional<std::string> DeviceTrustIdentity::ChallengeResponse(std::string_vi
 std::string DeviceTrustIdentity::Advertise(std::string_view host_information) {
   auto info = nlohmann::json::parse(host_information.begin(), host_information.end());
   info["device_trust_version"] = 1;
+  if (info.contains("host_info") && info["host_info"].is_object() &&
+      info["host_info"].value("protocol_version", 0) > 0) {
+    info["protocol_versions"] = crossdesk::protocol::BuildProtocolVersionsJson();
+  }
   return info.dump();
 }
 void DeviceTrustIdentity::ClearSecret(std::string& value) {

@@ -28,7 +28,8 @@ bool Id(const Json& value) {
 }
 Json Capabilities() {
   return Json::array({"host-only-ipv4", "host-only-ipv6", "dtls-srtp-all",
-                      "password-auth-v1"});
+                      "password-auth-v1",
+                      protocol::kLanExtensionCapabilityV1});
 }
 void Capable(const Json& j, bool ipv6) {
   const auto& caps = j.at("capabilities");
@@ -326,6 +327,29 @@ void SessionManager::RefreshListeners() {
 std::string SessionManager::TakeNewPassword() {
   return std::exchange(new_password_, {});
 }
+SessionManager::SessionPtr SessionManager::Probe(
+    const std::string& address, unsigned port,
+    const std::string& expected_key) {
+  if (stopping_ || sessions_.size() >= 24 || (controller_peer_ && !sessions_.empty()))
+    throw std::runtime_error("LAN connection limit reached");
+  const auto target = ParseDialEndpoint(address, port);
+  if (!expected_key.empty() && !ValidFingerprint(expected_key)) {
+    throw std::runtime_error("FingerprintMissing");
+  }
+  const auto retry = retry_at_.find(FormatEndpoint(target.host, target.port));
+  if (retry != retry_at_.end() && retry->second > Clock::now()) {
+    throw std::runtime_error("AuthenticationRateLimited");
+  }
+  auto s = std::make_shared<Session>();
+  s->probe_only = true;
+  s->target = Target{target.host, {}, target.port};
+  s->channel = transport_.Connect(target, expected_key);
+  s->epoch = epoch_;
+  s->key = "lan/" + RandomHex(16);
+  s->deadline = Clock::now() + std::chrono::seconds(8);
+  sessions_[s->channel->id] = s;
+  return s;
+}
 SessionManager::SessionPtr SessionManager::Connect(
     const std::string& address, unsigned port, std::string password,
     const std::string& expected_key, bool saved_password) {
@@ -497,6 +521,7 @@ void SessionManager::Message(const SessionPtr& s, const std::string& text) {
           Id(j.at("request_id")) && j.at("password").is_string() &&
           !j.contains("share") && !j.contains("proof"));
     Capable(j, s->channel->remote_address.find(':') != std::string::npos);
+    s->negotiated_protocol_version = protocol::NegotiateLanExtensionVersion(j);
     s->auth_request = j.at("request_id");
     auto& submitted = j["password"].get_ref<std::string&>();
     if (!ValidPassword(submitted)) {
@@ -551,6 +576,7 @@ void SessionManager::Message(const SessionPtr& s, const std::string& text) {
     s->session_id = j.at("session_id");
     s->local_id = j.at("controller_peer_id");
     s->remote_id = j.at("host_peer_id");
+    s->negotiated_protocol_version = protocol::NegotiateLanExtensionVersion(j);
     Prepare(s);
     return;
   }
@@ -733,12 +759,16 @@ void SessionManager::Tick() {
     if (s->incoming) {
       s->phase = Session::AwaitOffer;
       s->deadline = Clock::now() + std::chrono::seconds(5);
-      Send(s, {{"type", "auth_result"},
-               {"request_id", s->auth_request},
-               {"success", true},
-               {"session_id", s->session_id},
-               {"host_peer_id", s->local_id},
-               {"controller_peer_id", s->remote_id}});
+      Json auth_result = {{"type", "auth_result"},
+                          {"request_id", s->auth_request},
+                          {"success", true},
+                          {"session_id", s->session_id},
+                          {"host_peer_id", s->local_id},
+                          {"controller_peer_id", s->remote_id}};
+      if (s->negotiated_protocol_version > 0) {
+        auth_result["lan_protocol_version"] = s->negotiated_protocol_version;
+      }
+      Send(s, std::move(auth_result));
     } else {
       s->phase = Session::AwaitAnswer;
       s->deadline = Clock::now() + std::chrono::seconds(15);
@@ -785,6 +815,11 @@ void SessionManager::Tick() {
       hooks_.diagnostic(s->channel->dial_diagnostic + " result=" + outcome);
     }
     if (event.kind == Transport::Event::Open) {
+      if (!s->incoming && s->probe_only) {
+        s->handshake_verified = true;
+        Close(s);
+        continue;
+      }
       s->deadline = Clock::now() + std::chrono::seconds(10);
       s->phase = s->incoming ? Session::AwaitAuth : Session::AwaitAuthResult;
       if (!s->incoming) {

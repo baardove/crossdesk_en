@@ -13,11 +13,16 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include <remote_action.h>
 
 #include "application/signal_connection_indicator.h"
+#include "features/support/support_mode.h"
+#ifdef _WIN32
+#include "platform/windows/service/autostart_control.h"
+#endif
 #include "rendering/video_geometry.h"
 #include "runtime/cursor_state_provider.h"
 #include "runtime/gui_runtime.h"
@@ -35,7 +40,8 @@ public:
   GuiApplication();
   ~GuiApplication();
 
-  int Run(bool login_launch = false);
+  int Run(bool login_launch = false,
+          const SupportConfig& support_config = {});
 #ifdef _WIN32
   int RunUnattended(void* stop_event, void* heartbeat);
 #endif
@@ -166,6 +172,7 @@ private:
   bool ApplyQuickGatewayFromUi(bool gallery_window = false);
   void SyncGatewaysUi();
   void SelectGatewayFromUi(const std::string& id);
+  void ToggleOfficialGatewayEnabledFromUi(bool enabled);
   void ToggleGatewayEnabledFromUi(const std::string& id, bool enabled);
   bool SaveGatewayFromUi(const std::string& edit_id, const std::string& name,
                          const std::string& host, const std::string& port_text,
@@ -209,7 +216,29 @@ private:
 #if _WIN32
   void PollReceiveFolderDialog();
   void CancelReceiveFolderDialog();
+  void RefreshWindowsServiceModeUi(bool force = false);
+  void HandleWindowsServiceAction(const std::string& action);
+  void JoinWindowsServiceActionThread();
+  std::atomic<bool> windows_service_action_busy_{false};
+  std::mutex windows_service_ui_mutex_;
+  WindowsServiceModeStatus windows_service_status_;
+  std::string windows_service_error_;
+  std::chrono::steady_clock::time_point last_windows_service_poll_{};
+  std::thread windows_service_action_thread_;
 #endif
+  void SyncHostApprovalUi();
+  void SyncSupportModeUi();
+  void PollSupportQueue(bool force = false);
+  void ConnectSupportQueueDevice(const std::string& device_id);
+  void JoinSupportQueueThread();
+  SupportCallHomeClient support_call_home_;
+  std::string last_approval_prompt_id_;
+  std::mutex support_queue_mutex_;
+  std::vector<SupportQueueEntry> support_queue_entries_;
+  std::string support_queue_error_;
+  std::atomic<bool> support_queue_fetching_{false};
+  std::thread support_queue_thread_;
+  std::chrono::steady_clock::time_point last_support_queue_poll_{};
   bool OpenUrl(const std::string &url);
 
   std::unique_ptr<SlintUi> ui_;

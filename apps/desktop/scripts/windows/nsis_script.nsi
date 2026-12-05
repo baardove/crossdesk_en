@@ -24,6 +24,7 @@ RequestExecutionLevel admin
 !include "MUI.nsh"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 
@@ -33,7 +34,7 @@ RequestExecutionLevel admin
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchApp
 
 !insertmacro MUI_PAGE_FINISH
-!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_RESERVEFILE_INSTALLOPTIONS
 ; ------ End of MUI Definition ------
 
@@ -55,18 +56,19 @@ FunctionEnd
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "crossdesk-win-x64-${PRODUCT_VERSION}.exe"
 VIProductVersion "${PRODUCT_VERSION_NUMERIC}"
-VIAddVersionKey /LANG=2052 "CompanyName" "CrossDesk"
-VIAddVersionKey /LANG=2052 "FileDescription" "CrossDesk Installer"
-VIAddVersionKey /LANG=2052 "FileVersion" "${PRODUCT_VERSION}"
-VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (C) CrossDesk contributors"
-VIAddVersionKey /LANG=2052 "OriginalFilename" "crossdesk-win-x64-${PRODUCT_VERSION}.exe"
-VIAddVersionKey /LANG=2052 "ProductName" "${PRODUCT_NAME}"
-VIAddVersionKey /LANG=2052 "ProductVersion" "${PRODUCT_VERSION}"
+VIAddVersionKey /LANG=1033 "CompanyName" "CrossDesk"
+VIAddVersionKey /LANG=1033 "FileDescription" "CrossDesk Installer"
+VIAddVersionKey /LANG=1033 "FileVersion" "${PRODUCT_VERSION}"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (C) CrossDesk contributors"
+VIAddVersionKey /LANG=1033 "OriginalFilename" "crossdesk-win-x64-${PRODUCT_VERSION}.exe"
+VIAddVersionKey /LANG=1033 "ProductName" "${PRODUCT_NAME}"
+VIAddVersionKey /LANG=1033 "ProductVersion" "${PRODUCT_VERSION}"
 InstallDir "$PROGRAMFILES\CrossDesk"
 InstallDirRegKey HKCU "Software\${PRODUCT_NAME}" "InstallDir"
 ShowInstDetails show
 
-Section "MainSection"
+Section "CrossDesk Desktop & Core Service" SecMain
+    SectionIn RO
     ; The updater has already coordinated shutdown. Never kill unrelated
     ; instances by name during an unattended upgrade.
     ${If} $UpdateMode = 1
@@ -145,6 +147,21 @@ installApp:
     WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_REG_KEY}" "NoRepair" 1
     WriteRegStr HKCU "Software\${PRODUCT_NAME}" "InstallDir" "$INSTDIR"
 SectionEnd
+
+Section "Enable Background Service Mode (Unattended)" SecServiceMode
+    ${If} $UpdateMode != 1
+        DetailPrint "Enabling CrossDesk background Service Mode"
+        ExecWait '"$INSTDIR\CrossDesk.exe" --service-mode-enable' $0
+        ${If} $0 != 0
+            DetailPrint "Service Mode could not be enabled automatically; you can enable it from Settings -> Windows Service Mode."
+        ${EndIf}
+    ${EndIf}
+SectionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+    !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "Install CrossDesk desktop client and core Windows service binaries."
+    !insertmacro MUI_DESCRIPTION_TEXT ${SecServiceMode} "Run CrossDesk Service automatically from boot so this PC can receive connections even when the desktop app is closed."
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section -AdditionalIcons
     ; Desktop shortcut

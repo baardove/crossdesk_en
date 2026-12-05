@@ -9,6 +9,8 @@
 
 #include <memory>
 
+#include "features/support/support_mode.h"
+
 namespace crossdesk {
 
 class GuiApplication;
@@ -23,7 +25,8 @@ public:
   Render(const Render &) = delete;
   Render &operator=(const Render &) = delete;
 
-  int Run(bool login_launch = false);
+  int Run(bool login_launch = false,
+          const SupportConfig &support_config = {});
 #ifdef _WIN32
   int RunUnattended(void* stop_event, void* heartbeat);
 #endif

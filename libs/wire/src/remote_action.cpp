@@ -1,5 +1,6 @@
 #include <remote_action.h>
 #include <display_resolution_preferences.h>
+#include <protocol_version.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -114,6 +115,7 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_file_browser = false;
   info.supports_file_clipboard = false;
   info.file_clipboard_version = 0;
+  info.protocol_version = 0;
 }
 
 void CopyHostName(HostInfo& info, const std::string& host_name) {
@@ -385,6 +387,8 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_file_browser", action.i.supports_file_browser},
           {"supports_file_clipboard", action.i.supports_file_clipboard},
           {"file_clipboard_version", action.i.file_clipboard_version}};
+      if (action.i.protocol_version > 0)
+        object["host_info"]["protocol_version"] = action.i.protocol_version;
       if (!action.display_resolutions.empty())
         object["host_info"]["display_resolutions"] =
             DisplayResolutionsJson(action.display_resolutions);
@@ -678,6 +682,9 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.i.supports_file_clipboard =
             host_info_object.value("supports_file_clipboard", false);
         output.i.file_clipboard_version = host_info_object.value("file_clipboard_version", 0);
+        output.i.protocol_version =
+            protocol::ReadOptionalVersion(host_info_object, "protocol_version")
+                .value_or(protocol::kOriginalProtocolVersion);
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

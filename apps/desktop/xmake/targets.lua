@@ -356,6 +356,25 @@ function setup_targets()
         if is_os("macosx") then
             add_defines("CPPHTTPLIB_USE_CERTS_FROM_MACOSX_KEYCHAIN")
             add_frameworks("Security", "CoreFoundation")
+        elseif is_os("windows") then
+            add_syslinks("Ws2_32", "Crypt32")
+        end
+
+    target("support_mode_test")
+        set_kind("binary")
+        set_default(false)
+        add_packages("cpp-httplib", "nlohmann_json", "openssl3")
+        add_deps("rd_log")
+        add_includedirs("apps/desktop/src",
+            "apps/desktop/src/gui/features/support",
+            "libs/wire/include")
+        add_files("apps/desktop/tests/support_mode_test.cpp",
+            "apps/desktop/src/gui/features/support/support_mode.cpp")
+        if is_os("macosx") then
+            add_defines("CPPHTTPLIB_USE_CERTS_FROM_MACOSX_KEYCHAIN")
+            add_frameworks("Security", "CoreFoundation")
+        elseif is_os("windows") then
+            add_syslinks("Ws2_32", "Crypt32")
         end
 
     target("update_checker_test")
@@ -363,6 +382,21 @@ function setup_targets()
         set_default(false)
         add_deps("version_checker")
         add_files("apps/desktop/tests/update_checker_test.cpp")
+
+    target("config_center_gateway_test")
+        set_kind("binary")
+        set_default(false)
+        add_packages("nlohmann_json")
+        add_deps("config_center", "minirtc", "rd_log")
+        add_files("apps/desktop/tests/config_center_gateway_test.cpp")
+
+    target("connection_auth_state_test")
+        set_kind("binary")
+        set_default(false)
+        add_packages("nlohmann_json")
+        add_deps("minirtc")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
+        add_files("apps/desktop/tests/connection_auth_state_test.cpp")
 
     target("privacy")
         set_kind("object")
@@ -669,6 +703,8 @@ function setup_targets()
         if is_os("macosx") then
             add_defines("CPPHTTPLIB_USE_CERTS_FROM_MACOSX_KEYCHAIN")
             add_frameworks("Security", "CoreFoundation")
+        elseif is_os("windows") then
+            add_syslinks("Ws2_32", "Crypt32")
         end
 
     target("tools")
@@ -719,6 +755,9 @@ function setup_targets()
             -- headers must see the same definition, without affecting its deps.
             add_defines("CROSSDESK_PORTABLE=1", {public = true})
         end
+        if is_config("CROSSDESK_SUPPORT_ONLY", true) then
+            add_defines("CROSSDESK_SUPPORT_ONLY=1", {public = true})
+        end
         add_deps("rd_log", "desktop_common", "assets", "config_center", "minirtc",
             "single_instance",
             "path_manager", "screen_capturer", "speaker_capturer",
@@ -732,7 +771,8 @@ function setup_targets()
             "apps/desktop/src/platform/common/gui/service_status_runtime.cpp",
             "apps/desktop/src/gui/features/devices/*.cpp", "apps/desktop/src/gui/features/input/*.cpp",
             "apps/desktop/src/gui/features/clipboard/*.cpp", "apps/desktop/src/gui/features/file_transfer/*.cpp",
-            "apps/desktop/src/gui/features/settings/*.cpp", "apps/desktop/src/gui/features/gallery/*.cpp")
+            "apps/desktop/src/gui/features/settings/*.cpp", "apps/desktop/src/gui/features/gallery/*.cpp",
+            "apps/desktop/src/gui/features/support/*.cpp")
         -- Only these translation units consume the application version. Keep
         -- version changes out of the flags for media and the rest of the GUI.
         add_files("apps/desktop/src/gui/application/gui_application.cpp",

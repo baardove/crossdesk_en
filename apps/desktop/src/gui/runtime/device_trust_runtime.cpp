@@ -1,5 +1,7 @@
 #include "runtime/gui_runtime.h"
 
+#include <protocol_version.h>
+
 #include "platform.h"
 #include "rd_log.h"
 
@@ -21,39 +23,57 @@ bool GuiRuntime::TrustedControllerAllowed(const std::string& id) {
     return mirrored_controllers_.contains(id);
   }
 #endif
-  if (!config_center_ || !config_center_->IsTrustedDevicesOnly()) return true;
+  if (!config_center_) return false;
+  const bool trust_required = config_center_->IsTrustedDevicesOnly();
+  const bool approval_required = RequiresHostApproval();
+  if (!trust_required && !approval_required) return true;
   std::lock_guard lock(controller_trust_mutex_);
   const auto it = controller_trust_.find(id);
-  return it != controller_trust_.end() && it->second.IsTrusted(trusted_devices_.get());
+  if (it == controller_trust_.end()) return false;
+  if (it->second.invalid || it->second.closing) return false;
+  if (trust_required && !it->second.IsTrusted(trusted_devices_.get())) return false;
+  if (approval_required && !it->second.approval_granted) return false;
+  return true;
 }
 
 bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* events) {
   if (managed_host_frontend_ && !events->IsDirect()) return TrustedControllerAllowed(id);
-  const bool required = config_center_->IsTrustedDevicesOnly();
+  const bool trust_required = config_center_->IsTrustedDevicesOnly();
+  const bool approval_required = RequiresHostApproval();
+  const bool required = trust_required || approval_required;
   std::lock_guard lock(controller_trust_mutex_);
   const auto previous = controller_trust_.find(id);
   // Non-connected statuses clear this state. Duplicate Connected notifications
   // in the same application session must not restart the challenge or timeout.
   if (previous != controller_trust_.end() && previous->second.events == events) {
     auto& state = previous->second;
-    const bool allowed = !required || state.IsTrusted(trusted_devices_.get());
+    const bool trust_ok = !trust_required || state.IsTrusted(trusted_devices_.get());
+    const bool approval_ok = !state.approval_required || state.approval_granted;
+    const bool allowed = trust_ok && approval_ok && !state.approval_denied;
     state.pending = !allowed;
     return allowed;
   }
   ControllerTrust state;
   state.events = events;
   state.pending = required;
-  state.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  state.approval_required = approval_required;
+  const auto now = std::chrono::steady_clock::now();
+  state.deadline = now + std::chrono::seconds(10);
+  state.approval_deadline = now + std::chrono::seconds(60);
   try {
     if (!trusted_devices_) {
-      state.invalid = true;
-      state.failure_reason = "identity_unavailable";
+      if (trust_required) {
+        state.invalid = true;
+        state.failure_reason = "identity_unavailable";
+      }
     } else {
       state.nonce = TrustedDevices::Nonce();
     }
   } catch (...) {
-    state.invalid = true;
-    state.failure_reason = "challenge_generation_failed";
+    if (trust_required) {
+      state.invalid = true;
+      state.failure_reason = "challenge_generation_failed";
+    }
   }
   controller_trust_[id] = std::move(state);
   return !required;
@@ -90,6 +110,17 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
     if (it != controller_trust_.end() && it->second.events == events) {
       const auto capability = message.find("device_trust_version");
       if (capability != message.end() && *capability == 1) it->second.capable = true;
+      int host_info_pv = protocol::kOriginalProtocolVersion;
+      if (message.contains("host_info") && message["host_info"].is_object()) {
+        const auto& hi = message["host_info"];
+        host_info_pv =
+            protocol::ReadOptionalVersion(hi, "protocol_version")
+                .value_or(protocol::kOriginalProtocolVersion);
+        const auto name = hi.value("host_name", std::string{});
+        if (!name.empty()) it->second.controller_host_name = name;
+      }
+      it->second.protocols =
+          protocol::NegotiateFromHostInfo(host_info_pv, message);
       if (it->second.pending) {
         it->second.early_host_info.assign(data, size);
         return true;
@@ -99,6 +130,30 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
   }
   if (!type_it->is_string()) return false;
   const auto type = type_it->get<std::string>();
+  if (type == "host_approval_pending" || type == "host_approval_accepted" ||
+      type == "host_approval_rejected") {
+    if (message.contains("version") &&
+        protocol::ReadOptionalVersion(message, "version").value_or(0) != 1) {
+      return true;
+    }
+    const auto props = FindRemoteSession(id);
+    if (props && !props->closing_ && props->peer_events_.get() == events) {
+      if (type == "host_approval_pending") {
+        props->host_approval_pending_.store(true);
+        props->host_approval_rejected_.store(false);
+      } else if (type == "host_approval_accepted") {
+        props->host_approval_pending_.store(false);
+      } else {
+        props->host_approval_pending_.store(false);
+        {
+          std::lock_guard lock(props->host_approval_mutex_);
+          props->host_approval_reject_reason_ = message.value("reason", "declined");
+        }
+        props->host_approval_rejected_.store(true);
+      }
+    }
+    return true;
+  }
   if (type.rfind("device_trust_", 0) != 0) return false;
   if (!trusted_devices_) return true;
   try {
@@ -140,29 +195,61 @@ void GuiRuntime::TickControllerTrust() {
     int kind;
     std::string host_info;
     const char* rejection_reason = nullptr;
+    int host_approval_version = protocol::kOriginalProtocolVersion;
   };
   std::vector<Action> actions;
   const auto now = std::chrono::steady_clock::now();
-  const bool required = config_center_->IsTrustedDevicesOnly();
+  const bool trust_required = config_center_ && config_center_->IsTrustedDevicesOnly();
   {
     std::lock_guard lock(controller_trust_mutex_);
     for (auto& [id, state] : controller_trust_) {
       if (managed_host_frontend_ && state.events == peer_events_.get()) continue;
-      if (state.closing) continue;
+      if (state.closing) {
+        if (state.approval_reject_sent &&
+            state.approval_disconnect_at != std::chrono::steady_clock::time_point{} &&
+            now >= state.approval_disconnect_at) {
+          state.approval_disconnect_at = {};
+          actions.push_back({id, state.events, {}, -3, {}, state.approval_reject_reason});
+        }
+        continue;
+      }
+      if (state.approval_required && !state.approval_granted) {
+        if (!state.approval_denied && now >= state.approval_deadline) {
+          state.approval_denied = true;
+          state.approval_reject_reason = "timeout";
+        }
+        if (state.approval_denied) {
+          state.closing = true;
+          state.approval_reject_sent = true;
+          state.approval_disconnect_at = now + std::chrono::milliseconds(200);
+          actions.push_back({id, state.events, {}, -2, {},
+                             state.approval_reject_reason,
+                             state.protocols.host_approval});
+          continue;
+        }
+        if (!state.approval_notified && state.protocols.host_approval >= 1) {
+          state.approval_notified = true;
+          actions.push_back({id, state.events, {}, 2, {}, nullptr,
+                             state.protocols.host_approval});
+        }
+      }
       const bool trusted = state.IsTrusted(trusted_devices_.get());
-      if (required && (state.invalid || (state.verified && !trusted) ||
-                       (!state.verified && now >= state.deadline))) {
+      if (trust_required && (state.invalid || (state.verified && !trusted) ||
+                             (!state.verified && now >= state.deadline))) {
         const char* reason = state.invalid
             ? (state.failure_reason ? state.failure_reason : "invalid_proof")
             : (state.verified ? "public_key_not_trusted" : "proof_timeout");
         state.invalid = true;
         state.closing = true;
         actions.push_back({id, state.events, {}, -1, {}, reason});
-      } else if (state.pending && (!required || trusted)) {
+      } else if (state.pending && (!trust_required || trusted) &&
+                 (!state.approval_required || state.approval_granted)) {
         state.pending = false;
-        actions.push_back({id, state.events, {}, 1, std::exchange(state.early_host_info, {})});
+        actions.push_back({id, state.events, {}, state.approval_required ? 3 : 1,
+                           std::exchange(state.early_host_info, {}), nullptr,
+                           state.protocols.host_approval});
       }
-      if ((required || state.capable) && !state.invalid && !state.verified &&
+      if ((trust_required || state.capable) && !state.invalid && !state.verified &&
           now < state.deadline && now >= state.next_challenge) {
         state.next_challenge = now + std::chrono::seconds(1);
         actions.push_back({id, state.events, state.nonce, 0});
@@ -174,13 +261,37 @@ void GuiRuntime::TickControllerTrust() {
     if (!events || events.get() != action.events) continue;
     auto callback = events->EnterCallback();
     if (!callback) continue;
-    if (action.kind < 0) {
+    if (action.kind == -3) {
+      transfers_.Cancel(events.get(), action.id);
+      remote_input_.Disconnect(action.id);
+      CloseServerController(action.id);
+    } else if (action.kind == -2) {
+      LOG_WARN("Reject controller: host approval {}; id={}",
+               action.rejection_reason ? action.rejection_reason : "declined",
+               action.id);
+      if (action.host_approval_version >= 1) {
+        SendTrustMessage(action.id,
+            {{"type", "host_approval_rejected"},
+             {"version", action.host_approval_version},
+             {"reason", action.rejection_reason ? action.rejection_reason : "declined"}});
+      }
+    } else if (action.kind < 0) {
       LOG_WARN("Reject controller: trusted device verification required; reason={}",
                action.rejection_reason);
       transfers_.Cancel(events.get(), action.id);
       remote_input_.Disconnect(action.id);
       CloseServerController(action.id);
+    } else if (action.kind == 2) {
+      if (action.host_approval_version >= 1) {
+        SendTrustMessage(action.id, {{"type", "host_approval_pending"},
+                                     {"version", action.host_approval_version},
+                                     {"timeout_sec", 60}});
+      }
     } else if (action.kind > 0) {
+      if (action.kind == 3 && action.host_approval_version >= 1) {
+        SendTrustMessage(action.id, {{"type", "host_approval_accepted"},
+                                     {"version", action.host_approval_version}});
+      }
       events->ApplyConnectionStatus(MiniRtcConnectionStatus::MiniRtcConnectionConnected, action.id);
       if (!action.host_info.empty()) {
         const auto wire = events->WireId(action.id);
@@ -192,6 +303,44 @@ void GuiRuntime::TickControllerTrust() {
           {"version", 1}, {"nonce", action.nonce}});
     }
   }
+}
+
+std::optional<GuiRuntime::PendingApprovalRequest> GuiRuntime::CurrentPendingApproval() {
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard lock(controller_trust_mutex_);
+  for (const auto& [id, state] : controller_trust_) {
+    if (state.closing || !state.approval_required || state.approval_granted ||
+        state.approval_denied) {
+      continue;
+    }
+    const auto remaining = std::chrono::duration_cast<std::chrono::seconds>(
+        state.approval_deadline - now).count();
+    PendingApprovalRequest req;
+    req.remote_id = id;
+    req.display_name = state.controller_host_name.empty() ? id : state.controller_host_name;
+    req.remaining_seconds = static_cast<int>(std::max<int64_t>(0, remaining));
+    return req;
+  }
+  return std::nullopt;
+}
+
+void GuiRuntime::RespondToHostApproval(const std::string& remote_id, bool accept) {
+  bool found = false;
+  {
+    std::lock_guard lock(controller_trust_mutex_);
+    auto it = controller_trust_.find(remote_id);
+    if (it != controller_trust_.end() && !it->second.closing &&
+        it->second.approval_required) {
+      found = true;
+      if (accept) {
+        it->second.approval_granted = true;
+      } else {
+        it->second.approval_denied = true;
+        it->second.approval_reject_reason = "declined";
+      }
+    }
+  }
+  if (found) TickControllerTrust();
 }
 
 std::optional<TrustedDevices::Device> GuiRuntime::VerifiedController(const std::string& id) {

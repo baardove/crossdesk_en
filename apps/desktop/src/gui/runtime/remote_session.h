@@ -22,6 +22,7 @@
 
 #include <remote_action.h>
 #include <preview_subscription.h>
+#include <protocol_version.h>
 #include <stream_names.h>
 #include "display_info.h"
 #include "features/gallery/gallery_workspace.h"
@@ -166,6 +167,11 @@ struct RemoteSession {
   bool remember_password_ = false;
   char remote_password_[7] = "";
   ConnectionAuthState connection_auth_;
+  protocol::NegotiatedProtocols negotiated_protocols_;
+  std::atomic<bool> host_approval_pending_{false};
+  std::atomic<bool> host_approval_rejected_{false};
+  std::mutex host_approval_mutex_;
+  std::string host_approval_reject_reason_;
   // Reused across frames by the decode callback thread when a CPU NV12
   // native frame has to be materialized for a renderer that rejects it.
   std::vector<unsigned char> native_cpu_fallback_;

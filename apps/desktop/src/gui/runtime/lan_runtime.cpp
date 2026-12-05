@@ -163,6 +163,16 @@ void GuiRuntime::TickLan() {
     InitializeLan();
   }
 }
+void GuiRuntime::ProbeLan(const std::string& address, unsigned port) {
+  if (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing))
+    return;
+  try {
+    lan_connecting_ = lan_->Probe(address, port, lan_expected_key_);
+    lan_error_.clear();
+  } catch (const std::exception& error) {
+    lan_error_ = error.what();
+  }
+}
 void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
                             std::string password, bool remember_password, bool background) {
   if (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing))

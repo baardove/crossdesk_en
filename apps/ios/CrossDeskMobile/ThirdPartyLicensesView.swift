@@ -63,6 +63,7 @@ struct ComponentSourceMetadata: Decodable {
 struct SourceMetadata: Decodable {
     let revision: String
     let tag: String?
+    let forkVersion: String?
     let isModified: Bool
     let sourceURL: URL
     let buildInstructionsURL: URL
@@ -82,7 +83,8 @@ struct ThirdPartyLicensesView: View {
     var body: some View {
         List {
             Section {
-                LabeledContent(NSLocalizedString("版本", comment: ""), value: appUpdates.currentVersion)
+                LabeledContent(NSLocalizedString("版本", comment: ""), value: SourceMetadata.bundled?.forkVersion ?? appUpdates.currentVersion)
+                    .textSelection(.enabled)
                 if appUpdates.updateAvailable, let appStoreURL = appUpdates.appStoreURL {
                     Link(destination: appStoreURL) {
                         HStack {
@@ -223,10 +225,12 @@ private struct SourceCodeView: View {
                     }
                     Link(NSLocalizedString("查看源码", comment: ""), destination: source.sourceURL)
                     Link(NSLocalizedString("构建说明", comment: ""), destination: source.buildInstructionsURL)
+                    Link(NSLocalizedString("Fork Releases", comment: ""), destination: URL(string: "https://github.com/baardove/crossdesk_en/releases")!)
                 } else {
                     Text(NSLocalizedString("本版本源码信息暂不可用。", comment: ""))
                         .foregroundStyle(.secondary)
                     Link(NSLocalizedString("项目主页", comment: ""), destination: application.sourceURL)
+                    Link(NSLocalizedString("Fork Releases", comment: ""), destination: URL(string: "https://github.com/baardove/crossdesk_en/releases")!)
                 }
             }
         }

@@ -17,6 +17,8 @@
 #include <mutex>
 #include <optional>
 
+#include <protocol_version.h>
+
 #include "lan_auth_limiter.h"
 #include "lan_transport.h"
 #include "minirtc.h"
@@ -41,11 +43,13 @@ struct Session {
   std::string key, session_id, local_id, remote_id, auth_request;
   std::string password, error, observed_host_key;
   bool incoming = false;
+  bool probe_only = false;
+  int negotiated_protocol_version = protocol::kOriginalProtocolVersion;
   uint64_t epoch = 0, receive_seq = 0, send_seq = 0;
   std::chrono::steady_clock::time_point deadline;
   MiniRtcPeerPtr* peer = nullptr;  // Only published/cleared by the manager.
   std::atomic<bool> closing{false}, authorized{false}, ready{false},
-      failed{false};
+      failed{false}, handshake_verified{false};
   std::atomic<int> failure_code{-1};
   std::mutex signal_mutex;
   size_t signal_count = 0, signal_bytes = 0;
@@ -100,6 +104,8 @@ class SessionManager {
   std::optional<ListenerIssue> TakeListenerWarning();
   std::string TakeNewPassword();
   int RetryAfter(const std::string& address, unsigned port) const;
+  SessionPtr Probe(const std::string& address, unsigned port,
+                   const std::string& expected_key = {});
   SessionPtr Connect(const std::string& address, unsigned port,
                      std::string password, const std::string& expected_key = {},
                      bool saved_password = false);

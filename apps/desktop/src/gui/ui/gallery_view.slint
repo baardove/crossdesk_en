@@ -118,6 +118,15 @@ export struct GalleryActionDevice {
     name: string,
     connected: bool,
 }
+export struct SupportQueueItem {
+    device-id: string,
+    host-name: string,
+    user-name: string,
+    note: string,
+    gateway-label: string,
+    platform: string,
+    waiting-text: string,
+}
 
 export component GalleryView inherits Rectangle {
     in property <bool> controlling: false;
@@ -127,6 +136,12 @@ export component GalleryView inherits Rectangle {
     in property <bool> simplified: false;
     in property <bool> fullscreen: false;
     in-out property <int> view-mode: 0; // 0 = Tiles, 1 = Cards, 2 = List
+    in property <[SupportQueueItem]> support-queue;
+    in property <bool> support-queue-configured: false;
+    in property <string> support-queue-error: "";
+    in-out property <bool> support-queue-open: false;
+    callback connect-support-device(string);
+    callback refresh-support-queue();
     callback toggle-simplified;
     callback toggle-fullscreen;
     // Keep long localized actions and the selection summary visible at 640px.
@@ -433,6 +448,54 @@ export component GalleryView inherits Rectangle {
                     }
                 }
             }
+            if root.support-queue-configured || root.support-queue.length > 0: FlatSurface {
+                width: support-btn-row.preferred-width + 18px;
+                height: 24px;
+                border-radius: UiRadius.control;
+                background: root.support-queue-open ? #1d4ed8
+                    : support-btn-touch.has-hover ? #eff6ff
+                    : (root.support-queue.length > 0 ? #ecfdf5 : white);
+                outline-color: root.support-queue-open ? #1d4ed8
+                    : (root.support-queue.length > 0 ? #16a34a : UiSurface.edge);
+                support-btn-row := HorizontalLayout {
+                    padding-left: 9px; padding-right: 9px; spacing: 5px; alignment: center;
+                    Text {
+                        text: FontAwesomeIcons.shield-halved;
+                        font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 10.5px;
+                        color: root.support-queue-open ? white
+                            : (root.support-queue.length > 0 ? #15803d : #475569);
+                        vertical-alignment: center; accessible-role: none;
+                    }
+                    Text {
+                        text: "Support";
+                        font-size: 11px; font-weight: 600;
+                        color: root.support-queue-open ? white
+                            : (root.support-queue.length > 0 ? #15803d : #334155);
+                        vertical-alignment: center; accessible-role: none;
+                    }
+                    if root.support-queue.length > 0: Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: max(16px, support-count-txt.preferred-width + 8px);
+                        height: 15px;
+                        border-radius: 7.5px;
+                        background: root.support-queue-open ? white : #16a34a;
+                        support-count-txt := Text {
+                            text: "" + root.support-queue.length;
+                            font-size: 9.5px; font-weight: 700;
+                            color: root.support-queue-open ? #1d4ed8 : white;
+                            horizontal-alignment: center; vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                }
+                support-btn-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.support-queue-open = !root.support-queue-open;
+                        if root.support-queue-open { root.refresh-support-queue(); }
+                    }
+                }
+            }
             add-menu := GalleryMenuButton {
                 horizontal-padding: root.toolbar-button-padding;
                 width: self.preferred-button-width;
@@ -503,6 +566,113 @@ export component GalleryView inherits Rectangle {
             alternate-text: GalleryStrings.texts[163];
             text: root.batch ? GalleryStrings.texts[164] : GalleryStrings.texts[163];
             clicked => { root.batch = !root.batch; root.action("selection", ""); }
+        }
+    }
+    if root.support-queue-open && root.focused.id == "" && !root.simplified: FlatSurface {
+        x: toolbar.x;
+        y: toolbar.y + toolbar.height + 8px;
+        width: parent.width - toolbar.x * 2;
+        height: min(260px, support-queue-layout.preferred-height + 24px);
+        background: #ffffff;
+        border-radius: UiRadius.surface;
+        outline-color: #cbd5e1;
+        drop-shadow-blur: 14px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #0f172a22;
+        z: 45;
+        TouchArea { }
+        support-queue-layout := VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            HorizontalLayout {
+                height: 24px;
+                spacing: 8px;
+                Text {
+                    text: "Incoming Support Requests (" + root.support-queue.length + ")";
+                    font-size: 12.5px; font-weight: 600; color: #0f172a;
+                    vertical-alignment: center; horizontal-stretch: 1;
+                }
+                CompactButton {
+                    width: 68px; height: 22px; text: "Refresh";
+                    clicked => { root.refresh-support-queue(); }
+                }
+                CompactButton {
+                    width: 56px; height: 22px; text: "Close";
+                    clicked => { root.support-queue-open = false; }
+                }
+            }
+            if root.support-queue-error != "": Text {
+                text: root.support-queue-error;
+                font-size: 11px; color: #b91c1c; wrap: word-wrap;
+            }
+            if root.support-queue.length == 0 && root.support-queue-error == "": Text {
+                text: "No support hosts waiting right now. Share your Support build and Call-Home URL so users appear here automatically.";
+                font-size: 11px; color: #64748b; wrap: word-wrap;
+            }
+            if root.support-queue.length > 0: ScrollView {
+                height: min(192px, support-items-col.preferred-height);
+                viewport-width: self.width - 8px;
+                viewport-height: support-items-col.preferred-height;
+                horizontal-scrollbar-policy: always-off;
+                vertical-scrollbar-policy: as-needed;
+                support-items-col := VerticalLayout {
+                    width: parent.width - 8px;
+                    spacing: 6px; padding: 0px; alignment: start;
+                    for item in root.support-queue: FlatSurface {
+                        height: 54px;
+                        border-radius: UiRadius.control;
+                        background: #f8fafc;
+                        outline-color: #e2e8f0;
+                        HorizontalLayout {
+                            padding-left: 12px; padding-right: 10px; spacing: 10px;
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: 8px; height: 8px; border-radius: 4px;
+                                background: #16a34a;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1; alignment: center; spacing: 2px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: item.host-name != "" ? item.host-name : ("ID " + item.device-id);
+                                        font-size: 12px; font-weight: 600; color: #0f172a;
+                                        overflow: elide;
+                                    }
+                                    if item.user-name != "": Text {
+                                        text: "· " + item.user-name;
+                                        font-size: 11px; color: #475569; overflow: elide;
+                                    }
+                                    if item.platform != "": Rectangle {
+                                        y: (parent.height - self.height) / 2;
+                                        width: plat-txt.preferred-width + 10px; height: 16px;
+                                        border-radius: 4px; background: #e0f2fe;
+                                        plat-txt := Text {
+                                            text: item.platform; font-size: 9.5px; font-weight: 600;
+                                            color: #0369a1; horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: (item.note != "" ? item.note + " · " : "") +
+                                          "ID: " + item.device-id +
+                                          (item.gateway-label != "" ? " · " + item.gateway-label : "") +
+                                          (item.waiting-text != "" ? " · " + item.waiting-text : "");
+                                    font-size: 10.5px; color: #64748b; overflow: elide;
+                                }
+                            }
+                            CompactButton {
+                                y: (parent.height - self.height) / 2;
+                                width: 76px; height: 28px; primary: true; text: "Connect";
+                                clicked => {
+                                    root.support-queue-open = false;
+                                    root.connect-support-device(item.device-id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     grid := TouchArea {

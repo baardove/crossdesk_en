@@ -1,0 +1,256 @@
+name: Build Windows x64 Editions
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_cuda:
+        description: "Enable CUDA hardware codec support"
+        required: false
+        type: boolean
+        default: true
+      support_gateway:
+        description: "Optional default Support gateway (host:port) baked into support.json"
+        required: false
+        type: string
+        default: ""
+      support_call_home_url:
+        description: "Optional default Support Call-Home URL baked into support.json"
+        required: false
+        type: string
+        default: ""
+      support_token:
+        description: "Optional default Support Call-Home Bearer token baked into support.json"
+        required: false
+        type: string
+        default: ""
+      support_title:
+        description: "Optional Support window title baked into support.json"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  XMAKE_MIN_VERSION: "3.1.1"
+  XMAKE_GLOBALDIR: D:\xmake_global
+  CROSSDESK_NO_BRANCH_BUMP: "1"
+
+jobs:
+  build-windows-editions:
+    name: Build Windows x64 (Installer, Portable, Quick-Support)
+    runs-on: windows-2022
+    steps:
+      - name: Cache xmake dependencies
+        uses: actions/cache@v5
+        with:
+          path: D:\xmake_global\.xmake\packages
+          key: "${{ runner.os }}-xmake-deps-intel-${{ github.run_id }}"
+          restore-keys: |
+            ${{ runner.os }}-xmake-deps-intel-
+
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: ${{ env.XMAKE_MIN_VERSION }}
+
+      - name: Resolve and verify versions
+        shell: pwsh
+        run: |
+          python scripts/version.py check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $baseVersion = (python scripts/version.py show desktop --field version).Trim()
+          $fullVersion = (python scripts/version.py show branch --field full).Trim()
+          echo "BASE_VERSION=$baseVersion" >> $env:GITHUB_ENV
+          echo "FULL_VERSION=$fullVersion" >> $env:GITHUB_ENV
+          Write-Host "Resolved BASE_VERSION=$baseVersion FULL_VERSION=$fullVersion"
+
+      - name: Prepare CUDA dependencies
+        if: ${{ inputs.use_cuda }}
+        working-directory: ${{ runner.temp }}
+        shell: pwsh
+        run: |
+          xmake repo -u
+          xmake create cuda
+          Push-Location cuda
+          try {
+            xmake g --theme=plain
+            $cudaPath = ""
+            if (Test-Path "D:\xmake_global\.xmake\packages") {
+              try {
+                $info = xmake require --info "cuda 12.6.3" 2>$null
+                if ($null -ne $info -and $info -ne "") {
+                  $cudaPath = (($info | Select-String installdir).ToString() -replace '.*installdir:\s*','').Trim()
+                }
+              } catch {}
+            }
+            if (-not $cudaPath) {
+              Write-Host "Installing CUDA 12.6.3 package..."
+              xmake require -vy "cuda 12.6.3"
+              $info = xmake require --info "cuda 12.6.3"
+              $cudaPath = (($info | Select-String installdir).ToString() -replace '.*installdir:\s*','').Trim()
+            }
+            echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
+            Write-Host "Resolved CUDA_PATH=$cudaPath"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Prepare NSIS plugins
+        shell: pwsh
+        run: |
+          $url = "https://github.com/DigitalMediaServer/NSIS-INetC-plugin/releases/download/v1.0.5.7/InetC.zip"
+          $out = "$env:RUNNER_TEMP\InetC.zip"
+          Invoke-WebRequest -Uri $url -OutFile $out
+          Expand-Archive $out -DestinationPath "$env:RUNNER_TEMP\InetC" -Force
+          $nsisPluginDir = "C:\Program Files (x86)\NSIS\Plugins\x86-unicode"
+          Copy-Item "$env:RUNNER_TEMP\InetC\x86-unicode\INetC.dll" (Join-Path $nsisPluginDir "INetC.dll") -Force
+          Copy-Item "${{ github.workspace }}\apps\desktop\scripts\windows\nsProcess.dll" (Join-Path $nsisPluginDir "nsProcess.dll") -Force
+
+      - name: Build and verify Standard Windows x64 Installer
+        shell: pwsh
+        run: |
+          $cudaFlag = if ("${{ inputs.use_cuda }}" -eq "true") { "true" } else { "false" }
+          xmake f --CROSSDESK_VERSION=$env:BASE_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=false --CROSSDESK_SUPPORT_ONLY=false -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk support_mode_test windows_unattended_policy_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake run support_mode_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake run windows_unattended_policy_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & "${{ github.workspace }}\apps\desktop\scripts\windows\pkg_x64.ps1" $env:BASE_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $artifactDir = "${{ github.workspace }}\windows-artifacts"
+          New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
+          $installer = "${{ github.workspace }}\apps\desktop\scripts\windows\crossdesk-win-x64-$env:FULL_VERSION.exe"
+          if (!(Test-Path $installer)) {
+            throw "Missing expected installer: $installer"
+          }
+          Copy-Item $installer $artifactDir -Force
+
+      - name: Build Portable Windows x64 Edition
+        shell: pwsh
+        run: |
+          $cudaFlag = if ("${{ inputs.use_cuda }}" -eq "true") { "true" } else { "false" }
+          xmake f --CROSSDESK_VERSION=$env:BASE_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=true --CROSSDESK_SUPPORT_ONLY=false -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $buildDir = "${{ github.workspace }}\build\windows\x64\release"
+          $portableDir = "${{ github.workspace }}\portable"
+          Remove-Item $portableDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+
+          $portableFiles = @(
+            @("crossdesk.exe", "CrossDesk.exe"),
+            @("crossdesk_service.exe", "crossdesk_service.exe"),
+            @("crossdesk_session_helper.exe", "crossdesk_session_helper.exe"),
+            @("crossdesk_privacy_cursor_helper.exe", "crossdesk_privacy_cursor_helper.exe"),
+            @("crossdesk_privacy_window.dll", "crossdesk_privacy_window.dll"),
+            @("slint_cpp.dll", "slint_cpp.dll")
+          )
+          foreach ($file in $portableFiles) {
+            $src = Join-Path $buildDir $file[0]
+            if (!(Test-Path $src)) { throw "Missing portable file: $src" }
+            Copy-Item $src (Join-Path $portableDir $file[1]) -Force
+          }
+          Copy-Item (Join-Path $buildDir "*.dll") $portableDir -Force
+          $driverDir = Join-Path $buildDir "usbmmidd_v2"
+          if (!(Test-Path (Join-Path $driverDir "deviceinstaller64.exe"))) {
+            throw "Missing bundled usbmmidd_v2 driver package: $driverDir"
+          }
+          Copy-Item $driverDir (Join-Path $portableDir "usbmmidd_v2") -Recurse -Force
+
+          $zipPath = "${{ github.workspace }}\windows-artifacts\crossdesk-win-x64-portable-$env:FULL_VERSION.zip"
+          Compress-Archive -Path "$portableDir\*" -DestinationPath $zipPath -Force
+
+      - name: Build Quick-Support Host-Only Windows x64 Edition
+        shell: pwsh
+        env:
+          SUPPORT_GATEWAY: ${{ inputs.support_gateway }}
+          SUPPORT_CALL_HOME_URL: ${{ inputs.support_call_home_url }}
+          SUPPORT_TOKEN: ${{ inputs.support_token }}
+          SUPPORT_TITLE: ${{ inputs.support_title }}
+        run: |
+          $cudaFlag = if ("${{ inputs.use_cuda }}" -eq "true") { "true" } else { "false" }
+          xmake f --CROSSDESK_VERSION=$env:BASE_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=true --CROSSDESK_SUPPORT_ONLY=true -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $buildDir = "${{ github.workspace }}\build\windows\x64\release"
+          $supportDir = "${{ github.workspace }}\support-pkg"
+          Remove-Item $supportDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $supportDir | Out-Null
+
+          foreach ($required in @("crossdesk.exe", "slint_cpp.dll", "crossdesk_privacy_window.dll")) {
+            if (!(Test-Path (Join-Path $buildDir $required))) {
+              throw "Missing required support package file: $required"
+            }
+          }
+
+          Copy-Item (Join-Path $buildDir "crossdesk.exe") (Join-Path $supportDir "CrossDeskSupport.exe") -Force
+          Copy-Item (Join-Path $buildDir "*.dll") $supportDir -Force
+          Copy-Item "${{ github.workspace }}\tools\support-callhome\support.example.json" (Join-Path $supportDir "support.example.json") -Force
+          Copy-Item "${{ github.workspace }}\tools\support-callhome\README.md" (Join-Path $supportDir "SUPPORT_README.md") -Force
+
+          if ($env:SUPPORT_GATEWAY -or $env:SUPPORT_CALL_HOME_URL -or $env:SUPPORT_TOKEN -or $env:SUPPORT_TITLE) {
+            $cfg = [ordered]@{
+              enabled = $true
+              lock_gateway = $true
+              require_host_approval = $true
+              title = if ($env:SUPPORT_TITLE) { $env:SUPPORT_TITLE } else { "CrossDesk Support" }
+              subtitle = "Share this session with your support technician"
+              self_hosted = [bool]$env:SUPPORT_GATEWAY
+              call_home_url = if ($env:SUPPORT_CALL_HOME_URL) { $env:SUPPORT_CALL_HOME_URL } else { "" }
+              call_home_token = if ($env:SUPPORT_TOKEN) { $env:SUPPORT_TOKEN } else { "" }
+              call_home_interval_sec = 10
+            }
+            $gw = if ($env:SUPPORT_GATEWAY) { $env:SUPPORT_GATEWAY.Trim() } else { "" }
+            if ($gw) {
+              if ($gw.Contains(":") -and !$gw.EndsWith("]")) {
+                $idx = $gw.LastIndexOf(":")
+                $cfg["gateway_host"] = $gw.Substring(0, $idx)
+                $cfg["gateway_port"] = [int]$gw.Substring($idx + 1)
+              } else {
+                $cfg["gateway_host"] = $gw
+                $cfg["gateway_port"] = 9099
+              }
+            }
+            $cfg | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 (Join-Path $supportDir "support.json")
+          }
+
+          $zipPath = "${{ github.workspace }}\windows-artifacts\crossdesk-win-x64-support-$env:FULL_VERSION.zip"
+          Compress-Archive -Path "$supportDir\*" -DestinationPath $zipPath -Force
+
+      - name: Generate SHA256SUMS
+        shell: pwsh
+        run: |
+          Push-Location "${{ github.workspace }}\windows-artifacts"
+          try {
+            Get-ChildItem -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name |
+              Get-FileHash -Algorithm SHA256 | ForEach-Object {
+                "$($_.Hash.ToLowerInvariant())  $([System.IO.Path]::GetFileName($_.Path))"
+              } | Out-File -Encoding ascii "SHA256SUMS.txt"
+            Get-Content "SHA256SUMS.txt"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload Windows x64 artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-windows-x64-${{ env.FULL_VERSION }}
+          path: windows-artifacts/
+          if-no-files-found: error

@@ -238,6 +238,12 @@ bool GuiRuntime::PublishSharedIdentity(bool include_config) {
 int GuiRuntime::CreateConnectionPeer() {
   // Tick retries after the old peer's leave notification and socket shutdown.
   if (connection_peer_cleanup_.valid()) return 0;
+  if (!config_center_->HasActiveGateway()) {
+    signal_connected_ = false;
+    device_presence_cache_.SetSignalConnected(false);
+    signal_status_ = MiniRtcSignalStatus::MiniRtcSignalClosed;
+    return -1;
+  }
   {
     std::unique_lock lock(remote_sessions_mutex_);
     peer_events_ = std::make_shared<PeerEventHandler>(*this);
@@ -439,6 +445,7 @@ void GuiRuntime::ReloadRecentConnections() {
   }
   reload_recent_connections_ = false;
 
+  const bool has_active_gw = config_center_->HasActiveGateway();
   const bool active_self_hosted = config_center_->IsSelfHosted();
   const std::string active_gw_host =
       active_self_hosted ? config_center_->GetSignalServerHost()
@@ -450,8 +457,9 @@ void GuiRuntime::ReloadRecentConnections() {
   std::unordered_set<std::string> seen_ids;
   for (auto &conn : recent_connections_) {
     seen_ids.insert(conn.second.remote_id);
-    if (conn.second.lan.address.empty() && conn.second.gateway.host.empty() &&
-        !active_gw_host.empty() && active_gw_port > 0) {
+    if (has_active_gw && conn.second.lan.address.empty() &&
+        conn.second.gateway.host.empty() && !active_gw_host.empty() &&
+        active_gw_port > 0) {
       conn.second.gateway.host = active_gw_host;
       conn.second.gateway.port = active_gw_port;
       conn.second.gateway.self_hosted = active_self_hosted;

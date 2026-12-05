@@ -18,6 +18,7 @@ class ConnectionAuthState {
   struct Snapshot {
     bool password_required = false;
     bool validating = false;
+    bool awaiting_handshake = false;
     bool checking_delivery = false, received = false, unresponsive = false;
     bool incorrect_password = false;
     MiniRtcJoinFailureKind error = MiniRtcJoinFailureKind::Unknown;
@@ -34,18 +35,30 @@ class ConnectionAuthState {
     return state_.validating;
   }
 
+  bool BeginHandshake(Clock::time_point now = Clock::now()) {
+    std::lock_guard lock(mutex_);
+    if (retry_at_ > now) return false;
+    state_ = {};
+    retry_at_ = {};
+    state_.awaiting_handshake = true;
+    state_.validating = true;
+    return true;
+  }
+
   void Rejected(const nlohmann::json& reply,
                 Clock::time_point now = Clock::now()) {
     const auto message = reply.dump();
     const auto failure = MiniRtcParseJoinFailure(message.data(), message.size());
     std::lock_guard lock(mutex_);
+    const bool was_handshake = state_.awaiting_handshake;
     state_ = {};
     state_.error = failure.kind;
     state_.unresponsive = reply.value("error_code", "") == "REMOTE_UNRESPONSIVE";
     state_.incorrect_password =
+        !was_handshake &&
         failure.kind == MiniRtcJoinFailureKind::AuthenticationFailed;
     state_.password_required =
-        state_.incorrect_password ||
+        failure.kind == MiniRtcJoinFailureKind::AuthenticationFailed ||
         failure.kind == MiniRtcJoinFailureKind::PasswordRequired;
     retry_at_ = now + std::chrono::seconds(failure.retry_after);
   }
@@ -59,6 +72,7 @@ class ConnectionAuthState {
   void Complete() {
     std::lock_guard lock(mutex_);
     state_.validating = false;
+    state_.awaiting_handshake = false;
   }
 
   Snapshot Get(Clock::time_point now = Clock::now()) const {

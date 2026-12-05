@@ -2884,6 +2884,32 @@ bool IsCrossDeskServiceInstalled() {
   return true;
 }
 
+bool IsCrossDeskServiceRunning() {
+  SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+  if (manager == nullptr) {
+    return false;
+  }
+
+  SC_HANDLE service =
+      OpenServiceW(manager, kCrossDeskServiceName, SERVICE_QUERY_STATUS);
+  if (service == nullptr) {
+    CloseServiceHandle(manager);
+    return false;
+  }
+
+  SERVICE_STATUS_PROCESS status{};
+  DWORD bytes_needed = 0;
+  const bool running =
+      QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+                           reinterpret_cast<LPBYTE>(&status), sizeof(status),
+                           &bytes_needed) &&
+      status.dwCurrentState == SERVICE_RUNNING;
+
+  CloseServiceHandle(service);
+  CloseServiceHandle(manager);
+  return running;
+}
+
 bool RepairCrossDeskService(const std::wstring& binary_path) {
   const std::filesystem::path service_path(binary_path);
   std::error_code error;

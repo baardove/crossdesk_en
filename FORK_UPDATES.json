@@ -3,6 +3,48 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.8-bom-0.12",
+      "version": "1.7.8-BOM-branch-0.12",
+      "title": "1.7.8-BOM-branch-0.12: iOS Fork Parity, Multi-Gateway, Handshake-First & English README",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- iOS Multi-Gateway Manager & Official Opt-Out: Added multi-gateway management with an Official gateway enable/disable toggle, opt-out security guarantees (No Gateway mode with Direct IP still supported), and per-connection gateway metadata.\n- iOS Handshake-First & Host Approval: Updated iOS Gateway ID and Direct IP connections to complete the initial handshake before prompting for a password (supporting 6-10 character Direct IP passwords), added explicit protocol version negotiation with v0 fallback, and added Host Approval wait/rejection handling.\n- iOS Messages Tabs, Fork Versioning & English Cleanup: Added Original / English Fork tabs in Messages, fork version metadata in About, English-only apps/ios/README.md, Info.plist, and open-source notices.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.11",
+      "version": "1.7.8-BOM-branch-0.11",
+      "title": "1.7.8-BOM-branch-0.11: Explicit Protocol Versioning & Original Fallback",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Explicit Protocol Version Negotiation: Added explicit protocol versioning across Control, Connection Handshake, Host Approval, Direct IP/LAN, and Support Call-Home protocols.\n- Original Upstream Fallback: Every protocol strictly defaults to version 0 (original upstream CrossDesk behavior) whenever a peer or gateway does not exchange a version, preserving byte-for-byte wire compatibility with original hosts, clients, and gateways.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.10",
+      "version": "1.7.8-BOM-branch-0.10",
+      "title": "1.7.8-BOM-branch-0.10: Handshake-First Remote Connection & Password Prompt",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Handshake-First Remote Connections: Both Gateway ID and Direct IP / LAN connections now establish the connection and complete the initial signaling/TLS handshake before prompting for a password. Unreachable, offline, or rejected targets report their error immediately without asking for a password first.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.9",
+      "version": "1.7.8-BOM-branch-0.9",
+      "title": "1.7.8-BOM-branch-0.9: Align Gateway Toggle Switches Rightmost",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Gateways Popover Alignment: Moved custom gateway enable/disable switches to the rightmost edge after edit/delete buttons and matched row widths across Official and custom gateway cards so all toggle switches align vertically.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.8",
+      "version": "1.7.8-BOM-branch-0.8",
+      "title": "1.7.8-BOM-branch-0.8: Official Gateway Enable/Disable Toggle",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Official Gateway Toggle: Added an enable/disable switch for the built-in Official gateway (api.crossdesk.cn:9099) in the Gateways popover.\n- Opt-Out Security Guarantees: When Official is disabled, CrossDesk never connects or falls back to api.crossdesk.cn:9099 by default—automatically switching to an enabled custom gateway when available, or remaining disconnected (No Gateway) until a gateway is enabled.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.7",
+      "version": "1.7.8-BOM-branch-0.7",
+      "title": "1.7.8-BOM-branch-0.7: Windows Service Mode & Host-Only Support Version",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Windows Service Mode: Decoupled background CrossDesk Service from GUI login autostart, added a dedicated Service Mode panel in Settings (install, enable, disable, repair, uninstall, and live status), added --service-mode-* CLI flags, and updated the Windows NSIS installer to English with an optional Service Mode component.\n- Host-Only Support Version: Added Quick-Support mode (--support, sidecar support.json, or CROSSDESK_SUPPORT_ONLY=y) with a predefined gateway, HTTP/HTTPS Call-Home check-in, mandatory host Accept/Decline connection approval, DeskHub Support Queue integration, and a zero-dependency companion Call-Home server (tools/support-callhome/).\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.8-bom-0.6",
       "version": "1.7.8-BOM-branch-0.6",
       "title": "1.7.8-BOM-branch-0.6: DeskHub Method Handshake, English README Sync & Release Build",

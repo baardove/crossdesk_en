@@ -322,6 +322,10 @@ bool GuiRuntime::CanRegisterDevice() {
 }
 
 int GuiRuntime::ForceSignalReconnect(bool register_device) {
+  if (!config_center_->HasActiveGateway()) {
+    LOG_INFO("Signal reconnect skipped: no active gateway");
+    return -1;
+  }
   if (!peer_) {
     LOG_WARN("Signal reconnect requested with no connection peer");
     return -1;
@@ -669,6 +673,20 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
                           bool background, const std::string& gateway_host,
                           int gateway_port, bool gateway_self_hosted) {
   const bool explicit_gw = !gateway_host.empty() && gateway_port > 0;
+  const bool has_active_gw = config_center_->HasActiveGateway();
+  if (!explicit_gw && !has_active_gw) {
+    offline_warning_text_ =
+        "No gateway is enabled. Open Gateways to enable Official or a custom gateway.";
+    show_offline_warning_window_ = true;
+    return -1;
+  }
+  if (explicit_gw && !gateway_self_hosted &&
+      !config_center_->IsOfficialGatewayEnabled()) {
+    offline_warning_text_ =
+        "The Official gateway is disabled. Enable it or select an enabled custom gateway.";
+    show_offline_warning_window_ = true;
+    return -1;
+  }
   const std::string active_gw_host =
       config_center_->IsSelfHosted() ? config_center_->GetSignalServerHost()
                                      : config_center_->GetDefaultServerHost();
@@ -678,7 +696,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
           : config_center_->GetDefaultSignalServerPort();
   const bool different_gw =
       explicit_gw &&
-      (gateway_host != active_gw_host || gateway_port != active_gw_port);
+      (!has_active_gw || gateway_host != active_gw_host ||
+       gateway_port != active_gw_port);
   if (different_gw) {
     bypass_presence_check = true;
   }
@@ -864,13 +883,19 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
       props->remote_password_[sizeof(props->remote_password_) - 1] = '\0';
     }
 
-    // Ask locally before Join; an empty-password round trip is no longer needed.
-    if (!props->connection_auth_.Begin(props->remote_password_)) {
+    // Connect and perform the initial Join handshake before asking for a password.
+    const bool has_password = props->remote_password_[0] != '\0';
+    const bool started = has_password
+                             ? props->connection_auth_.Begin(props->remote_password_)
+                             : props->connection_auth_.BeginHandshake();
+    if (!started) {
       props->rejoin_ = false;
       return 0;
     }
     props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
-    std::string remote_id_with_pwd = remote_id + "@" + props->remote_password_;
+    std::string remote_id_with_pwd =
+        has_password ? (remote_id + "@" + props->remote_password_)
+                     : (remote_id + "@");
     if (props->peer_) {
       ret = MiniRtcJoinConnection(props->peer_, remote_id_with_pwd.c_str());
       if (0 == ret) {

@@ -3,6 +3,7 @@
 #include "runtime/peer_event_handler.h"
 
 #include <app_version.h>
+#include <protocol_version.h>
 #include <remote_action.h>
 #include <stream_names.h>
 #include <nlohmann/json.hpp>
@@ -510,12 +511,20 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->recent_platform_ = remote_action.i.platform;
         props->remote_app_version_ = IsValidAppVersion(remote_action.i.app_version)
                                         ? remote_action.i.app_version : "";
-        // Parse advertised connection methods handshake (optional, backward-compatible).
+        auto negotiated = protocol::NegotiateFromHostInfo(
+            remote_action.i.protocol_version, preview_json);
+        negotiated.lan =
+            props->lan_session_
+                ? props->lan_session_->negotiated_protocol_version
+                : protocol::kOriginalProtocolVersion;
+        props->negotiated_protocols_ = negotiated;
+        // Parse advertised connection methods handshake only when a compatible
+        // handshake protocol version was negotiated (0 = original host).
         std::vector<gallery::ConnectionMethod> discovered;
         std::set<std::string> seen_methods;
         std::string hs_machine_id;
         std::string hs_preferred;
-        if (preview_json.is_object() &&
+        if (negotiated.connection_handshake >= 1 && preview_json.is_object() &&
             preview_json.contains("connection_handshake") &&
             preview_json["connection_handshake"].is_object()) {
           const auto& hs = preview_json["connection_handshake"];

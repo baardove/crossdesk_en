@@ -197,6 +197,7 @@ class CrossDeskServiceHost {
 };
 
 bool IsCrossDeskServiceInstalled();
+bool IsCrossDeskServiceRunning();
 enum class ServiceRegistrationState {
   not_installed,
   current,

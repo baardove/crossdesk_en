@@ -174,6 +174,8 @@ struct HostInfo {
   bool supports_file_browser;
   bool supports_file_clipboard;
   int file_clipboard_version;
+  // Optional; 0 means original upstream protocol (no version exchanged).
+  int protocol_version;
 };
 
 struct ServiceStatus {

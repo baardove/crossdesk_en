@@ -23,8 +23,8 @@ TrustedDevices::Device ReadDevice(const Json& message) {
           message.at("device").get<std::string>()};
 }
 auto ServerSettings(const ConfigCenter& config) {
-  return std::tuple(config.IsSelfHosted(), config.GetSignalServerHost(),
-                    config.GetSignalServerPort());
+  return std::tuple(config.IsSelfHosted(), config.IsOfficialGatewayEnabled(),
+                    config.GetSignalServerHost(), config.GetSignalServerPort());
 }
 }  // namespace
 

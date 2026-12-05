@@ -75,7 +75,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>
 
+#include "platform/windows/executable_path.h"
 #include "platform/windows/gui/folder_dialog.h"
 #include "platform/windows/gui/slint_backend.h"
 #include "platform/windows/gui/session_end_observer.h"
@@ -1338,6 +1340,11 @@ struct GuiApplication::SlintUi {
       std::make_shared<slint::VectorModel<ui::GalleryTile>>();
   std::shared_ptr<slint::VectorModel<ui::GalleryActionDevice>> gallery_selected_model =
       std::make_shared<slint::VectorModel<ui::GalleryActionDevice>>();
+  std::shared_ptr<slint::VectorModel<ui::SupportQueueItem>> support_queue_model =
+      std::make_shared<slint::VectorModel<ui::SupportQueueItem>>();
+  std::string support_queue_signature;
+  std::mutex support_identity_mutex;
+  SupportHostIdentity support_identity_snapshot;
   float pointer_x = 0, pointer_y = 0;
   std::set<int> pressed_mouse_buttons;
   PointerMotion pointer_motion;
@@ -1469,16 +1476,19 @@ struct GuiApplication::SlintUi {
 GuiApplication::GuiApplication() = default;
 GuiApplication::~GuiApplication() = default;
 
-int GuiApplication::Run(bool login_launch) {
+int GuiApplication::Run(bool login_launch, const SupportConfig& support_config) {
+  support_config_ = support_config;
+  const std::string app_profile =
+      support_config_.enabled ? "CrossDeskSupport" : "CrossDesk";
 #ifndef __OHOS__
   // Publish the GUI endpoint before configuration/media initialization, so a
   // second launch can queue activation even while this window is starting.
   auto activation_receiver =
-      std::make_unique<platform::InstanceActivationReceiver>();
+      std::make_unique<platform::InstanceActivationReceiver>(app_profile);
   std::string activation_error;
   activation_receiver->Start(activation_error);
 #endif
-  path_manager_ = std::make_unique<PathManager>("CrossDesk");
+  path_manager_ = std::make_unique<PathManager>(app_profile);
   if (!path_manager_) {
     return -1;
   }
@@ -1492,8 +1502,19 @@ int GuiApplication::Run(bool login_launch) {
   announcements_.SetStorageDirectory(path_manager_->GetCachePath() /
                                      "announcement_reads");
   config_center_ = std::make_unique<ConfigCenter>(cache_path_ + "/config.ini");
+  if (support_config_.enabled) {
+    if (!support_config_.gateway_host.empty()) {
+      config_center_->SetServerEndpoint(support_config_.gateway_host,
+                                        support_config_.gateway_port);
+      config_center_->SetSelfHosted(support_config_.self_hosted);
+    } else if (!support_config_.self_hosted) {
+      config_center_->SetSelfHosted(false);
+    }
+    config_center_->SetRequireHostApproval(true);
+  }
 #ifdef _WIN32
-  if (SupportsServiceAutostart() && SharedHostIdentity::Configured()) {
+  if (!support_config_.enabled && SupportsServiceAutostart() &&
+      SharedHostIdentity::Configured()) {
     // User-session features attach after unlock; the persistent host keeps
     // its transport, capture and input across this transition.
     if (IsUnattendedEnabled() && !IsCurrentSessionUserDesktopActive()) {
@@ -1557,16 +1578,18 @@ int GuiApplication::Run(bool login_launch) {
   if (!InitializeSettings()) return -1;
 #endif
 #ifdef _WIN32
-  // Older credential caches and trust stores are available after settings initialization.
-  MigrateServiceAutostart(true);
-  // Upgrade an already-enabled standalone host before the GUI opens its peer.
-  // Until an identity is attached the GUI can still run on its own identity,
-  // e.g. before its first connection has obtained a device ID.
-  if (SupportsServiceAutostart() && IsUnattendedEnabled() && !shared_identity_) {
-    if (!PrepareSharedGuiIdentity(false))
-      LOG_WARN("Could not upgrade the unattended host; boot startup stays off");
-    else if (config_center_->SetAutostart(true) != 0)
-      return -1;  // Attached to a host that could not be configured.
+  if (!support_config_.enabled) {
+    // Older credential caches and trust stores are available after settings initialization.
+    MigrateServiceAutostart(true);
+    // Upgrade an already-enabled standalone host before the GUI opens its peer.
+    // Until an identity is attached the GUI can still run on its own identity,
+    // e.g. before its first connection has obtained a device ID.
+    if (SupportsServiceAutostart() && IsUnattendedEnabled() && !shared_identity_) {
+      if (!PrepareSharedGuiIdentity(false))
+        LOG_WARN("Could not upgrade the unattended host; boot startup stays off");
+      else if (config_center_->SetAutostart(true) != 0)
+        return -1;  // Attached to a host that could not be configured.
+    }
   }
 #endif
 #if defined(__linux__) && !defined(__OHOS__)
@@ -1599,6 +1622,14 @@ int GuiApplication::Run(bool login_launch) {
   updater_ = std::make_unique<updater::Controller>(path_manager_->GetCachePath());
 #endif
   InitializeUi();
+  if (support_config_.enabled && !support_config_.call_home_url.empty()) {
+    SyncSupportModeUi();
+    support_call_home_.StartHostBeacon(support_config_, [this]() {
+      if (!ui_) return SupportHostIdentity{};
+      std::lock_guard lock(ui_->support_identity_mutex);
+      return ui_->support_identity_snapshot;
+    });
+  }
   LoadForkUpdatesReadIds();
   SyncGatewaysUi();
   SyncForkUpdatesUi();
@@ -1783,10 +1814,22 @@ void GuiApplication::InitializeUi() {
   RegisterFontAwesome(ui_->main->window());
   ConfigurePlatformUiFont(ui_->main);
   ui_->main->set_recent_connections(ui_->recent_model);
+  ui_->main->set_support_mode(support_config_.enabled);
+  ui_->main->set_support_title(UiText(support_config_.title));
+  ui_->main->set_support_subtitle(UiText(support_config_.subtitle));
+  ui_->main->set_support_note(UiText(support_config_.default_note));
+#ifdef _WIN32
+  ui_->main->set_windows_service_panel_visible(!support_config_.enabled);
+  ui_->wall->set_windows_service_panel_visible(!support_config_.enabled);
+  if (!support_config_.enabled) {
+    RefreshWindowsServiceModeUi(true);
+  }
+#endif
   LoadHistoryWorkspace();
   ui_->wall->set_gallery_tiles(ui_->gallery_model);
   ui_->wall->set_gallery_selected_devices(ui_->gallery_selected_model);
   ui_->wall->set_gallery_network_devices(ui_->gallery_network_model);
+  ui_->wall->set_support_queue(ui_->support_queue_model);
   ui_->wall->set_gallery_mode(true);
   ui_->wall->set_custom_titlebar(ui_->main->get_custom_titlebar());
   ui_->wall->set_wayland_titlebar(ui_->main->get_wayland_titlebar());
@@ -2051,6 +2094,9 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
 #endif
   main->set_lock_on_disconnect_enabled(config_center_->IsLockOnDisconnect());
   main->set_trusted_devices_only(config_center_->IsTrustedDevicesOnly());
+  main->set_require_host_approval(config_center_->IsRequireHostApproval());
+  main->set_support_call_home_url(UiText(config_center_->GetSupportCallHomeUrl()));
+  main->set_support_call_home_token(UiText(config_center_->GetSupportCallHomeToken()));
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   main->set_privacy_setting_available(true);
   main->set_lock_on_disconnect_available(true);
@@ -2098,6 +2144,22 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
       SendKeyInput(std::string(text), pressed, ctrl, alt, shift, meta);
   });
   main->on_open_gallery([this] { ShowGalleryWindow(); });
+  main->on_respond_host_approval([this](slint::SharedString id, bool accept) {
+    RespondToHostApproval(std::string(id), accept);
+    SyncHostApprovalUi();
+  });
+  main->on_support_note_changed([this](slint::SharedString note) {
+    support_call_home_.SetNote(std::string(note));
+  });
+  main->on_connect_support_device([this](slint::SharedString id) {
+    ConnectSupportQueueDevice(std::string(id));
+  });
+  main->on_refresh_support_queue([this] { PollSupportQueue(true); });
+#ifdef _WIN32
+  main->on_windows_service_action([this](slint::SharedString action) {
+    HandleWindowsServiceAction(std::string(action));
+  });
+#endif
   main->on_connection_mode_changed([this, main](bool lan_mode) {
     const auto mode = lan_mode ? ConfigCenter::CONNECTION_MODE::DIRECT_IP
                                : ConfigCenter::CONNECTION_MODE::DEVICE_ID;
@@ -2254,6 +2316,12 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     return !password.empty() && clipboard_.SetLocalTextWithoutSync(std::string(password));
   });
   main->on_signal_reconnect_requested([this](bool register_device) {
+    if (!config_center_->HasActiveGateway()) {
+      offline_warning_text_ =
+          "No gateway is enabled. Open Gateways to enable Official or a custom gateway.";
+      show_offline_warning_window_ = true;
+      return;
+    }
 #ifdef _WIN32
     if (DetachedHostFrontend() && service_host_in_other_session_) {
       offline_warning_text_ = localization::host_other_session[localization_language_index_];
@@ -2395,8 +2463,19 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     if (lan_ && lan_connecting_) lan_->Close(lan_connecting_);
     lan_connecting_.reset();
     main->set_lan_connecting(false);
+    main->set_lan_password_required(false);
     lan_error_.clear();
     main->set_lan_message("");
+  });
+  main->on_lan_probe([this, main](slint::SharedString address,
+                                  slint::SharedString port) {
+    try {
+      ProbeLan(std::string(address), lan::ParsePort(std::string(port)));
+    } catch (const std::exception& error) {
+      lan_error_ = error.what();
+    }
+    main->set_lan_connecting(lan_connecting_ != nullptr);
+    main->set_lan_message(UiText(lan_error_));
   });
   main->on_lan_connect([this, main](slint::SharedString address,
                               slint::SharedString port,
@@ -2447,6 +2526,9 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   });
   main->on_select_gateway([this](slint::SharedString id) {
     SelectGatewayFromUi(std::string(id));
+  });
+  main->on_toggle_official_gateway_enabled([this](bool enabled) {
+    ToggleOfficialGatewayEnabledFromUi(enabled);
   });
   main->on_toggle_gateway_enabled(
       [this](slint::SharedString id, bool enabled) {
@@ -3221,6 +3303,15 @@ void GuiApplication::Tick() {
 #endif
   TickLan();
   TickControllerTrust();
+  SyncHostApprovalUi();
+  SyncSupportModeUi();
+  PollSupportQueue(false);
+#ifdef _WIN32
+  if (!support_config_.enabled &&
+      (ui_->main->get_settings_open() || ui_->wall->get_settings_open())) {
+    RefreshWindowsServiceModeUi(false);
+  }
+#endif
   auto& lan_dialog = ui_->Window(ui_->wall->get_lan_open());
   if (LanAvailable()) {
     const auto address = lan_->identity().settings().value("address", "");
@@ -3229,16 +3320,33 @@ void GuiApplication::Tick() {
     ui_->main->set_lan_listening(lan_->listening());
     if (lan_connecting_ && lan_connecting_->authorized) {
       lan_dialog->set_lan_open(false);
+      lan_dialog->set_lan_password_required(false);
       lan_connecting_.reset();
     } else if (lan_connecting_ && lan_connecting_->closing) {
-      const auto& observed = lan_connecting_->observed_host_key;
-      if (!observed.empty()) {
-        lan_dialog->set_lan_key_change(
-            UiText(lan_expected_key_ + "\n↓\n" + observed));
-        lan_dialog->set_lan_access_password("");
-        lan_expected_key_ = observed;
-        lan_saved_password_ = false;
-        lan_error_ = "HostKeyChanged";
+      if (lan_connecting_->handshake_verified) {
+        if (lan_expected_key_.empty() && lan_connecting_->channel &&
+            lan::ValidFingerprint(lan_connecting_->channel->peer_fingerprint)) {
+          lan_expected_key_ = lan_connecting_->channel->peer_fingerprint;
+        }
+        lan_error_.clear();
+        lan_dialog->set_lan_message("");
+        lan_dialog->set_lan_password_required(true);
+      } else {
+        const auto& observed = lan_connecting_->observed_host_key;
+        if (!observed.empty()) {
+          lan_dialog->set_lan_key_change(
+              UiText(lan_expected_key_ + "\n↓\n" + observed));
+          lan_dialog->set_lan_access_password("");
+          lan_expected_key_ = observed;
+          lan_saved_password_ = false;
+          lan_error_ = "HostKeyChanged";
+          lan_dialog->set_lan_password_required(true);
+        } else if (lan_connecting_->error == "InvalidCredentials" ||
+                   lan_connecting_->error == "AuthenticationRateLimited") {
+          lan_dialog->set_lan_password_required(true);
+        } else {
+          lan_dialog->set_lan_password_required(false);
+        }
       }
       lan_connecting_.reset();
     }
@@ -3338,9 +3446,11 @@ void GuiApplication::Tick() {
   HandleSessionCleanup();
   HandlePasswordChangeResult();
   HandleCredentialRecovery();
-  if (!peer_) {
+  if (!peer_ && config_center_->HasActiveGateway()) {
     signal_connection_indicator_.Reset();
     CreateConnectionPeer();
+  } else if (peer_ && !config_center_->HasActiveGateway()) {
+    CloseConnectionPeer();
   }
 #if defined(__linux__) && !defined(__OHOS__)
   HeadlessConsole::Instance().Poll(
@@ -4185,29 +4295,42 @@ void GuiApplication::SyncMainWindow() {
     main->set_release_name(UiText(release_name_));
     main->set_release_date(UiText(release_date_));
     main->set_settings_session_active(HasActiveSession());
+    const bool official_enabled = config_center_->IsOfficialGatewayEnabled();
+    const bool gateway_active = config_center_->HasActiveGateway();
+    main->set_official_gateway_enabled(official_enabled);
+    main->set_gateway_active(gateway_active);
     const bool self_hosted = config_center_->IsSelfHosted();
-    const std::string gw_host = self_hosted
-                                    ? config_center_->GetSignalServerHost()
-                                    : config_center_->GetDefaultServerHost();
-    const int gw_port = self_hosted
-                            ? config_center_->GetSignalServerPort()
-                            : config_center_->GetDefaultSignalServerPort();
-    std::string gw_name = "Official";
-    if (self_hosted) {
-      gw_name = gw_host;
-      const auto active_id = config_center_->GetActiveGatewayId();
-      for (const auto& gw : config_center_->GetSavedGateways()) {
-        if ((!active_id.empty() && gw.id == active_id) ||
-            (gw.host == gw_host && gw.port == gw_port)) {
-          gw_name = gw.name;
-          break;
+    std::string gw_name;
+    std::string gw_endpoint;
+    std::string gw_label;
+    if (!gateway_active) {
+      gw_name = "No Gateway";
+      gw_endpoint = "";
+      gw_label = "Disabled (no active gateway)";
+    } else {
+      const std::string gw_host = self_hosted
+                                      ? config_center_->GetSignalServerHost()
+                                      : config_center_->GetDefaultServerHost();
+      const int gw_port = self_hosted
+                              ? config_center_->GetSignalServerPort()
+                              : config_center_->GetDefaultSignalServerPort();
+      gw_name = "Official";
+      if (self_hosted) {
+        gw_name = gw_host;
+        const auto active_id = config_center_->GetActiveGatewayId();
+        for (const auto& gw : config_center_->GetSavedGateways()) {
+          if ((!active_id.empty() && gw.id == active_id) ||
+              (gw.host == gw_host && gw.port == gw_port)) {
+            gw_name = gw.name;
+            break;
+          }
         }
       }
+      gw_endpoint = gw_host + ":" + std::to_string(gw_port);
+      gw_label =
+          self_hosted ? (gw_name == gw_host ? gw_endpoint : (gw_name + " (" + gw_endpoint + ")"))
+                      : ("Official (" + gw_endpoint + ")");
     }
-    const std::string gw_endpoint = gw_host + ":" + std::to_string(gw_port);
-    const std::string gw_label =
-        self_hosted ? (gw_name == gw_host ? gw_endpoint : (gw_name + " (" + gw_endpoint + ")"))
-                    : ("Official (" + gw_endpoint + ")");
     main->set_active_gateway_name(UiText(gw_name));
     main->set_active_gateway_endpoint(UiText(gw_endpoint));
     main->set_active_gateway_label(UiText(gw_label));
@@ -4465,6 +4588,7 @@ void GuiApplication::SyncConnectionDialog() {
 
 void GuiApplication::SyncPlatformDialogs() {
 #if _WIN32 && CROSSDESK_PORTABLE
+  if (support_config_.enabled) return;
   CheckPortableWindowsService();
   const PortableServiceInstallState state =
       portable_service_install_state_.load(std::memory_order_acquire);
@@ -4825,16 +4949,31 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
               GetRemoteUnlockState(*props) == RemoteUnlockState::service_unavailable
           ? localization::remote_service_unavailable_message[localization_language_index_]
           : std::string{}));
+  const bool approval_rejected = props->host_approval_rejected_.load();
+  const bool approval_pending = !approval_rejected && props->host_approval_pending_.load();
   const bool waiting_for_frame =
+      !approval_rejected && !approval_pending &&
       status == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
       !stream->get_has_frame();
   // Once the peer is connected, the frame-waiting hint replaces the
   // connection status. Keeping these states mutually exclusive also avoids a
   // transient overlap when both properties are synchronized in one tick.
-  stream->set_status_text(UiText(
-          status == MiniRtcConnectionStatus::MiniRtcConnectionConnected
-              ? std::string{}
-              : ConnectionStatusText(status, localization_language_index_)));
+  std::string stream_status_text;
+  if (approval_rejected) {
+    std::string reason;
+    {
+      std::lock_guard lock(props->host_approval_mutex_);
+      reason = props->host_approval_reject_reason_;
+    }
+    stream_status_text = reason == "timeout"
+        ? "Host approval timed out."
+        : "The user at the host declined the connection request.";
+  } else if (approval_pending) {
+    stream_status_text = "Waiting for the user at the host to accept...";
+  } else if (status != MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+    stream_status_text = ConnectionStatusText(status, localization_language_index_);
+  }
+  stream->set_status_text(UiText(stream_status_text));
   stream->set_receiving_text(UiText(
           waiting_for_frame
               ? localization::receiving_screen[localization_language_index_]
@@ -7600,8 +7739,11 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
   if (ui_->Window(gallery_window)->get_receive_folder_pending()) return false;
 #endif
   const auto previous_server = GetSignalServerSettings(*config_center_);
+  const bool previous_gateway_active = config_center_->HasActiveGateway();
   const bool saved = PersistSettingsFromUi(gallery_window);
-  const bool server_changed = previous_server != GetSignalServerSettings(*config_center_);
+  const bool server_changed =
+      previous_server != GetSignalServerSettings(*config_center_) ||
+      previous_gateway_active != config_center_->HasActiveGateway();
   // Individual settings are committed separately. Even if a later setter
   // fails, the saved endpoint and preview preference already apply.
   if (saved || server_changed) ApplySettingsFromConfig(server_changed);
@@ -7835,6 +7977,20 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
         "无法保存可信设备设置，请重试。", localization_language_index_)));
     return false;
   }
+  const bool approval_setting =
+      support_config_.enabled ? true : main->get_require_host_approval();
+  if (config_center_->SetRequireHostApproval(approval_setting) != 0 ||
+      config_center_->SetSupportCallHomeUrl(
+          Trim(std::string(main->get_support_call_home_url()))) != 0 ||
+      config_center_->SetSupportCallHomeToken(
+          Trim(std::string(main->get_support_call_home_token()))) != 0) {
+    main->set_settings_save_error(UiText(localization::Literal(
+        "保存失败，请重试", localization_language_index_)));
+    return false;
+  }
+  if (!config_center_->GetSupportCallHomeUrl().empty()) {
+    PollSupportQueue(true);
+  }
   TickControllerTrust();
   if (!PublishSharedIdentity(true)) {
     main->set_settings_save_error(UiText(localization::Literal(
@@ -7933,7 +8089,9 @@ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
   }
   ApplyLanSettings();
   if (changed_history) return;
-  if (reconnect && !HasActiveSession()) {
+  if (!config_center_->HasActiveGateway()) {
+    CloseConnectionPeer();
+  } else if (reconnect && !HasActiveSession()) {
     // Tick recreates the peer after asynchronous cleanup, using the committed
     // configuration. Keep the application and its console running throughout.
     CloseAllRemoteSessions();
@@ -8003,20 +8161,26 @@ void GuiApplication::SyncGatewaysUi() {
                    gw.port == active_port));
     items.push_back(std::move(row));
   }
+  const bool official_enabled = config_center_->IsOfficialGatewayEnabled();
+  const bool gateway_active = config_center_->HasActiveGateway();
   auto model =
       std::make_shared<slint::VectorModel<ui::SavedGatewayItem>>(std::move(items));
   for (const auto& window : {ui_->main, ui_->wall}) {
     window->set_saved_gateways(model);
     window->set_self_hosted_enabled(self_hosted);
+    window->set_official_gateway_enabled(official_enabled);
+    window->set_gateway_active(gateway_active);
   }
 }
 
 void GuiApplication::SelectGatewayFromUi(const std::string& id) {
   if (!config_center_) return;
   if (id.empty()) {
+    if (!config_center_->IsOfficialGatewayEnabled()) return;
     config_center_->SetActiveGatewayId("");
     config_center_->SetSelfHosted(false);
     ApplySettingsFromConfig(true);
+    PublishSharedIdentity(true);
     SyncGatewaysUi();
     return;
   }
@@ -8028,10 +8192,45 @@ void GuiApplication::SelectGatewayFromUi(const std::string& id) {
       if (config_center_->SetSelfHosted(true) != 0) return;
       config_center_->SetActiveGatewayId(gw.id);
       ApplySettingsFromConfig(true);
+      PublishSharedIdentity(true);
       SyncGatewaysUi();
       return;
     }
   }
+}
+
+void GuiApplication::ToggleOfficialGatewayEnabledFromUi(bool enabled) {
+  if (!config_center_) return;
+  if (config_center_->SetOfficialGatewayEnabled(enabled) != 0) return;
+  if (!enabled) {
+    if (!config_center_->IsSelfHosted()) {
+      const auto saved = config_center_->GetSavedGateways();
+      bool switched = false;
+      for (const auto& gw : saved) {
+        if (gw.enabled) {
+          if (config_center_->SetServerEndpoint(gw.host, gw.port) == 0 &&
+              config_center_->SetSelfHosted(true) == 0) {
+            config_center_->SetActiveGatewayId(gw.id);
+            switched = true;
+          }
+          break;
+        }
+      }
+      if (!switched) {
+        config_center_->SetActiveGatewayId("");
+        config_center_->SetSelfHosted(false);
+      }
+      ApplySettingsFromConfig(true);
+    }
+    PublishSharedIdentity(true);
+  } else {
+    if (!config_center_->IsSelfHosted()) {
+      ApplySettingsFromConfig(true);
+    }
+    PublishSharedIdentity(true);
+  }
+  SyncGatewaysUi();
+  SyncMainWindow();
 }
 
 void GuiApplication::ToggleGatewayEnabledFromUi(const std::string& id,
@@ -8040,6 +8239,7 @@ void GuiApplication::ToggleGatewayEnabledFromUi(const std::string& id,
   auto saved = config_center_->GetSavedGateways();
   bool found = false;
   bool disabled_active = false;
+  const bool was_any_active = config_center_->HasActiveGateway();
   const bool self_hosted = config_center_->IsSelfHosted();
   const std::string active_id = config_center_->GetActiveGatewayId();
   const std::string active_host = config_center_->GetSignalServerHost();
@@ -8059,11 +8259,38 @@ void GuiApplication::ToggleGatewayEnabledFromUi(const std::string& id,
   if (!found) return;
   if (config_center_->SetSavedGateways(saved) != 0) return;
   if (disabled_active) {
-    config_center_->SetActiveGatewayId("");
-    config_center_->SetSelfHosted(false);
+    bool switched = false;
+    for (const auto& gw : saved) {
+      if (gw.enabled) {
+        if (config_center_->SetServerEndpoint(gw.host, gw.port) == 0 &&
+            config_center_->SetSelfHosted(true) == 0) {
+          config_center_->SetActiveGatewayId(gw.id);
+          switched = true;
+        }
+        break;
+      }
+    }
+    if (!switched) {
+      config_center_->SetActiveGatewayId("");
+      config_center_->SetSelfHosted(false);
+    }
     ApplySettingsFromConfig(true);
+    PublishSharedIdentity(true);
+  } else if (enabled && !was_any_active) {
+    for (const auto& gw : saved) {
+      if (gw.id == id) {
+        if (config_center_->SetServerEndpoint(gw.host, gw.port) == 0 &&
+            config_center_->SetSelfHosted(true) == 0) {
+          config_center_->SetActiveGatewayId(gw.id);
+          ApplySettingsFromConfig(true);
+          PublishSharedIdentity(true);
+        }
+        break;
+      }
+    }
   }
   SyncGatewaysUi();
+  SyncMainWindow();
 }
 
 bool GuiApplication::SaveGatewayFromUi(const std::string& edit_id,
@@ -8096,7 +8323,10 @@ bool GuiApplication::SaveGatewayFromUi(const std::string& edit_id,
       trimmed_name.empty() ? normalized_host : trimmed_name;
 
   auto saved = config_center_->GetSavedGateways();
+  const bool was_any_active = config_center_->HasActiveGateway();
   bool active_updated = false;
+  bool added_auto_activate = false;
+  std::string added_id;
   if (edit_id.empty()) {
     int max_num = 0;
     for (const auto& gw : saved) {
@@ -8113,6 +8343,8 @@ bool GuiApplication::SaveGatewayFromUi(const std::string& edit_id,
     entry.host = normalized_host;
     entry.port = *parsed_port;
     entry.enabled = true;
+    added_id = entry.id;
+    added_auto_activate = !was_any_active;
     saved.push_back(std::move(entry));
   } else {
     const std::string active_id = config_center_->GetActiveGatewayId();
@@ -8133,12 +8365,21 @@ bool GuiApplication::SaveGatewayFromUi(const std::string& edit_id,
         localization::self_hosted_save_failed[localization_language_index_]));
     return false;
   }
-  if (active_updated) {
+  if (added_auto_activate) {
+    if (config_center_->SetServerEndpoint(normalized_host, *parsed_port) == 0 &&
+        config_center_->SetSelfHosted(true) == 0) {
+      config_center_->SetActiveGatewayId(added_id);
+      ApplySettingsFromConfig(true);
+      PublishSharedIdentity(true);
+    }
+  } else if (active_updated) {
     config_center_->SetServerEndpoint(normalized_host, *parsed_port);
     ApplySettingsFromConfig(true);
+    PublishSharedIdentity(true);
   }
   main->set_gateway_form_error("");
   SyncGatewaysUi();
+  SyncMainWindow();
   return true;
 }
 
@@ -8162,11 +8403,26 @@ void GuiApplication::DeleteGatewayFromUi(const std::string& id) {
   saved.erase(it, saved.end());
   if (config_center_->SetSavedGateways(saved) != 0) return;
   if (deleted_active) {
-    config_center_->SetActiveGatewayId("");
-    config_center_->SetSelfHosted(false);
+    bool switched = false;
+    for (const auto& gw : saved) {
+      if (gw.enabled) {
+        if (config_center_->SetServerEndpoint(gw.host, gw.port) == 0 &&
+            config_center_->SetSelfHosted(true) == 0) {
+          config_center_->SetActiveGatewayId(gw.id);
+          switched = true;
+        }
+        break;
+      }
+    }
+    if (!switched) {
+      config_center_->SetActiveGatewayId("");
+      config_center_->SetSelfHosted(false);
+    }
     ApplySettingsFromConfig(true);
+    PublishSharedIdentity(true);
   }
   SyncGatewaysUi();
+  SyncMainWindow();
 }
 
 void GuiApplication::ConfirmConnectGateway(const std::string& host, int port,
@@ -8353,13 +8609,20 @@ void GuiApplication::ExportConnectionsWithPasswords() {
       if (destination.extension() != ".json") {
         destination += ".json";
       }
-      const std::string active_gw_host = config_center_->IsSelfHosted()
-                                             ? config_center_->GetSignalServerHost()
-                                             : config_center_->GetDefaultServerHost();
-      const int active_gw_port = config_center_->IsSelfHosted()
-                                     ? config_center_->GetSignalServerPort()
-                                     : config_center_->GetDefaultSignalServerPort();
-      const bool active_gw_self_hosted = config_center_->IsSelfHosted();
+      const bool has_active_gw = config_center_->HasActiveGateway();
+      const bool active_gw_self_hosted =
+          has_active_gw && config_center_->IsSelfHosted();
+      const std::string active_gw_host =
+          has_active_gw
+              ? (active_gw_self_hosted ? config_center_->GetSignalServerHost()
+                                       : config_center_->GetDefaultServerHost())
+              : "";
+      const int active_gw_port =
+          has_active_gw
+              ? (active_gw_self_hosted
+                     ? config_center_->GetSignalServerPort()
+                     : config_center_->GetDefaultSignalServerPort())
+              : 0;
 
       nlohmann::json items = nlohmann::json::array();
       std::set<std::string> seen_keys;
@@ -8574,6 +8837,7 @@ void GuiApplication::ImportConnectionsWithPasswords() {
 }
 
 void GuiApplication::ConnectFromUi(const std::string& input, int mode) {
+  if (support_config_.enabled) return;
   ui_->gallery_auth_id.clear();
   if (Thumbnail::IsLanRecordId(input)) {
     if (!LanAvailable()) return;
@@ -8647,6 +8911,8 @@ void GuiApplication::ConnectFromUi(const std::string& input, int mode) {
       if (has_stored_gw) {
         const std::string official_host = config_center_->GetDefaultServerHost();
         const int official_port = config_center_->GetDefaultSignalServerPort();
+        const bool official_enabled = config_center_->IsOfficialGatewayEnabled();
+        const bool has_active_gw = config_center_->HasActiveGateway();
         const bool active_self_hosted = config_center_->IsSelfHosted();
         const std::string active_host =
             active_self_hosted ? config_center_->GetSignalServerHost()
@@ -8666,11 +8932,17 @@ void GuiApplication::ConnectFromUi(const std::string& input, int mode) {
         };
 
         bool stored_disabled = false;
-        for (const auto& gw : saved_gateways) {
-          if (gw.host == connection.gateway.host &&
-              gw.port == connection.gateway.port) {
-            stored_disabled = !gw.enabled;
-            break;
+        if (!connection.gateway.self_hosted &&
+            connection.gateway.host == official_host &&
+            connection.gateway.port == official_port) {
+          stored_disabled = !official_enabled;
+        } else {
+          for (const auto& gw : saved_gateways) {
+            if (gw.host == connection.gateway.host &&
+                gw.port == connection.gateway.port) {
+              stored_disabled = !gw.enabled;
+              break;
+            }
           }
         }
 
@@ -8700,21 +8972,33 @@ void GuiApplication::ConnectFromUi(const std::string& input, int mode) {
                      connection.gateway.port, connection.gateway.self_hosted,
                      true);
         }
-        // Active gateway next (if different)
-        add_choice("active",
-                   label_for(active_host, active_port, active_self_hosted) +
-                       " (Current)",
-                   active_host, active_port, active_self_hosted, false);
-        // Official gateway
-        add_choice("official", "Official", official_host, official_port, false,
-                   false);
+        if (has_active_gw) {
+          // Active gateway next (if different)
+          add_choice("active",
+                     label_for(active_host, active_port, active_self_hosted) +
+                         " (Current)",
+                     active_host, active_port, active_self_hosted, false);
+        }
+        if (official_enabled) {
+          // Official gateway
+          add_choice("official", "Official", official_host, official_port, false,
+                     false);
+        }
         // All other enabled saved gateways
         for (const auto& gw : saved_gateways) {
           if (!gw.enabled) continue;
           add_choice(gw.id, gw.name, gw.host, gw.port, true, false);
         }
 
+        if (choices.empty()) {
+          offline_warning_text_ =
+              "No gateway is enabled. Open Gateways to enable Official or a custom gateway.";
+          show_offline_warning_window_ = true;
+          return;
+        }
+
         const bool same_as_active =
+            has_active_gw &&
             connection.gateway.host == active_host &&
             connection.gateway.port == active_port;
         if (!same_as_active || stored_disabled || choices.size() > 1) {
@@ -8739,6 +9023,12 @@ void GuiApplication::ConnectFromUi(const std::string& input, int mode) {
           return;
         }
       }
+      if (!has_stored_gw && !config_center_->HasActiveGateway()) {
+        offline_warning_text_ =
+            "No gateway is enabled. Open Gateways to enable Official or a custom gateway.";
+        show_offline_warning_window_ = true;
+        return;
+      }
       ConnectTo(remote_id, connection.password.c_str(),
                 connection.remember_password, false, false,
                 connection.gateway.host, connection.gateway.port,
@@ -8747,6 +9037,12 @@ void GuiApplication::ConnectFromUi(const std::string& input, int mode) {
     }
   }
   if (!found) {
+    if (!config_center_->HasActiveGateway()) {
+      offline_warning_text_ =
+          "No gateway is enabled. Open Gateways to enable Official or a custom gateway.";
+      show_offline_warning_window_ = true;
+      return;
+    }
     ConnectTo(remote_id, "", false);
   }
   if (mode == 1) {
@@ -9243,7 +9539,7 @@ void GuiApplication::ReleaseControl(bool preserve_local_ui) {
 }
 
 void GuiApplication::ShowGalleryWindow() {
-  if (!ui_) return;
+  if (!ui_ || support_config_.enabled) return;
   auto& window = ui_->wall->window();
   if (!window.is_visible()) {
     ReleaseControl();
@@ -11316,7 +11612,298 @@ void GuiApplication::SyncGallery() {
   });
 }
 
+void GuiApplication::SyncHostApprovalUi() {
+  if (!ui_) return;
+  const auto pending = CurrentPendingApproval();
+  if (pending) {
+    if (last_approval_prompt_id_ != pending->remote_id) {
+      last_approval_prompt_id_ = pending->remote_id;
+      ShowMainWindow();
+    }
+    for (const auto& window : {ui_->main, ui_->wall}) {
+      window->set_approval_dialog_open(true);
+      window->set_approval_remote_id(UiText(pending->remote_id));
+      window->set_approval_controller_name(UiText(pending->display_name));
+      window->set_approval_remaining_seconds(pending->remaining_seconds);
+    }
+  } else {
+    last_approval_prompt_id_.clear();
+    for (const auto& window : {ui_->main, ui_->wall}) {
+      window->set_approval_dialog_open(false);
+    }
+  }
+}
+
+void GuiApplication::SyncSupportModeUi() {
+  if (!ui_ || !support_config_.enabled) return;
+  SupportHostIdentity snapshot;
+  snapshot.device_id = client_id_;
+  snapshot.password = password_saved_;
+  snapshot.host_name = GetHostName();
+  const char* user_env = std::getenv("USER");
+#ifdef _WIN32
+  if (!user_env || !user_env[0]) user_env = std::getenv("USERNAME");
+#endif
+  if (user_env && user_env[0]) snapshot.user_name = user_env;
+  snapshot.self_hosted = config_center_->IsSelfHosted();
+  snapshot.gateway_host = snapshot.self_hosted
+      ? config_center_->GetSignalServerHost()
+      : config_center_->GetDefaultServerHost();
+  snapshot.gateway_port = snapshot.self_hosted
+      ? config_center_->GetSignalServerPort()
+      : config_center_->GetDefaultSignalServerPort();
+#ifdef _WIN32
+  snapshot.platform = "windows";
+#elif defined(__APPLE__)
+  snapshot.platform = "macos";
+#elif defined(__linux__)
+  snapshot.platform = "linux";
+#endif
+  snapshot.version = CROSSDESK_VERSION;
+  snapshot.signal_online = signal_connected_.load();
+  {
+    std::lock_guard lock(ui_->support_identity_mutex);
+    ui_->support_identity_snapshot = std::move(snapshot);
+  }
+  const auto call_home = support_call_home_.Status();
+  ui_->main->set_support_call_home_status(UiText(call_home.status_text));
+  ui_->main->set_support_call_home_online(call_home.state == CallHomeState::Online);
+}
+
+void GuiApplication::JoinSupportQueueThread() {
+  if (support_queue_thread_.joinable()) {
+    support_queue_thread_.join();
+  }
+}
+
+void GuiApplication::PollSupportQueue(bool force) {
+  if (!ui_ || !config_center_ || support_config_.enabled) return;
+  const std::string url = config_center_->GetSupportCallHomeUrl();
+  const std::string token = config_center_->GetSupportCallHomeToken();
+  const bool configured = !url.empty();
+  ui_->wall->set_support_queue_configured(configured);
+
+  if (!configured) {
+    if (ui_->support_queue_model->row_count() > 0) {
+      ui_->support_queue_model->set_vector({});
+      ui_->support_queue_signature.clear();
+    }
+    ui_->wall->set_support_queue_error("");
+    return;
+  }
+
+  // Sync latest fetched entries to Slint model on the UI thread.
+  {
+    std::vector<SupportQueueEntry> entries;
+    std::string error;
+    {
+      std::lock_guard lock(support_queue_mutex_);
+      entries = support_queue_entries_;
+      error = support_queue_error_;
+    }
+    std::ostringstream sig;
+    sig << error << '\n';
+    for (const auto& e : entries) {
+      sig << e.device_id << '|' << e.host_name << '|' << e.user_name << '|'
+          << e.note << '|' << e.gateway_host << ':' << e.gateway_port << '|'
+          << e.waiting_seconds << '\n';
+    }
+    const std::string signature = sig.str();
+    if (signature != ui_->support_queue_signature) {
+      ui_->support_queue_signature = signature;
+      std::vector<ui::SupportQueueItem> rows;
+      rows.reserve(entries.size());
+      for (const auto& e : entries) {
+        ui::SupportQueueItem row{};
+        row.device_id = UiText(e.device_id);
+        row.host_name = UiText(e.host_name);
+        row.user_name = UiText(e.user_name);
+        row.note = UiText(e.note);
+        row.gateway_label = UiText(
+            e.gateway_host.empty() ? "Official"
+                                   : (e.gateway_host + ":" + std::to_string(e.gateway_port)));
+        row.platform = UiText(e.platform);
+        row.waiting_text = UiText(std::to_string(std::max<int64_t>(0, e.waiting_seconds)) + "s ago");
+        rows.push_back(std::move(row));
+      }
+      ui_->support_queue_model->set_vector(std::move(rows));
+      ui_->wall->set_support_queue_error(UiText(error));
+    }
+  }
+
+  const bool wall_visible = ui_->wall->window().is_visible() && !ui_->wall->window().is_minimized();
+  if (!force && !wall_visible) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && now - last_support_queue_poll_ < std::chrono::seconds(5)) return;
+  if (support_queue_fetching_.exchange(true)) return;
+  last_support_queue_poll_ = now;
+  JoinSupportQueueThread();
+  support_queue_thread_ = std::thread([this, url, token]() {
+    std::vector<SupportQueueEntry> fetched;
+    std::string error;
+    const bool ok = SupportCallHomeClient::FetchQueue(url, token, fetched, error);
+    {
+      std::lock_guard lock(support_queue_mutex_);
+      if (ok) {
+        support_queue_entries_ = std::move(fetched);
+        support_queue_error_.clear();
+      } else {
+        support_queue_error_ = error;
+      }
+    }
+    support_queue_fetching_.store(false);
+  });
+}
+
+void GuiApplication::ConnectSupportQueueDevice(const std::string& device_id) {
+  if (support_config_.enabled) return;
+  SupportQueueEntry target;
+  bool found = false;
+  {
+    std::lock_guard lock(support_queue_mutex_);
+    for (const auto& entry : support_queue_entries_) {
+      if (entry.device_id == device_id) {
+        target = entry;
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found || target.device_id.empty()) return;
+  ConnectTo(target.device_id, target.password.c_str(), false, true, false,
+            target.gateway_host, target.gateway_port, target.self_hosted);
+}
+
+#ifdef _WIN32
+void GuiApplication::JoinWindowsServiceActionThread() {
+  if (windows_service_action_thread_.joinable()) {
+    windows_service_action_thread_.join();
+  }
+}
+
+void GuiApplication::RefreshWindowsServiceModeUi(bool force) {
+  if (!ui_ || support_config_.enabled) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (force || now - last_windows_service_poll_ >= std::chrono::seconds(2)) {
+    last_windows_service_poll_ = now;
+    if (!windows_service_action_busy_.load()) {
+      const auto queried = QueryWindowsServiceModeStatus();
+      std::lock_guard lock(windows_service_ui_mutex_);
+      windows_service_status_ = queried;
+    }
+  }
+  WindowsServiceModeStatus status;
+  std::string err;
+  {
+    std::lock_guard lock(windows_service_ui_mutex_);
+    status = windows_service_status_;
+    err = windows_service_error_;
+  }
+  const bool busy = windows_service_action_busy_.load();
+  for (const auto& main : {ui_->main, ui_->wall}) {
+    main->set_windows_service_supported(status.supported);
+    main->set_windows_service_installed(status.installed);
+    main->set_windows_service_running(status.running);
+    main->set_windows_service_enabled(status.service_mode_enabled);
+    main->set_windows_service_online(status.host_online);
+    main->set_windows_service_needs_repair(status.needs_repair);
+    main->set_windows_service_busy(busy);
+    main->set_windows_service_status_text(UiText(status.detail));
+    main->set_windows_service_error(UiText(err));
+  }
+}
+
+void GuiApplication::HandleWindowsServiceAction(const std::string& action) {
+  if (support_config_.enabled) return;
+  if (action == "refresh") {
+    {
+      std::lock_guard lock(windows_service_ui_mutex_);
+      windows_service_error_.clear();
+    }
+    RefreshWindowsServiceModeUi(true);
+    return;
+  }
+  if (windows_service_action_busy_.exchange(true)) return;
+  {
+    std::lock_guard lock(windows_service_ui_mutex_);
+    windows_service_error_.clear();
+  }
+  if (action == "enable" && IsAdministratorProcess()) {
+    std::string prep_error;
+    if (!PrepareSharedGuiIdentity(false, &prep_error)) {
+      {
+        std::lock_guard lock(windows_service_ui_mutex_);
+        windows_service_error_ = prep_error.empty()
+            ? "Could not prepare shared machine identity for Service Mode."
+            : prep_error;
+      }
+      windows_service_action_busy_.store(false);
+      RefreshWindowsServiceModeUi(true);
+      return;
+    }
+  }
+  JoinWindowsServiceActionThread();
+  RefreshWindowsServiceModeUi(false);
+  windows_service_action_thread_ = std::thread([this, action]() {
+    std::string error;
+    bool ok = false;
+    if (IsAdministratorProcess()) {
+      if (action == "enable") {
+        ok = SetWindowsServiceMode(true, std::nullopt, error);
+      } else if (action == "disable") {
+        ok = SetWindowsServiceMode(false, std::nullopt, error);
+      } else if (action == "repair") {
+        ok = RepairWindowsServiceMode(error);
+      } else if (action == "uninstall") {
+        ok = UninstallWindowsServiceMode(error);
+      }
+    } else {
+      const wchar_t* flag = nullptr;
+      if (action == "enable") flag = L"--service-mode-enable";
+      else if (action == "disable") flag = L"--service-mode-disable";
+      else if (action == "repair") flag = L"--service-mode-repair";
+      else if (action == "uninstall") flag = L"--service-mode-uninstall";
+      if (flag) {
+        const auto exe = platform::CurrentExecutablePath();
+        const std::wstring dir = exe.parent_path().wstring();
+        const std::wstring exe_w = exe.wstring();
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = L"runas";
+        info.lpFile = exe_w.c_str();
+        info.lpParameters = flag;
+        info.lpDirectory = dir.c_str();
+        info.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&info)) {
+          error = "Administrator permission was cancelled or denied.";
+        } else {
+          WaitForSingleObject(info.hProcess, INFINITE);
+          DWORD exit_code = 1;
+          GetExitCodeProcess(info.hProcess, &exit_code);
+          CloseHandle(info.hProcess);
+          ok = exit_code == 0;
+          if (!ok) error = "Service configuration command failed.";
+        }
+      }
+    }
+    const auto status = QueryWindowsServiceModeStatus();
+    {
+      std::lock_guard lock(windows_service_ui_mutex_);
+      windows_service_status_ = status;
+      windows_service_error_ = ok ? std::string{} : error;
+    }
+    windows_service_action_busy_.store(false);
+  });
+}
+#endif
+
 void GuiApplication::Cleanup() {
+  support_call_home_.Stop();
+  JoinSupportQueueThread();
+#if _WIN32
+  JoinWindowsServiceActionThread();
+#endif
   // Deactivate queued presentation work before sessions/renderers are released.
   // This covers every platform: the wakeup may be invoked from a decoder thread
   // that outlives the window.

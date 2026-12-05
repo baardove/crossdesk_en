@@ -25,9 +25,13 @@ class DirectConnection {
   static bool IsDomain(const std::string& input);
   using Notify =
       std::function<void(MiniRtcConnectionStatus, const std::string&)>;
+  using ProbeNotify =
+      std::function<void(bool, MiniRtcConnectionStatus, const std::string&)>;
   bool Start(MiniRtcPeerPtr* peer, const std::string& endpoint,
              const std::string& password, const std::string& expected_key,
              bool saved, Notify notify);
+  bool Probe(MiniRtcPeerPtr* peer, const std::string& endpoint,
+             const std::string& expected_key, ProbeNotify notify);
   bool Status(MiniRtcConnectionStatus status);
   std::string RemotePeerId() const;
   void Stop();

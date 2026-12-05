@@ -5,12 +5,13 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parents[3]
-REPOSITORY_URL = "https://github.com/kunkundi/crossdesk"
+REPOSITORY_URL = "https://github.com/baardove/crossdesk_en"
 MINIRTC_URL = "https://github.com/kunkundi/minirtc"
 
 
@@ -53,11 +54,21 @@ def source_metadata(require_release=False, tag=None):
     lock_path = REPO / "apps/ios/licenses/sources.json"
     lock = json.loads(lock_path.read_text())
     ref = quote(tag if tag and not dirty else revision, safe="")
+    fork_version = None
+    branch_file = REPO / "BRANCH_VERSION"
+    pbxproj_file = REPO / "apps/ios/CrossDeskMobile.xcodeproj/project.pbxproj"
+    if branch_file.exists() and pbxproj_file.exists():
+        branch_suffix = branch_file.read_text(encoding="utf-8").strip()
+        m = re.search(r"^\s*MARKETING_VERSION = ([^;\r\n]+);",
+                      pbxproj_file.read_text(encoding="utf-8"), re.MULTILINE)
+        if m and branch_suffix:
+            fork_version = f"{m.group(1)}{branch_suffix}"
     return {
         "schemaVersion": 1,
         "repositoryURL": REPOSITORY_URL,
         "revision": revision,
         "tag": tag,
+        "forkVersion": fork_version,
         "isModified": dirty,
         "sourceURL": f"{REPOSITORY_URL}/tree/{ref}",
         "buildInstructionsURL": f"{REPOSITORY_URL}/blob/{ref}/apps/ios/README.md",

@@ -40,6 +40,12 @@ function setup_options_and_dependencies(enable_dependencies)
         set_description("Build CrossDesk as a portable package that stores data beside the executable")
     option_end()
 
+    option("CROSSDESK_SUPPORT_ONLY")
+        set_default(false)
+        set_showmenu(true)
+        set_description("Build CrossDesk as a host-only Quick-Support client")
+    option_end()
+
     -- Keep options discoverable when switching back from a CLI-only build.
     if enable_dependencies == false then
         return

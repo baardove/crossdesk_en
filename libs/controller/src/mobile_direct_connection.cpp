@@ -8,7 +8,43 @@
 namespace crossdesk::mobile_controller {
 namespace {
 constexpr unsigned kDefaultPort = 52888;
+
+std::string FormatDirectError(const lan::Session& session,
+                              MiniRtcConnectionStatus& status_out) {
+  const auto& reason = session.error;
+  status_out = MiniRtcConnectionFailed;
+  if (reason == "InvalidCredentials") {
+    status_out = MiniRtcConnectionIncorrectPassword;
+  } else if (reason == "AuthenticationRateLimited" || reason == "Busy") {
+    status_out = MiniRtcConnectionRemoteUnavailable;
+  } else if (reason == "RemoteClosed") {
+    status_out = MiniRtcConnectionClosed;
+  }
+  if (reason == "LocalNameFailed" || reason == "LocalNameTimeout") {
+    std::string detail = reason == "LocalNameTimeout" ? "域名解析超时" : "无法解析域名";
+    detail += "\n请检查同一局域网、本地名称解析和本地网络权限";
+    return detail;
+  }
+  if (reason == "DnsFailed") return "无法解析域名";
+  if (reason == "DnsTimeout") return "域名解析超时";
+  if (reason == "DnsNoUsableAddress") return "域名没有可用于直连的地址";
+  if (reason == "DirectPortUnreachable") {
+    return "无法连接目标端口\n" +
+           lan::FormatEndpoint(session.target.address, session.target.port);
+  }
+  if (reason == "InvalidCertificate" || reason == "FingerprintMissing") {
+    return "直连证书无效";
+  }
+  if (reason == "IncompatibleProtocol") return "直连协议不兼容";
+  if (reason == "IceConnectionTimeout" || reason == "UnsupportedNetworkPath") {
+    return "请检查直连 UDP 路径";
+  }
+  if (!session.observed_host_key.empty()) {
+    return "HostKeyChanged:" + session.observed_host_key;
+  }
+  return {};
 }
+}  // namespace
 struct DirectConnection::Impl {
   MiniRtcPeerPtr* peer = nullptr;
   std::shared_ptr<lan::Session> session;
@@ -52,37 +88,8 @@ bool DirectConnection::Start(MiniRtcPeerPtr* peer, const std::string& endpoint,
     };
     hooks.closed = [this, notify](const auto& session) {
       if (impl_->stopping) return;
-      const auto& reason = session->error;
-      auto status = MiniRtcConnectionFailed;
-      if (reason == "InvalidCredentials") status = MiniRtcConnectionIncorrectPassword;
-      if (reason == "AuthenticationRateLimited" || reason == "Busy")
-        status = MiniRtcConnectionRemoteUnavailable;
-      if (reason == "RemoteClosed") status = MiniRtcConnectionClosed;
-      std::string detail = reason;
-      if (reason == "LocalNameFailed" || reason == "LocalNameTimeout") {
-        detail = reason == "LocalNameTimeout" ? "域名解析超时" : "无法解析域名";
-        detail += "\n请检查同一局域网、本地名称解析和本地网络权限";
-      } else if (reason == "DnsFailed")
-        detail = "无法解析域名";
-      else if (reason == "DnsTimeout")
-        detail = "域名解析超时";
-      else if (reason == "DnsNoUsableAddress")
-        detail = "域名没有可用于直连的地址";
-      else if (reason == "DirectPortUnreachable")
-        detail =
-            "无法连接目标端口\n" +
-            lan::FormatEndpoint(session->target.address, session->target.port);
-      else if (reason == "InvalidCertificate" || reason == "FingerprintMissing")
-        detail = "直连证书无效";
-      else if (reason == "IncompatibleProtocol")
-        detail = "直连协议不兼容";
-      else if (reason == "IceConnectionTimeout" ||
-               reason == "UnsupportedNetworkPath")
-        detail = "请检查直连 UDP 路径";
-      else if (!session->observed_host_key.empty())
-        detail = "HostKeyChanged:" + session->observed_host_key;
-      else
-        detail.clear();
+      MiniRtcConnectionStatus status = MiniRtcConnectionFailed;
+      const std::string detail = FormatDirectError(*session, status);
       notify(status, detail);
     };
     hooks.error = [](const auto&) {};
@@ -101,6 +108,48 @@ bool DirectConnection::Start(MiniRtcPeerPtr* peer, const std::string& endpoint,
                                                        : std::chrono::milliseconds(10));
       }
       // Manager destruction drains pending preparation before Stop closes the peer.
+    });
+    return true;
+  } catch (const std::exception&) {
+    Stop();
+    return false;
+  }
+}
+
+bool DirectConnection::Probe(MiniRtcPeerPtr* peer, const std::string& endpoint,
+                             const std::string& expected_key,
+                             ProbeNotify notify) {
+  if (!peer || impl_->worker.joinable()) return false;
+  try {
+    impl_->stopping = false;
+    lan::SessionManager::Hooks hooks;
+    hooks.attached = [](const auto&) {};
+    hooks.connected = [](const auto&) {};
+    hooks.closed = [this, notify](const auto& session) {
+      if (impl_->stopping) return;
+      if (session->handshake_verified) {
+        const std::string fingerprint =
+            session->channel ? session->channel->peer_fingerprint : std::string{};
+        notify(true, MiniRtcConnectionConnected, fingerprint);
+        return;
+      }
+      MiniRtcConnectionStatus status = MiniRtcConnectionFailed;
+      const std::string detail = FormatDirectError(*session, status);
+      notify(false, status, detail);
+    };
+    hooks.error = [](const auto&) {};
+    hooks.diagnostic = [](const std::string& line) {
+      std::fprintf(stderr, "CrossDesk LAN probe %s\n", line.c_str());
+    };
+    auto manager = std::make_unique<lan::SessionManager>(peer, std::move(hooks));
+    auto session = manager->Probe(endpoint, kDefaultPort, expected_key);
+    impl_->peer = peer;
+    std::atomic_store(&impl_->session, session);
+    impl_->worker = std::thread([this, manager = std::move(manager), session] {
+      while (!impl_->stopping && !session->closing) {
+        manager->Tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
     });
     return true;
   } catch (const std::exception&) {
