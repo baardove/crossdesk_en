@@ -1,9 +1,11 @@
 #include "diagnostic_export.h"
 
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
+#include <regex>
 #include <sstream>
 #include <string_view>
 #include <utility>
@@ -123,6 +125,22 @@ std::string Platform() {
   return "Linux";
 #endif
 }
+
+std::string RedactSensitiveLogContent(std::string text) {
+  // Redact CrossDesk device credentials formatted as 9-digit-id@password
+  // (optionally prefixed with C-) before exporting logs for public sharing.
+  static const std::regex kDeviceCredential(
+      R"(\b((?:C-)?\d{9})@[A-Za-z0-9]{4,32}\b)");
+  static const std::regex kAuthHeader(
+      R"(((?:authorization|x-api-key|x-goog-api-key)\s*[:=]\s*(?:Bearer\s+)?)[^\s,"'&;]+)",
+      std::regex::icase);
+  static const std::regex kKeyQuery(
+      R"(([?&]key=)[^&\s"']+)");
+  text = std::regex_replace(text, kDeviceCredential, "$1@<REDACTED>");
+  text = std::regex_replace(text, kAuthHeader, "$1<REDACTED>");
+  text = std::regex_replace(text, kKeyQuery, "$1<REDACTED>");
+  return text;
+}
 }  // namespace
 
 std::string DiagnosticFileName() {
@@ -159,7 +177,9 @@ ExportResult ExportDiagnostics(const std::filesystem::path& application_logs,
       input.read(data.data(), static_cast<std::streamsize>(size));
       if (input.bad() || static_cast<size_t>(input.gcount()) != size)
         return {ExportError::read_failed};
-      if (!data.empty()) entries.push_back({name, std::move(data)});
+      if (!data.empty()) {
+        entries.push_back({name, RedactSensitiveLogContent(std::move(data))});
+      }
     }
   } catch (...) {
     return {ExportError::read_failed};
@@ -175,7 +195,7 @@ ExportResult ExportDiagnostics(const std::filesystem::path& application_logs,
       "\nPlatform: " + Platform() +
       "\nProcess bits: " + std::to_string(sizeof(void*) * 8) +
       "\nExported UTC: " + TimeText(now, "%Y-%m-%d %H:%M:%S", true) +
-      "\nActive log files are included as-is, without filtering or redaction.\n"
+      "\nCommon credential patterns (device passwords and API keys) are redacted automatically.\n"
       "Configuration files and screen previews are not included.\n"
       "Review the logs before sharing. GitHub issue attachments are public.\n";
   entries.insert(entries.begin(), {"environment.txt", std::move(info)});

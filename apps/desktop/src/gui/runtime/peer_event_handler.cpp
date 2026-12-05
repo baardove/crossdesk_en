@@ -24,6 +24,9 @@
 #include "rd_log.h"
 #include "rendering/video_frame_diagnostics.h"
 #include "runtime/gui_runtime.h"
+#if __has_include("branch_version_generated.h")
+#include "branch_version_generated.h"
+#endif
 #if defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/headless/headless_console.h"
 #endif

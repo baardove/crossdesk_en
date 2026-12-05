@@ -4,6 +4,7 @@ import { ScrollView, Slider } from "std-widgets.slint";
 import { SettingsSelect } from "settings_controls.slint";
 import { RemoteCursor, AdjustedPointer } from "remote_cursor.slint";
 import { EndpointPopup } from "detail_popup.slint";
+import { BrowserBookmarkItem, AiChatItem, StreamAiSidebar, StreamToolsSettingsDialog } from "stream_tools_panels.slint";
 import { FontAwesomeIcons, IconButton, PrimaryButton, SecondaryButton, DialogSurface, ImGuiFontStyle, ControlStyle, ButtonStyle, ScrollingText, HoverTooltip } from "common.slint";
 
 export struct FileTransferEntry {
@@ -82,6 +83,10 @@ export global StreamStrings {
     in-out property <string> stats-encryption: "Encryption";
     in-out property <string> stats-encryption-enabled: "Enabled";
     in-out property <string> stats-encryption-disabled: "Disabled";
+    in-out property <string> ssh-terminal: "SSH Terminal to Host";
+    in-out property <string> browser-shortcuts: "Browser Shortcuts";
+    in-out property <string> ai-assistant: "AI Assistant";
+    in-out property <string> tools-settings: "Tools & AI Settings";
 }
 
 struct ControlBarTooltip {
@@ -381,6 +386,16 @@ export component StreamWindow inherits Window {
     default-font-size: ImGuiFontStyle.base;
 
     in property <bool> custom-titlebar: false;
+    in property <bool> topbar-controls-hosted: false;
+    in-out property <bool> topbar-tools-expanded: true;
+    changed topbar-tools-expanded => {
+        if !root.topbar-tools-expanded { root.close-control-menus(); }
+    }
+    private property <bool> topbar-active:
+        (root.topbar-controls-hosted || root.custom-titlebar) && !root.fullscreen-enabled;
+    in-out property <bool> ai-sidebar-open: false;
+    out property <length> ai-sidebar-width:
+        root.ai-sidebar-open ? min(360px, max(260px, root.width * 0.34)) : 0px;
     in property <bool> control-hand-cursor-supported: true;
     in property <bool> native-video-enabled: false;
     // Export the actual input surface in logical pixels. Native rendering and
@@ -403,7 +418,59 @@ export component StreamWindow inherits Window {
     in property <bool> remote-update-visible: false;
     in property <bool> privacy-unlock-visible: false;
     in property <bool> privacy-can-lock: false;
-    out property <bool> modal-visible: root.remote-update-visible || root.privacy-unlock-visible;
+    in-out property <bool> tools-settings-open: false;
+    in-out property <int> tools-settings-tab: 0;
+    in property <string> resolved-host-address: "";
+    in property <[string]> terminal-options;
+    in-out property <int> terminal-index: 0;
+    in-out property <string> custom-terminal-command: "";
+    in property <bool> show-custom-terminal: false;
+    in property <[string]> browser-options;
+    in-out property <int> browser-index: 0;
+    in-out property <string> custom-browser-command: "";
+    in property <bool> show-custom-browser: false;
+    in-out property <string> ssh-default-user: "";
+    in-out property <string> ssh-default-port: "22";
+    in-out property <string> device-host-override: "";
+    in-out property <string> device-ssh-user-override: "";
+    in-out property <string> device-ssh-port-override: "";
+    in property <[BrowserBookmarkItem]> browser-bookmarks;
+    in property <string> tools-settings-feedback: "";
+
+    in property <string> ai-provider-label: "OpenAI";
+    in property <string> ai-model-label: "gpt-5.4";
+    in property <bool> ai-has-api-key: false;
+    in property <bool> ai-busy: false;
+    in property <string> ai-status-text: "";
+    in property <[AiChatItem]> ai-messages;
+    in-out property <string> ai-draft-text: "";
+    in-out property <int> ai-provider-index: 0;
+    in property <[string]> ai-model-options;
+    in-out property <int> ai-model-index: 0;
+    in property <bool> ai-models-loading: false;
+    in property <string> ai-models-status: "";
+    in-out property <string> ai-custom-model: "";
+    in-out property <string> ai-api-key: "";
+    in-out property <string> ai-base-url: "";
+    in-out property <bool> ai-allow-control: true;
+    in-out property <bool> ai-show-tool-windows: true;
+
+    callback open-ssh-terminal;
+    callback open-browser-bookmark(int);
+    callback prepare-tools-settings(int);
+    callback terminal-option-changed(int);
+    callback browser-option-changed(int);
+    callback ai-provider-changed(int);
+    callback ai-model-changed(int);
+    callback ai-refresh-models;
+    callback add-browser-bookmark(string, string, string, string, string);
+    callback delete-browser-bookmark(int);
+    callback save-tools-settings;
+    callback ai-send-message(string);
+    callback ai-stop-generation;
+    callback ai-clear-chat;
+
+    out property <bool> modal-visible: root.remote-update-visible || root.privacy-unlock-visible || root.tools-settings-open;
     callback dismiss-privacy-unlock;
     callback lock-privacy;
     callback dismiss-remote-update;
@@ -542,9 +609,14 @@ export component StreamWindow inherits Window {
     private property <length> stats-header-height: 18px;
     private property <length> stats-content-height:
         root.stats-header-height + root.stats-rows.length * root.stats-row-height + 114px;
+    private property <length> stats-panel-width:
+        root.topbar-active ? min(360px, video.width - 12px) : control.width;
+    private property <length> stats-panel-x:
+        root.topbar-active ? max(4px, video.width - root.stats-panel-width - 8px) : control.x;
     private property <length> stats-panel-height:
-        min(root.stats-content-height + 16px, max(0px, video.height - root.control-toolbar-height - root.control-panel-gap));
-    private property <length> stats-panel-y: root.control-panel-y(root.stats-panel-height);
+        min(root.stats-content-height + 16px, max(0px, video.height - (root.topbar-active ? 16px : root.control-toolbar-height + root.control-panel-gap)));
+    private property <length> stats-panel-y:
+        root.topbar-active ? 6px : root.control-panel-y(root.stats-panel-height);
     private property <length> file-panel-x: 18px;
     private property <length> file-panel-y: video.height - min(210px, video.height * 0.35);
     private property <length> file-panel-width: min(430px, video.width * 0.6);
@@ -553,9 +625,24 @@ export component StreamWindow inherits Window {
     private property <bool> display-menu-animation-enabled: false;
     private property <float> display-menu-progress: 0.0;
     private property <length> display-menu-height: min(180px, root.displays.length * 30px + 16px);
-    private property <length> display-menu-y: root.control-panel-y(root.display-menu-height);
+    private property <length> display-menu-x:
+        root.topbar-active ? max(4px, video.width - 188px) : control.x + display-button.x;
+    private property <length> display-menu-y:
+        root.topbar-active ? 6px : root.control-panel-y(root.display-menu-height);
     private property <bool> shortcut-menu-open: false;
-    private property <length> shortcut-menu-y: root.control-panel-y(root.shortcut-menu-height);
+    private property <length> shortcut-menu-x:
+        root.topbar-active ? max(4px, video.width - 188px) : control.x + shortcut-button.x;
+    private property <length> shortcut-menu-y:
+        root.topbar-active ? 6px : root.control-panel-y(root.shortcut-menu-height);
+    in-out property <bool> browser-menu-open: false;
+    private property <length> browser-menu-width: min(260px, video.width - 8px);
+    private property <length> browser-menu-height:
+        min(240px, max(1, root.browser-bookmarks.length) * 32px + 54px);
+    private property <length> browser-menu-x:
+        root.topbar-active ? max(4px, video.width - root.browser-menu-width - 8px)
+            : min(max(4px, control.x + browser-button.x), video.width - root.browser-menu-width - 4px);
+    private property <length> browser-menu-y:
+        root.topbar-active ? 6px : root.control-panel-y(root.browser-menu-height);
     in-out property <bool> video-menu-open: false;
     changed video-menu-open => { if !self.video-menu-open { root.commit-input-sensitivity(); } }
     private property <length> video-menu-width: min(320px, video.width - 8px);
@@ -564,19 +651,26 @@ export component StreamWindow inherits Window {
         + 2 * (18px + 4px + 27px + 8px) + (root.sensitivity-error == "" ? 0px : 28px)
         + (root.remote-resolution-visible ? 57px + (root.remote-resolution-feedback == "" ? 0px : 32px) : 0px);
     private property <length> video-menu-height: min(root.settings-content-height,
-        max(control.y, video.height - control.y - root.control-toolbar-height) - root.control-panel-gap);
-    private property <length> video-menu-x: min(max(4px, control.x + video-button.x), video.width - root.video-menu-width - 4px);
-    private property <length> video-menu-y: root.control-panel-y(root.video-menu-height);
-    private property <bool> disconnect-menu-open: false;
+        root.topbar-active ? max(120px, video.height - 16px)
+            : max(control.y, video.height - control.y - root.control-toolbar-height) - root.control-panel-gap);
+    private property <length> video-menu-x:
+        root.topbar-active ? max(4px, video.width - root.video-menu-width - 8px)
+            : min(max(4px, control.x + video-button.x), video.width - root.video-menu-width - 4px);
+    private property <length> video-menu-y:
+        root.topbar-active ? 6px : root.control-panel-y(root.video-menu-height);
+    in-out property <bool> disconnect-menu-open: false;
     private property <length> disconnect-menu-width: min(220px, video.width - 8px);
     private property <length> disconnect-menu-height:
         disconnect-actions.y + disconnect-actions.height + 12px;
-    private property <length> disconnect-menu-x: min(max(4px,
-        control.x + close-button.x + close-button.width - root.disconnect-menu-width),
-        video.width - root.disconnect-menu-width - 4px);
-    private property <length> disconnect-menu-y: root.control-panel-y(root.disconnect-menu-height);
+    private property <length> disconnect-menu-x:
+        root.topbar-active ? max(4px, video.width - root.disconnect-menu-width - 8px)
+            : min(max(4px, control.x + close-button.x + close-button.width - root.disconnect-menu-width),
+                  video.width - root.disconnect-menu-width - 4px);
+    private property <length> disconnect-menu-y:
+        root.topbar-active ? 6px : root.control-panel-y(root.disconnect-menu-height);
     private property <bool> control-menu-open:
-        root.display-menu-open || root.shortcut-menu-open || root.video-menu-open || root.disconnect-menu-open;
+        root.display-menu-open || root.shortcut-menu-open || root.video-menu-open
+            || root.browser-menu-open || root.disconnect-menu-open;
     out property <bool> local-input-active: root.modal-visible || root.control-menu-open;
     changed control-menu-open => {
         root.keyboard-focus-changed(!root.control-menu-open && !root.modal-visible && input-focus.has-focus);
@@ -693,6 +787,10 @@ export component StreamWindow inherits Window {
                 if audio-button.has-hover { return audio-button.tooltip-info; }
                 if file-button.has-hover { return file-button.tooltip-info; }
                 if stats-button.has-hover { return stats-button.tooltip-info; }
+                if ssh-button.has-hover { return ssh-button.tooltip-info; }
+                if browser-button.has-hover { return browser-button.tooltip-info; }
+                if ai-button.has-hover { return ai-button.tooltip-info; }
+                if gear-button.has-hover { return gear-button.tooltip-info; }
                 if root.fullscreen-enabled && minimize-button.has-hover { return minimize-button.tooltip-info; }
                 if fullscreen-button.has-hover { return fullscreen-button.tooltip-info; }
                 if close-button.has-hover { return close-button.tooltip-info; }
@@ -744,7 +842,50 @@ export component StreamWindow inherits Window {
         root.display-menu-open = false;
         root.shortcut-menu-open = false;
         root.video-menu-open = false;
+        root.browser-menu-open = false;
         root.disconnect-menu-open = false;
+    }
+
+    public function toggle-display-menu() {
+        let open = !root.display-menu-open;
+        root.close-control-menus();
+        root.display-menu-open = open;
+        if open { display-menu-open-timer.running = true; }
+    }
+
+    public function toggle-shortcut-menu() {
+        let open = !root.shortcut-menu-open;
+        root.close-control-menus();
+        if root.secure-attention-supported { root.shortcut-menu-open = open; }
+    }
+
+    public function toggle-video-menu() {
+        let open = !root.video-menu-open;
+        root.close-control-menus();
+        root.video-menu-open = open;
+    }
+
+    public function toggle-browser-menu() {
+        let open = !root.browser-menu-open;
+        root.close-control-menus();
+        root.browser-menu-open = open;
+    }
+
+    public function toggle-disconnect-menu() {
+        let open = !root.disconnect-menu-open;
+        root.close-control-menus();
+        root.disconnect-menu-open = open;
+    }
+
+    public function toggle-ai-sidebar() {
+        root.ai-sidebar-open = !root.ai-sidebar-open;
+    }
+
+    public function open-tools-settings-tab(tab: int) {
+        root.close-control-menus();
+        root.tools-settings-tab = tab;
+        root.prepare-tools-settings(tab);
+        root.tools-settings-open = true;
     }
 
     // Clear UI input ownership when C++ releases the remote input.
@@ -930,28 +1071,30 @@ export component StreamWindow inherits Window {
 
     is-local-control-area(pointer-x, pointer-y) => {
         if root.modal-visible { return true; }
-        let over-control = pointer-x >= root.control-surface-x
+        let over-control = !root.topbar-active
+            && pointer-x >= root.control-surface-x
             && pointer-x <= root.control-surface-x + root.control-surface-width
             && pointer-y >= control.y
             && pointer-y <= control.y + control.height;
-        let over-stats = root.stats-visible && root.control-content-visible
-            && pointer-x >= control.x && pointer-x <= control.x + control.width
+        let over-stats = root.stats-visible && (root.topbar-active || root.control-content-visible)
+            && pointer-x >= root.stats-panel-x && pointer-x <= root.stats-panel-x + root.stats-panel-width
             && pointer-y >= root.stats-panel-y && pointer-y <= root.stats-panel-y + root.stats-panel-height;
-        let display-menu-x = control.x + display-button.x;
         let over-display-menu = root.display-menu-open
-            && pointer-x >= display-menu-x
-            && pointer-x <= display-menu-x + 180px
+            && pointer-x >= root.display-menu-x
+            && pointer-x <= root.display-menu-x + 180px
             && pointer-y >= root.display-menu-y
             && pointer-y <= root.display-menu-y + root.display-menu-height;
-        let shortcut-menu-x = control.x + shortcut-button.x;
         let over-shortcut-menu = root.secure-attention-supported && root.shortcut-menu-open
-            && pointer-x >= shortcut-menu-x
-            && pointer-x <= shortcut-menu-x + 180px
+            && pointer-x >= root.shortcut-menu-x
+            && pointer-x <= root.shortcut-menu-x + 180px
             && pointer-y >= root.shortcut-menu-y
             && pointer-y <= root.shortcut-menu-y + root.shortcut-menu-height;
         let over-video-menu = root.video-menu-open
             && pointer-x >= root.video-menu-x && pointer-x <= root.video-menu-x + root.video-menu-width
             && pointer-y >= root.video-menu-y && pointer-y <= root.video-menu-y + root.video-menu-height;
+        let over-browser-menu = root.browser-menu-open
+            && pointer-x >= root.browser-menu-x && pointer-x <= root.browser-menu-x + root.browser-menu-width
+            && pointer-y >= root.browser-menu-y && pointer-y <= root.browser-menu-y + root.browser-menu-height;
         let over-disconnect-menu = root.disconnect-menu-open
             && pointer-x >= root.disconnect-menu-x && pointer-x <= root.disconnect-menu-x + root.disconnect-menu-width
             && pointer-y >= root.disconnect-menu-y && pointer-y <= root.disconnect-menu-y + root.disconnect-menu-height;
@@ -959,7 +1102,7 @@ export component StreamWindow inherits Window {
             && pointer-x >= root.file-panel-x && pointer-x <= root.file-panel-x + root.file-panel-width
             && pointer-y >= root.file-panel-y && pointer-y <= root.file-panel-y + root.file-panel-height;
         return over-control || over-stats || over-display-menu || over-shortcut-menu
-            || over-video-menu || over-disconnect-menu || over-file-panel;
+            || over-video-menu || over-browser-menu || over-disconnect-menu || over-file-panel;
     }
 
     begin-control-drag(press-x, press-y) => {
@@ -1008,19 +1151,19 @@ export component StreamWindow inherits Window {
             z: 100;
 
             Text {
-                x: 120px;
-                width: parent.width - 240px;
+                x: 12px;
+                width: max(80px, parent.width - 490px);
                 height: parent.height;
                 text: root.session-title;
                 color: root.window-active ? #3d3d3d : #747474;
                 font-size: 12px;
                 font-weight: 600;
-                horizontal-alignment: center;
+                horizontal-alignment: left;
                 vertical-alignment: center;
                 overflow: elide;
             }
             stream-title-drag-area := TouchArea {
-                width: parent.width - 120px;
+                width: max(80px, parent.width - 480px);
                 property <int> phase: self.pressed ? 1 : 0;
                 changed phase => {
                     root.stream-title-drag(phase, self.mouse-x, self.mouse-y);
@@ -1032,6 +1175,121 @@ export component StreamWindow inherits Window {
                 }
                 double-clicked => {
                     root.toggle-maximize-stream-window();
+                }
+            }
+            // Combined right-aligned top bar tools on the same row as window controls.
+            HorizontalLayout {
+                x: parent.width - self.preferred-width - 124px;
+                y: 4px;
+                height: 24px;
+                spacing: 3px;
+                ControlBarButton {
+                    width: 24px; height: 24px;
+                    show-logo: true;
+                    tooltip: root.topbar-tools-expanded ? "Collapse Tools" : "Expand Tools";
+                    clicked => {
+                        if root.topbar-tools-expanded { root.close-control-menus(); }
+                        root.topbar-tools-expanded = !root.topbar-tools-expanded;
+                    }
+                }
+                if root.topbar-tools-expanded: HorizontalLayout {
+                    height: 24px;
+                    spacing: 3px;
+                    Rectangle {
+                        width: 5px; height: 24px;
+                        SurfaceSeparator { x: 2px; y: 5px; width: 1px; height: 14px; vertical: true; outline-color: UiSurface.separator; }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.display; badge: root.selected-display + 1;
+                        tooltip: StreamStrings.select-display;
+                        clicked => { root.toggle-display-menu(); }
+                    }
+                    if root.secure-attention-supported: ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.keyboard; tooltip: StreamStrings.send-shortcut;
+                        clicked => { root.toggle-shortcut-menu(); }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.computer-mouse; slashed: !root.mouse-control-enabled;
+                        tooltip: root.mouse-control-enabled ? StreamStrings.release-mouse : StreamStrings.control-mouse;
+                        clicked => { root.close-control-menus(); root.toggle-mouse-control(); }
+                    }
+                    if root.privacy-visible: ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.user-secret;
+                        slashed: root.privacy-off && !root.privacy-unsupported;
+                        muted: root.privacy-unsupported;
+                        selected: root.privacy-active;
+                        action-enabled: root.privacy-can-toggle;
+                        clicked => { root.close-control-menus(); root.toggle-privacy(); }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.volume-high; slashed: !root.audio-enabled;
+                        tooltip: root.audio-enabled ? StreamStrings.mute : StreamStrings.audio;
+                        clicked => { root.close-control-menus(); root.toggle-audio(); }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.folder-open; tooltip: StreamStrings.select-file;
+                        clicked => { root.close-control-menus(); root.select-file(); }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.sliders; selected: root.video-menu-open;
+                        tooltip: StreamStrings.settings;
+                        clicked => { root.toggle-video-menu(); }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.signal; selected: root.stats-visible;
+                        tooltip: root.stats-visible ? StreamStrings.hide-stats : StreamStrings.show-stats;
+                        clicked => { root.close-control-menus(); root.toggle-stats(); }
+                    }
+                    Rectangle {
+                        width: 5px; height: 24px;
+                        SurfaceSeparator { x: 2px; y: 5px; width: 1px; height: 14px; vertical: true; outline-color: UiSurface.separator; }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 11px;
+                        icon: FontAwesomeIcons.terminal; tooltip: StreamStrings.ssh-terminal;
+                        clicked => { root.close-control-menus(); root.open-ssh-terminal(); }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.globe; selected: root.browser-menu-open;
+                        tooltip: StreamStrings.browser-shortcuts;
+                        clicked => { root.toggle-browser-menu(); }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.wand-magic-sparkles; selected: root.ai-sidebar-open;
+                        tooltip: StreamStrings.ai-assistant;
+                        clicked => { root.toggle-ai-sidebar(); }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.gear; selected: root.tools-settings-open;
+                        tooltip: StreamStrings.tools-settings;
+                        clicked => { root.open-tools-settings-tab(0); }
+                    }
+                    Rectangle {
+                        width: 5px; height: 24px;
+                        SurfaceSeparator { x: 2px; y: 5px; width: 1px; height: 14px; vertical: true; outline-color: UiSurface.separator; }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.expand; tooltip: StreamStrings.fullscreen;
+                        clicked => { root.close-control-menus(); root.toggle-fullscreen(); }
+                    }
+                    ControlBarButton {
+                        width: 24px; height: 24px; icon-size: 12px;
+                        icon: FontAwesomeIcons.xmark; danger: true; selected: root.disconnect-menu-open;
+                        tooltip: StreamStrings.disconnect;
+                        clicked => { root.toggle-disconnect-menu(); }
+                    }
                 }
             }
             stream-minimize-button := Rectangle {
@@ -1153,7 +1411,9 @@ export component StreamWindow inherits Window {
             clip: true;
 
         video := Rectangle {
+            x: 0px;
             y: 0px;
+            width: parent.width - root.ai-sidebar-width;
             height: parent.height - self.y;
             background: root.native-video-enabled ? transparent : black;
             clip: true;
@@ -1196,6 +1456,9 @@ export component StreamWindow inherits Window {
                 focus-gained => { root.keyboard-focus-changed(!root.control-menu-open && !root.modal-visible); }
                 focus-lost => { root.keyboard-focus-changed(false); }
                 key-pressed(event) => {
+                    if event.modifiers.meta && event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt && (event.text == "s" || event.text == "S") {
+                        return reject;
+                    }
                     if !root.modal-visible && !root.control-menu-open {
                         root.key-input(event.text, true, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
                     }
@@ -1271,7 +1534,8 @@ export component StreamWindow inherits Window {
             control := Rectangle {
                 // Preserve the dock position while moving between macOS Spaces.
                 // Reveal the controls once the window reaches its final position.
-                visible: !root.fullscreen-transitioning;
+                // Hidden in windowed mode when combined topbar controls are active.
+                visible: !root.fullscreen-transitioning && !root.topbar-active;
                 opacity: root.fullscreen-transitioning ? 0 : root.control-idle ? 0.5 : 1;
                 animate opacity {
                     duration: root.fullscreen-transitioning ? 0ms : 160ms;
@@ -1281,7 +1545,7 @@ export component StreamWindow inherits Window {
                     : root.control-docked-left ? -root.control-edge-offset : parent.width - self.width + root.control-edge-offset;
                 y: min(max(0px, root.control-pos-y), parent.height - self.height);
                 width: root.control-visual-expanded
-                    ? min(80px + 7 * root.control-button-step + root.control-shortcut-width
+                    ? min(80px + 11 * root.control-button-step + root.control-shortcut-width
                         + root.control-privacy-width + root.control-minimize-width + root.control-disconnect-gap, parent.width)
                     : root.control-toolbar-height;
                 height: root.control-toolbar-height;
@@ -1397,11 +1661,51 @@ export component StreamWindow inherits Window {
                     tooltip: root.stats-visible ? StreamStrings.hide-stats : StreamStrings.show-stats;
                     clicked => { root.close-control-menus(); root.toggle-stats(); }
                 }
+                ssh-button := ControlBarButton {
+                    reveal-progress: root.control-content-progress;
+                    visible: root.control-content-visible;
+                    action-enabled: root.control-expanded;
+                    x: stats-button.x + root.control-button-step;
+                    y: (parent.height - self.height) / 2;
+                    icon: FontAwesomeIcons.terminal; icon-size: 13px;
+                    tooltip: StreamStrings.ssh-terminal;
+                    clicked => { root.close-control-menus(); root.open-ssh-terminal(); }
+                }
+                browser-button := ControlBarButton {
+                    reveal-progress: root.control-content-progress;
+                    visible: root.control-content-visible;
+                    action-enabled: root.control-expanded;
+                    x: ssh-button.x + root.control-button-step;
+                    y: (parent.height - self.height) / 2;
+                    icon: FontAwesomeIcons.globe; selected: root.browser-menu-open;
+                    tooltip: StreamStrings.browser-shortcuts;
+                    clicked => { root.toggle-browser-menu(); }
+                }
+                ai-button := ControlBarButton {
+                    reveal-progress: root.control-content-progress;
+                    visible: root.control-content-visible;
+                    action-enabled: root.control-expanded;
+                    x: browser-button.x + root.control-button-step;
+                    y: (parent.height - self.height) / 2;
+                    icon: FontAwesomeIcons.wand-magic-sparkles; selected: root.ai-sidebar-open;
+                    tooltip: StreamStrings.ai-assistant;
+                    clicked => { root.toggle-ai-sidebar(); }
+                }
+                gear-button := ControlBarButton {
+                    reveal-progress: root.control-content-progress;
+                    visible: root.control-content-visible;
+                    action-enabled: root.control-expanded;
+                    x: ai-button.x + root.control-button-step;
+                    y: (parent.height - self.height) / 2;
+                    icon: FontAwesomeIcons.gear; selected: root.tools-settings-open;
+                    tooltip: StreamStrings.tools-settings;
+                    clicked => { root.open-tools-settings-tab(0); }
+                }
                 minimize-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
                     visible: root.control-content-visible && root.fullscreen-enabled;
                     action-enabled: root.control-expanded && root.fullscreen-enabled;
-                    x: stats-button.x + root.control-button-step;
+                    x: gear-button.x + root.control-button-step;
                     y: (parent.height - self.height) / 2;
                     icon: FontAwesomeIcons.minus;
                     tooltip: StreamStrings.window-minimize;
@@ -1480,10 +1784,10 @@ export component StreamWindow inherits Window {
                 }
             }
 
-            if root.stats-visible && root.control-content-visible: stats-panel := StreamControlSurface {
-                x: control.x; y: root.stats-panel-y;
-                width: control.width; height: root.stats-panel-height;
-                opacity: root.control-content-progress;
+            if root.stats-visible && (root.topbar-active || root.control-content-visible): stats-panel := StreamControlSurface {
+                x: root.stats-panel-x; y: root.stats-panel-y;
+                width: root.stats-panel-width; height: root.stats-panel-height;
+                opacity: root.topbar-active ? 1 : root.control-content-progress;
                 z: 10;
                 clip: true;
                 TouchArea {
@@ -1910,7 +2214,7 @@ export component StreamWindow inherits Window {
                     display-touch.has-hover && display-touch.mouse-y >= 8px
                         && floor((display-touch.mouse-y - 8px) / 30px) < root.displays.length
                     ? floor((display-touch.mouse-y - 8px) / 30px) : -1;
-                x: control.x + display-button.x;
+                x: root.display-menu-x;
                 y: root.display-menu-y;
                 width: 180px;
                 height: self.expanded-height * root.display-menu-progress;
@@ -1972,7 +2276,7 @@ export component StreamWindow inherits Window {
             }
 
             if root.secure-attention-supported && root.shortcut-menu-open: StreamControlSurface {
-                x: control.x + shortcut-button.x; y: root.shortcut-menu-y;
+                x: root.shortcut-menu-x; y: root.shortcut-menu-y;
                 width: 180px; height: root.shortcut-menu-height; z: 11;
                 TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
                 VerticalLayout {
@@ -1986,6 +2290,72 @@ export component StreamWindow inherits Window {
                             mouse-cursor: MouseCursor.pointer;
                             scroll-event(event) => { accept }
                             clicked => { root.send-shortcut(shortcut); root.shortcut-menu-open = false; }
+                        }
+                    }
+                }
+            }
+
+            if root.browser-menu-open: StreamControlSurface {
+                x: root.browser-menu-x; y: root.browser-menu-y;
+                width: root.browser-menu-width; height: root.browser-menu-height; z: 11;
+                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                VerticalLayout {
+                    padding: 8px; spacing: 2px;
+                    if root.browser-bookmarks.length == 0: Rectangle {
+                        height: 30px;
+                        Text {
+                            x: 8px; width: parent.width - 16px; height: parent.height;
+                            text: "No custom browser buttons yet";
+                            color: #667085; font-size: ImGuiFontStyle.body;
+                            vertical-alignment: center; overflow: elide;
+                        }
+                    }
+                    for bm[idx] in root.browser-bookmarks: Rectangle {
+                        height: 30px;
+                        border-radius: UiRadius.control;
+                        background: bm-touch.pressed ? ControlStyle.pressed
+                            : bm-touch.has-hover ? ControlStyle.hover : transparent;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; spacing: 6px;
+                            Text {
+                                width: 14px; text: FontAwesomeIcons.globe;
+                                font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 11px;
+                                color: #303f55; vertical-alignment: center;
+                            }
+                            Text {
+                                text: bm.name; color: #1f2937; font-size: ImGuiFontStyle.body;
+                                font-weight: 600; vertical-alignment: center;
+                            }
+                            Text {
+                                horizontal-stretch: 1; text: bm.preview-url;
+                                color: #667085; font-size: ImGuiFontStyle.small;
+                                horizontal-alignment: right; vertical-alignment: center; overflow: elide;
+                            }
+                        }
+                        bm-touch := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            scroll-event(event) => { accept }
+                            clicked => {
+                                root.browser-menu-open = false;
+                                root.open-browser-bookmark(idx);
+                            }
+                        }
+                    }
+                    SurfaceSeparator { height: 1px; outline-color: UiSurface.separator; }
+                    Rectangle {
+                        height: 30px; border-radius: UiRadius.control;
+                        background: manage-bm-touch.pressed ? ControlStyle.pressed
+                            : manage-bm-touch.has-hover ? ControlStyle.hover : transparent;
+                        Text {
+                            x: 8px; width: parent.width - 16px; height: parent.height;
+                            text: "⚙ Configure browser buttons…";
+                            color: #275188; font-size: ImGuiFontStyle.body; font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                        manage-bm-touch := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            scroll-event(event) => { accept }
+                            clicked => { root.open-tools-settings-tab(0); }
                         }
                     }
                 }
@@ -2160,6 +2530,80 @@ export component StreamWindow inherits Window {
                         }
                     }
                 }
+            }
+        }
+
+        if root.ai-sidebar-open: StreamAiSidebar {
+            x: parent.width - root.ai-sidebar-width;
+            y: 0px;
+            width: root.ai-sidebar-width;
+            height: parent.height;
+            z: 18;
+            provider-label: root.ai-provider-label;
+            model-label: root.ai-model-label;
+            has-api-key: root.ai-has-api-key;
+            busy: root.ai-busy;
+            status-text: root.ai-status-text;
+            messages: root.ai-messages;
+            draft-text <=> root.ai-draft-text;
+            send-message(text) => { root.ai-send-message(text); }
+            stop-generation => { root.ai-stop-generation(); }
+            clear-chat => { root.ai-clear-chat(); }
+            open-ai-settings => { root.open-tools-settings-tab(1); }
+            close-sidebar => { root.ai-sidebar-open = false; }
+        }
+
+        if root.tools-settings-open: Rectangle {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            background: #0c162c52;
+            z: 25;
+            TouchArea {
+                mouse-cursor: default;
+                scroll-event(event) => { accept }
+                clicked => { root.tools-settings-open = false; }
+            }
+            StreamToolsSettingsDialog {
+                x: (parent.width - self.width) / 2;
+                y: max(16px, (parent.height - self.height) / 2);
+                width: min(640px, parent.width - 32px);
+                height: min(560px, parent.height - 32px);
+                active-tab <=> root.tools-settings-tab;
+                resolved-host: root.resolved-host-address;
+                terminal-options: root.terminal-options;
+                terminal-index <=> root.terminal-index;
+                custom-terminal-command <=> root.custom-terminal-command;
+                show-custom-terminal: root.show-custom-terminal;
+                browser-options: root.browser-options;
+                browser-index <=> root.browser-index;
+                custom-browser-command <=> root.custom-browser-command;
+                show-custom-browser: root.show-custom-browser;
+                ssh-default-user <=> root.ssh-default-user;
+                ssh-default-port <=> root.ssh-default-port;
+                device-host-override <=> root.device-host-override;
+                device-ssh-user-override <=> root.device-ssh-user-override;
+                device-ssh-port-override <=> root.device-ssh-port-override;
+                bookmarks: root.browser-bookmarks;
+                ai-provider-index <=> root.ai-provider-index;
+                ai-model-options: root.ai-model-options;
+                ai-model-index <=> root.ai-model-index;
+                ai-models-loading: root.ai-models-loading;
+                ai-models-status: root.ai-models-status;
+                ai-custom-model <=> root.ai-custom-model;
+                ai-api-key <=> root.ai-api-key;
+                ai-base-url <=> root.ai-base-url;
+                ai-allow-control <=> root.ai-allow-control;
+                ai-show-tool-windows <=> root.ai-show-tool-windows;
+                feedback-text: root.tools-settings-feedback;
+                terminal-changed(i) => { root.terminal-option-changed(i); }
+                browser-changed(i) => { root.browser-option-changed(i); }
+                ai-provider-changed(i) => { root.ai-provider-changed(i); }
+                ai-model-changed(i) => { root.ai-model-changed(i); }
+                ai-refresh-models => { root.ai-refresh-models(); }
+                add-bookmark(n, s, h, p, path) => { root.add-browser-bookmark(n, s, h, p, path); }
+                delete-bookmark(i) => { root.delete-browser-bookmark(i); }
+                test-bookmark(i) => { root.open-browser-bookmark(i); }
+                save-settings => { root.save-tools-settings(); }
+                close => { root.tools-settings-open = false; }
             }
         }
         }

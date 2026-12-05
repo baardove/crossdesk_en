@@ -6,12 +6,23 @@
 #endif
 #endif
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <string>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "common/credential_cache.h"
 
 #ifdef _WIN32
 #include <cstdio>
@@ -250,6 +261,112 @@ static bool HasArgument(int argc, char* argv[], const char* argument) {
   return false;
 }
 
+static bool ReadCacheFileBytes(const std::filesystem::path& path, void* buf,
+                               size_t size) {
+#ifdef _WIN32
+  std::ifstream file(path, std::ios::binary);
+  if (!file) return false;
+  file.read(reinterpret_cast<char*>(buf), static_cast<std::streamsize>(size));
+  return file.gcount() == static_cast<std::streamsize>(size);
+#else
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return false;
+  struct stat info {};
+  if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+    close(fd);
+    return false;
+  }
+  size_t received = 0;
+  while (received < size) {
+    const ssize_t count =
+        read(fd, static_cast<char*>(buf) + received, size - received);
+    if (count < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return false;
+    }
+    if (count == 0) break;
+    received += static_cast<size_t>(count);
+  }
+  close(fd);
+  return received == size;
+#endif
+}
+
+static int HandlePrintIdentityCli(bool json_output) {
+  crossdesk::PathManager path_manager("CrossDesk");
+  const auto cache_path = path_manager.GetCachePath();
+
+  crossdesk::credential_cache::CacheV2 v2{};
+  crossdesk::credential_cache::CacheV3 v3{};
+  bool loaded = false;
+  if (ReadCacheFileBytes(cache_path / "secure_cache_v3.enc", &v3, sizeof(v3)) &&
+      crossdesk::credential_cache::Valid(v3)) {
+    v2 = v3.base;
+    loaded = true;
+  } else if (ReadCacheFileBytes(cache_path / "secure_cache_v2.enc", &v2,
+                                sizeof(v2))) {
+    loaded = true;
+  } else {
+    crossdesk::credential_cache::CacheV1 v1{};
+    if (ReadCacheFileBytes(cache_path / "secure_cache.enc", &v1, sizeof(v1))) {
+      std::memcpy(v2.client_id_with_password, v1.client_id_with_password,
+                  sizeof(v1.client_id_with_password));
+      loaded = true;
+    }
+  }
+
+  v2.client_id_with_password[sizeof(v2.client_id_with_password) - 1] = '\0';
+  v2.self_hosted_id[sizeof(v2.self_hosted_id) - 1] = '\0';
+
+  if (!loaded) {
+    std::cerr << "No cached device identity found; start CrossDesk once to "
+                 "register with the signaling server.\n";
+    return 1;
+  }
+
+  crossdesk::ConfigCenter config((cache_path / "config.ini").string());
+  const bool self_hosted = config.IsSelfHosted();
+  const std::string server =
+      self_hosted && !config.GetSignalServerHost().empty()
+          ? config.GetSignalServerHost()
+          : config.GetDefaultServerHost();
+  const int port = self_hosted && config.GetSignalServerPort() > 0
+                       ? config.GetSignalServerPort()
+                       : config.GetDefaultSignalServerPort();
+
+  const std::string raw =
+      self_hosted ? v2.self_hosted_id : v2.client_id_with_password;
+  const auto at_pos = raw.find('@');
+  const std::string device_id =
+      at_pos == std::string::npos ? raw : raw.substr(0, at_pos);
+  const std::string password =
+      at_pos == std::string::npos ? std::string() : raw.substr(at_pos + 1);
+
+  if (device_id.empty()) {
+    std::cerr << "No cached device identity found; start CrossDesk once to "
+                 "register with the signaling server.\n";
+    return 1;
+  }
+
+  if (json_output) {
+    std::cout << nlohmann::json{{"device_id", device_id},
+                                {"password", password},
+                                {"server", server},
+                                {"port", port},
+                                {"self_hosted", self_hosted}}
+                     .dump()
+              << '\n';
+  } else {
+    std::cout << "device_id=" << device_id << '\n'
+              << "password=" << password << '\n'
+              << "server=" << server << '\n'
+              << "port=" << port << '\n'
+              << "self_hosted=" << (self_hosted ? "true" : "false") << '\n';
+  }
+  return 0;
+}
+
 static crossdesk::platform::InstanceResult AcquireInstance(
     crossdesk::platform::SingleInstanceGuard& guard,
     crossdesk::platform::InstanceRole role) {
@@ -353,6 +470,11 @@ static int RunApplication(int argc, char* argv[], bool login_launch) {
 }
 
 int main(int argc, char* argv[]) {
+  if (HasArgument(argc, argv, "--print-identity") ||
+      HasArgument(argc, argv, "--identity-json")) {
+    return HandlePrintIdentityCli(HasArgument(argc, argv, "--json") ||
+                                  HasArgument(argc, argv, "--identity-json"));
+  }
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   if (argc == 2 && std::strcmp(argv[1], "--autostart-migrate") == 0) {
     crossdesk::PathManager paths("CrossDesk");
@@ -407,7 +529,9 @@ int main(int argc, char* argv[]) {
     config.SetUnicode(true);
     config.LoadFile((paths.GetCachePath() / "config.ini").string().c_str());
     const auto language = config.GetLongValue(
-        "Settings", "language", crossdesk::ConfigCenter::kSystemLanguageSetting);
+        "Settings", "language",
+        crossdesk::ConfigCenter::LanguageSettingValue(
+            crossdesk::ConfigCenter::LANGUAGE::ENGLISH));
     console.SetLanguage(static_cast<int>(crossdesk::ConfigCenter::LanguageFromSetting(language)));
     std::cout << console.Text("console_cli_help");
     return 0;

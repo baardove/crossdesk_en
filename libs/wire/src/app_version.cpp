@@ -18,6 +18,7 @@ constexpr size_t kMaxInlinePatchDigits = 4;
 
 struct ParsedVersion {
   std::vector<int> numbers;
+  std::vector<int> branch_numbers;
   std::string date;
   bool has_patch = false;
   int patch = 0;
@@ -125,6 +126,29 @@ bool ExtractDateFromText(const std::string& value,
   return false;
 }
 
+bool TryParseDottedBranchVersion(const std::string& token,
+                                 std::vector<int>* out) {
+  if (token.find('.') == std::string::npos || token.front() == '.' ||
+      token.back() == '.') {
+    return false;
+  }
+  std::vector<int> parts;
+  std::istringstream ss(token);
+  std::string part;
+  while (std::getline(ss, part, '.')) {
+    int number = 0;
+    if (!TryParseNonNegativeInt(part, &number)) {
+      return false;
+    }
+    parts.push_back(number);
+  }
+  if (parts.size() < 2) {
+    return false;
+  }
+  *out = std::move(parts);
+  return true;
+}
+
 ParsedVersion ParseVersion(const std::string& version) {
   const size_t numeric_start = FindNumericStart(version);
   const size_t numeric_end = FindNumericEnd(version, numeric_start);
@@ -136,12 +160,14 @@ ParsedVersion ParseVersion(const std::string& version) {
   const std::string suffix = version.substr(numeric_end);
   size_t pos = 0;
   while (pos < suffix.size()) {
-    while (pos < suffix.size() && !IsAlphaNumeric(suffix[pos])) {
+    while (pos < suffix.size() && !IsAlphaNumeric(suffix[pos]) &&
+           suffix[pos] != '.') {
       pos++;
     }
 
     const size_t token_start = pos;
-    while (pos < suffix.size() && IsAlphaNumeric(suffix[pos])) {
+    while (pos < suffix.size() &&
+           (IsAlphaNumeric(suffix[pos]) || suffix[pos] == '.')) {
       pos++;
     }
 
@@ -150,6 +176,11 @@ ParsedVersion ParseVersion(const std::string& version) {
     }
 
     const std::string token = suffix.substr(token_start, pos - token_start);
+    if (parsed.branch_numbers.empty() &&
+        TryParseDottedBranchVersion(token, &parsed.branch_numbers)) {
+      continue;
+    }
+
     if (parsed.date.empty() && IsCompactDateAt(token, 0)) {
       parsed.date = CompactDateToIso(token);
       continue;
@@ -280,6 +311,18 @@ bool IsNewerVersionWithMetadata(const std::string& current,
     return false;
   }
 
+  if (!current_version.branch_numbers.empty() ||
+      !latest_version.branch_numbers.empty()) {
+    const int branch_compare = CompareNumericVersion(
+        current_version.branch_numbers, latest_version.branch_numbers);
+    if (branch_compare > 0) {
+      return true;
+    }
+    if (branch_compare < 0) {
+      return false;
+    }
+  }
+
   const bool metadata_has_patch = latest_patch >= 0;
   const bool latest_has_patch = metadata_has_patch || latest_version.has_patch;
   if (latest_has_patch || current_version.has_patch) {
@@ -373,6 +416,9 @@ std::optional<std::string> AvailableAppUpdate(const std::string& current,
   // Include the effective patch even when it exists only in release metadata.
   // Build dates and hashes do not participate in release ordering.
   const auto parsed = ParseVersion(latest.version);
+  if (!parsed.branch_numbers.empty()) {
+    return latest.version;
+  }
   std::string label = ExtractNumericPart(latest.version);
   const int patch = latest.patch >= 0 ? latest.patch : parsed.patch;
   if (patch > 0) label += "-" + std::to_string(patch);

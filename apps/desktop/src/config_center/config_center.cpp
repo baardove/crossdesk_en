@@ -13,6 +13,7 @@
 #include "SimpleIni.h"
 #include "autostart.h"
 #include "platform/autostart_backend.h"
+#include "private_file.h"
 #include "rd_log.h"
 #include <minirtc.h>
 
@@ -266,6 +267,137 @@ int ConfigCenter::Load() {
     file_transfer_save_path_ = "";
   }
 
+  default_terminal_ = ini_->GetValue(section_, "default_terminal", "auto");
+  if (default_terminal_.empty()) default_terminal_ = "auto";
+  custom_terminal_command_ =
+      ini_->GetValue(section_, "custom_terminal_command", "");
+  default_browser_ = ini_->GetValue(section_, "default_browser", "system");
+  if (default_browser_.empty()) default_browser_ = "system";
+  custom_browser_command_ =
+      ini_->GetValue(section_, "custom_browser_command", "");
+  ssh_default_user_ = ini_->GetValue(section_, "ssh_default_user", "");
+  const long ssh_port = ini_->GetLongValue(section_, "ssh_default_port", 22);
+  ssh_default_port_ = (ssh_port >= 1 && ssh_port <= 65535)
+                          ? static_cast<int>(ssh_port)
+                          : 22;
+
+  browser_bookmarks_.clear();
+  const auto bookmarks_json = nlohmann::json::parse(
+      ini_->GetValue(section_, "browser_bookmarks", "[]"), nullptr, false);
+  if (bookmarks_json.is_array()) {
+    for (const auto& entry : bookmarks_json) {
+      if (!entry.is_object()) continue;
+      BrowserBookmark b;
+      b.id = entry.value("id", "");
+      b.name = entry.value("name", "");
+      b.scheme = entry.value("scheme", "http");
+      if (b.scheme != "http" && b.scheme != "https") b.scheme = "http";
+      b.host = entry.value("host", "");
+      const int port = entry.value("port", 0);
+      b.port = (port >= 1 && port <= 65535) ? port : 0;
+      b.path = entry.value("path", "/");
+      if (!b.name.empty()) {
+        if (b.id.empty()) b.id = b.name;
+        browser_bookmarks_.push_back(std::move(b));
+      }
+    }
+  }
+
+  device_host_overrides_.clear();
+  const auto overrides_json = nlohmann::json::parse(
+      ini_->GetValue(section_, "device_host_overrides", "{}"), nullptr, false);
+  if (overrides_json.is_object()) {
+    for (const auto& [device, entry] : overrides_json.items()) {
+      if (device.empty() || !entry.is_object()) continue;
+      DeviceHostOverride o;
+      o.host = entry.value("host", "");
+      o.ssh_user = entry.value("ssh_user", "");
+      const int port = entry.value("ssh_port", 0);
+      o.ssh_port = (port >= 1 && port <= 65535) ? port : 0;
+      if (!o.host.empty() || !o.ssh_user.empty() || o.ssh_port > 0) {
+        device_host_overrides_.emplace(device, std::move(o));
+      }
+    }
+  }
+
+  ai_llm_config_.provider =
+      ini_->GetValue(section_, "ai_llm_provider", "openai");
+  if (ai_llm_config_.provider != "openai" &&
+      ai_llm_config_.provider != "claude" &&
+      ai_llm_config_.provider != "gemini" &&
+      ai_llm_config_.provider != "grok") {
+    ai_llm_config_.provider = "openai";
+  }
+  ai_llm_config_.model = ini_->GetValue(section_, "ai_llm_model", "gpt-5.4");
+  if (ai_llm_config_.model.empty()) ai_llm_config_.model = "gpt-5.4";
+  ai_llm_config_.base_url = ini_->GetValue(section_, "ai_llm_base_url", "");
+  ai_llm_config_.allow_control =
+      ini_->GetBoolValue(section_, "ai_llm_allow_control", true);
+  ai_llm_config_.show_tool_windows =
+      ini_->GetBoolValue(section_, "ai_llm_show_tool_windows", true);
+  ai_llm_config_.api_keys.clear();
+  try {
+    const auto key_path =
+        std::filesystem::path(config_path_).parent_path() / "ai_keys.json";
+    const auto raw_keys = private_file::Read(key_path);
+    if (!raw_keys.empty()) {
+      const auto keys_json = nlohmann::json::parse(raw_keys, nullptr, false);
+      if (keys_json.is_object()) {
+        for (const auto& [provider, key_val] : keys_json.items()) {
+          if (key_val.is_string() && !key_val.get<std::string>().empty()) {
+            ai_llm_config_.api_keys[provider] = key_val.get<std::string>();
+          }
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    LOG_WARN("Failed to load AI keys: {}", e.what());
+  }
+
+  saved_gateways_.clear();
+  const auto gateways_json = nlohmann::json::parse(
+      ini_->GetValue(section_, "saved_gateways", "[]"), nullptr, false);
+  if (gateways_json.is_array()) {
+    int idx = 1;
+    for (const auto& entry : gateways_json) {
+      if (!entry.is_object()) continue;
+      SavedGateway gw;
+      gw.id = entry.value("id", "");
+      gw.name = entry.value("name", "");
+      gw.host = entry.value("host", "");
+      const int port = entry.value("port", 9099);
+      gw.port = (port >= 1 && port <= 65535) ? port : 9099;
+      gw.enabled = entry.value("enabled", true);
+      if (gw.host.empty()) continue;
+      if (gw.name.empty()) gw.name = gw.host;
+      if (gw.id.empty()) gw.id = "gw-" + std::to_string(idx);
+      ++idx;
+      saved_gateways_.push_back(std::move(gw));
+    }
+  }
+  active_gateway_id_ = ini_->GetValue(section_, "active_gateway_id", "");
+  if (saved_gateways_.empty() && !signal_server_host_.empty() &&
+      signal_server_port_ > 0 &&
+      signal_server_host_ != signal_server_host_default_) {
+    SavedGateway migrated;
+    migrated.id = "gw-1";
+    migrated.name = signal_server_host_;
+    migrated.host = signal_server_host_;
+    migrated.port = signal_server_port_;
+    migrated.enabled = true;
+    saved_gateways_.push_back(std::move(migrated));
+    if (enable_self_hosted_ && active_gateway_id_.empty()) {
+      active_gateway_id_ = "gw-1";
+    }
+  } else if (enable_self_hosted_ && active_gateway_id_.empty()) {
+    for (const auto& gw : saved_gateways_) {
+      if (gw.host == signal_server_host_ && gw.port == signal_server_port_) {
+        active_gateway_id_ = gw.id;
+        break;
+      }
+    }
+  }
+
   if (persist_config_migration && CommitIni() < 0) {
     return -1;
   }
@@ -371,6 +503,33 @@ int ConfigCenter::Save() {
 
   ini_->SetValue(section_, "file_transfer_save_path",
                 file_transfer_save_path_.c_str());
+  ini_->SetValue(section_, "default_terminal", default_terminal_.c_str());
+  ini_->SetValue(section_, "custom_terminal_command",
+                 custom_terminal_command_.c_str());
+  ini_->SetValue(section_, "default_browser", default_browser_.c_str());
+  ini_->SetValue(section_, "custom_browser_command",
+                 custom_browser_command_.c_str());
+  ini_->SetValue(section_, "ssh_default_user", ssh_default_user_.c_str());
+  ini_->SetLongValue(section_, "ssh_default_port", ssh_default_port_);
+  ini_->SetValue(section_, "ai_llm_provider", ai_llm_config_.provider.c_str());
+  ini_->SetValue(section_, "ai_llm_model", ai_llm_config_.model.c_str());
+  ini_->SetValue(section_, "ai_llm_base_url", ai_llm_config_.base_url.c_str());
+  ini_->SetBoolValue(section_, "ai_llm_allow_control",
+                     ai_llm_config_.allow_control);
+  ini_->SetBoolValue(section_, "ai_llm_show_tool_windows",
+                     ai_llm_config_.show_tool_windows);
+  {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& gw : saved_gateways_) {
+      arr.push_back({{"id", gw.id},
+                     {"name", gw.name},
+                     {"host", gw.host},
+                     {"port", gw.port},
+                     {"enabled", gw.enabled}});
+    }
+    ini_->SetValue(section_, "saved_gateways", arr.dump().c_str());
+    ini_->SetValue(section_, "active_gateway_id", active_gateway_id_.c_str());
+  }
 
   SI_Error rc = CommitIni();
   if (rc < 0) {
@@ -910,5 +1069,196 @@ int ConfigCenter::SetFileTransferSavePath(const std::string& path) {
 std::string ConfigCenter::GetFileTransferSavePath() const {
   std::lock_guard<std::mutex> lock(file_path_mutex_);
   return file_transfer_save_path_;
+}
+
+int ConfigCenter::SetDefaultTerminal(const std::string& terminal_id) {
+  const std::string normalized = terminal_id.empty() ? "auto" : terminal_id;
+  if (StoreValues({{"default_terminal", normalized}}) != 0) return -1;
+  default_terminal_ = normalized;
+  return 0;
+}
+
+std::string ConfigCenter::GetDefaultTerminal() const {
+  return default_terminal_;
+}
+
+int ConfigCenter::SetCustomTerminalCommand(const std::string& command) {
+  if (StoreValues({{"custom_terminal_command", command}}) != 0) return -1;
+  custom_terminal_command_ = command;
+  return 0;
+}
+
+std::string ConfigCenter::GetCustomTerminalCommand() const {
+  return custom_terminal_command_;
+}
+
+int ConfigCenter::SetDefaultBrowser(const std::string& browser_id) {
+  const std::string normalized = browser_id.empty() ? "system" : browser_id;
+  if (StoreValues({{"default_browser", normalized}}) != 0) return -1;
+  default_browser_ = normalized;
+  return 0;
+}
+
+std::string ConfigCenter::GetDefaultBrowser() const { return default_browser_; }
+
+int ConfigCenter::SetCustomBrowserCommand(const std::string& command) {
+  if (StoreValues({{"custom_browser_command", command}}) != 0) return -1;
+  custom_browser_command_ = command;
+  return 0;
+}
+
+std::string ConfigCenter::GetCustomBrowserCommand() const {
+  return custom_browser_command_;
+}
+
+int ConfigCenter::SetSshDefaults(const std::string& user, int port) {
+  const int safe_port = (port >= 1 && port <= 65535) ? port : 22;
+  if (StoreValues({{"ssh_default_user", user},
+                   {"ssh_default_port", std::to_string(safe_port)}}) != 0) {
+    return -1;
+  }
+  ssh_default_user_ = user;
+  ssh_default_port_ = safe_port;
+  return 0;
+}
+
+std::string ConfigCenter::GetSshDefaultUser() const {
+  return ssh_default_user_;
+}
+
+int ConfigCenter::GetSshDefaultPort() const { return ssh_default_port_; }
+
+int ConfigCenter::SetBrowserBookmarks(
+    const std::vector<BrowserBookmark>& bookmarks) {
+  nlohmann::json arr = nlohmann::json::array();
+  std::vector<BrowserBookmark> cleaned;
+  for (const auto& item : bookmarks) {
+    if (item.name.empty()) continue;
+    BrowserBookmark b = item;
+    if (b.id.empty()) b.id = b.name;
+    if (b.scheme != "http" && b.scheme != "https") b.scheme = "http";
+    if (b.port < 0 || b.port > 65535) b.port = 0;
+    arr.push_back({{"id", b.id},
+                   {"name", b.name},
+                   {"scheme", b.scheme},
+                   {"host", b.host},
+                   {"port", b.port},
+                   {"path", b.path}});
+    cleaned.push_back(std::move(b));
+  }
+  if (StoreValues({{"browser_bookmarks", arr.dump()}}) != 0) return -1;
+  browser_bookmarks_ = std::move(cleaned);
+  return 0;
+}
+
+std::vector<ConfigCenter::BrowserBookmark> ConfigCenter::GetBrowserBookmarks()
+    const {
+  return browser_bookmarks_;
+}
+
+int ConfigCenter::SetDeviceHostOverride(
+    const std::string& device, const DeviceHostOverride& host_override) {
+  if (device.empty()) return -1;
+  auto updated = device_host_overrides_;
+  DeviceHostOverride cleaned = host_override;
+  if (cleaned.ssh_port < 0 || cleaned.ssh_port > 65535) cleaned.ssh_port = 0;
+  if (cleaned.host.empty() && cleaned.ssh_user.empty() &&
+      cleaned.ssh_port == 0) {
+    updated.erase(device);
+  } else {
+    updated[device] = cleaned;
+  }
+  nlohmann::json obj = nlohmann::json::object();
+  for (const auto& [k, v] : updated) {
+    obj[k] = {
+        {"host", v.host}, {"ssh_user", v.ssh_user}, {"ssh_port", v.ssh_port}};
+  }
+  if (StoreValues({{"device_host_overrides", obj.dump()}}) != 0) return -1;
+  device_host_overrides_ = std::move(updated);
+  return 0;
+}
+
+ConfigCenter::DeviceHostOverride ConfigCenter::GetDeviceHostOverride(
+    const std::string& device) const {
+  const auto it = device_host_overrides_.find(device);
+  return it == device_host_overrides_.end() ? DeviceHostOverride{} : it->second;
+}
+
+int ConfigCenter::SetAiLlmConfig(const AiLlmConfig& config) {
+  AiLlmConfig cleaned = config;
+  if (cleaned.provider != "openai" && cleaned.provider != "claude" &&
+      cleaned.provider != "gemini" && cleaned.provider != "grok") {
+    cleaned.provider = "openai";
+  }
+  if (cleaned.model.empty()) {
+    if (cleaned.provider == "claude") cleaned.model = "claude-sonnet-4-6";
+    else if (cleaned.provider == "gemini") cleaned.model = "gemini-2.5-pro";
+    else if (cleaned.provider == "grok") cleaned.model = "grok-4";
+    else cleaned.model = "gpt-5.4";
+  }
+  if (StoreValues({{"ai_llm_provider", cleaned.provider},
+                   {"ai_llm_model", cleaned.model},
+                   {"ai_llm_base_url", cleaned.base_url},
+                   {"ai_llm_allow_control",
+                    cleaned.allow_control ? "true" : "false"},
+                   {"ai_llm_show_tool_windows",
+                    cleaned.show_tool_windows ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  try {
+    nlohmann::json keys_json = nlohmann::json::object();
+    for (const auto& [k, v] : cleaned.api_keys) {
+      if (!v.empty()) keys_json[k] = v;
+    }
+    const auto key_path =
+        std::filesystem::path(config_path_).parent_path() / "ai_keys.json";
+    private_file::Write(key_path, keys_json.dump(2));
+  } catch (const std::exception& e) {
+    LOG_WARN("Failed to persist AI keys: {}", e.what());
+  }
+  ai_llm_config_ = std::move(cleaned);
+  return 0;
+}
+
+ConfigCenter::AiLlmConfig ConfigCenter::GetAiLlmConfig() const {
+  return ai_llm_config_;
+}
+
+int ConfigCenter::SetSavedGateways(
+    const std::vector<SavedGateway>& gateways) {
+  nlohmann::json arr = nlohmann::json::array();
+  std::vector<SavedGateway> cleaned;
+  int idx = 1;
+  for (const auto& item : gateways) {
+    if (item.host.empty()) continue;
+    SavedGateway gw = item;
+    if (gw.name.empty()) gw.name = gw.host;
+    if (gw.id.empty()) gw.id = "gw-" + std::to_string(idx);
+    if (gw.port < 1 || gw.port > 65535) gw.port = 9099;
+    ++idx;
+    arr.push_back({{"id", gw.id},
+                   {"name", gw.name},
+                   {"host", gw.host},
+                   {"port", gw.port},
+                   {"enabled", gw.enabled}});
+    cleaned.push_back(std::move(gw));
+  }
+  if (StoreValues({{"saved_gateways", arr.dump()}}) != 0) return -1;
+  saved_gateways_ = std::move(cleaned);
+  return 0;
+}
+
+std::vector<ConfigCenter::SavedGateway> ConfigCenter::GetSavedGateways() const {
+  return saved_gateways_;
+}
+
+int ConfigCenter::SetActiveGatewayId(const std::string& id) {
+  if (StoreValues({{"active_gateway_id", id}}) != 0) return -1;
+  active_gateway_id_ = id;
+  return 0;
+}
+
+std::string ConfigCenter::GetActiveGatewayId() const {
+  return active_gateway_id_;
 }
 }  // namespace crossdesk

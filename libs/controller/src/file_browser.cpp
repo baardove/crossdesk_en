@@ -192,6 +192,20 @@ std::vector<FileBrowser::Event> FileBrowser::TakeEvents(const std::string& peer)
   std::lock_guard lock(mutex_);
   std::vector<Event> result; result.swap(events_[peer]); return result;
 }
+std::optional<FileBrowser::Event> FileBrowser::TakeEvent(const std::string& peer, uint32_t id) {
+  std::lock_guard lock(mutex_);
+  auto it = events_.find(peer);
+  if (it == events_.end()) return std::nullopt;
+  auto& list = it->second;
+  for (auto entry = list.begin(); entry != list.end(); ++entry) {
+    if (entry->id == id) {
+      Event found = std::move(*entry);
+      list.erase(entry);
+      return found;
+    }
+  }
+  return std::nullopt;
+}
 uint64_t FileBrowser::Generation(const std::string& peer) {
   std::lock_guard lock(mutex_);
   const auto found = generations_.find(peer);

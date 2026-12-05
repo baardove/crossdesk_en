@@ -580,7 +580,7 @@ function setup_targets()
     target("config_center")
         set_kind("object")
         add_packages("nlohmann_json")
-        add_deps("rd_log", "autostart")
+        add_deps("rd_log", "autostart", "private_file")
         if is_os("linux") then
             add_deps("linux_runtime_daemon")
         elseif is_os("windows") then
@@ -617,6 +617,7 @@ function setup_targets()
 
     target("updater_core")
         set_kind("static")
+        add_rules("crossdesk.branch_version")
         add_packages("cpp-httplib", "openssl3", "nlohmann_json")
         add_deps("crossdesk_wire")
         add_includedirs("apps/desktop/src", {public = true})
@@ -697,6 +698,7 @@ function setup_targets()
 
     target("gui")
         set_kind("object")
+        add_rules("crossdesk.branch_version")
         add_rules("crossdesk.about_resources")
         set_languages("c++20")
         -- spdlog 1.14 bundles fmt 10, whose consteval parser is rejected by
@@ -704,7 +706,7 @@ function setup_targets()
         -- version and use fmt's supported runtime-parser fallback here.
         add_defines("FMT_CONSTEVAL=")
         add_packages("slint", {public = true})
-        add_packages("libyuv", "tinyfiledialogs", "openssl3", "libsdl3", "nlohmann_json", "asio", "websocketpp")
+        add_packages("libyuv", "tinyfiledialogs", "openssl3", "libsdl3", "nlohmann_json", "asio", "websocketpp", "cpp-httplib")
         add_defines("ASIO_STANDALONE")
         add_files("apps/desktop/src/network/lan/*.cpp")
         if not is_config("CROSSDESK_PORTABLE", true) then
@@ -771,15 +773,17 @@ function setup_targets()
             add_files("apps/desktop/src/platform/macos/gui/runtime/*.mm",
                 "apps/desktop/src/platform/macos/gui/tray/*.mm",
                 "apps/desktop/src/platform/macos/gui/window_drag_mac.mm",
+                "apps/desktop/src/platform/macos/gui/stream_titlebar_toolbar.mm",
                 "apps/desktop/src/platform/macos/gui/metal_video_renderer.mm",
                 "apps/desktop/src/platform/macos/gui/video_frame_scheduler.mm",
                 "apps/desktop/src/platform/macos/gui/video_renderer_factory_metal.mm")
-            add_frameworks("Security", "UniformTypeIdentifiers", {public = true})
+            add_defines("CPPHTTPLIB_USE_CERTS_FROM_MACOSX_KEYCHAIN")
+            add_frameworks("Security", "CoreFoundation", "UniformTypeIdentifiers", {public = true})
             add_includedirs("apps/desktop/src/platform/macos/gui",
                 "apps/desktop/src/platform/macos/gui/tray")
         elseif is_os("linux") then
             add_links("GL")
-            add_syslinks("fribidi", {public = true})
+            add_syslinks("fribidi", "util", {public = true})
             add_deps("headless_console")
             add_files("apps/desktop/src/platform/linux/gui/tray/linux_tray.cpp",
                 "apps/desktop/src/platform/linux/gui/wayland_activation.cpp",
@@ -851,6 +855,7 @@ function setup_targets()
 
     target("crossdesk")
         set_kind("binary")
+        add_packages("nlohmann_json")
         add_deps("rd_log", "desktop_common", "gui", "single_instance")
         if not is_config("CROSSDESK_PORTABLE", true) then
             add_deps("crossdesk_updater", {inherit = false})

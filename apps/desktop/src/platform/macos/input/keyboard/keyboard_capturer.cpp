@@ -14,6 +14,7 @@ namespace crossdesk {
 static OnKeyAction g_on_key_action = nullptr;
 static void* g_user_ptr = nullptr;
 static std::unordered_map<int, int> g_unmapped_keycode_to_vk;
+static bool g_passthrough_cmd_shift_s = false;
 
 static int VkCodeFromUnicode(UniChar ch) {
   if (ch >= 'a' && ch <= 'z') {
@@ -125,6 +126,32 @@ CGEventRef eventCallback(CGEventTapProxy proxy, CGEventType type,
     const bool is_key_down = (type == kCGEventKeyDown);
     CGKeyCode key_code = static_cast<CGKeyCode>(
         CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
+    const CGEventFlags flags = CGEventGetFlags(event);
+    const bool is_cmd_shift_s =
+        key_code == kVK_ANSI_S &&
+        (flags & kCGEventFlagMaskCommand) != 0 &&
+        (flags & kCGEventFlagMaskShift) != 0 &&
+        (flags & (kCGEventFlagMaskControl | kCGEventFlagMaskAlternate)) == 0;
+    if (is_key_down && is_cmd_shift_s) {
+      g_passthrough_cmd_shift_s = true;
+      // Release forwarded Command/Shift on the remote host before letting macOS
+      // handle the local Cmd+Shift+S screenshot shortcut.
+      if (keyboard_capturer->shift_flag_) {
+        keyboard_capturer->shift_flag_ = false;
+        g_on_key_action(0xA0, false, 0, false, g_user_ptr);
+        g_on_key_action(0xA1, false, 0, false, g_user_ptr);
+      }
+      if (keyboard_capturer->command_flag_) {
+        keyboard_capturer->command_flag_ = false;
+        g_on_key_action(0x5B, false, 0, false, g_user_ptr);
+        g_on_key_action(0x5C, false, 0, false, g_user_ptr);
+      }
+      return event;
+    }
+    if (!is_key_down && key_code == kVK_ANSI_S && g_passthrough_cmd_shift_s) {
+      g_passthrough_cmd_shift_s = false;
+      return event;
+    }
     int vk_code = ResolveVkCodeFromMacEvent(event, key_code, is_key_down);
     if (vk_code >= 0) {
       g_on_key_action(vk_code, is_key_down, 0, false, g_user_ptr);
@@ -198,6 +225,7 @@ int PlatformKeyboardCapturer::Hook(OnKeyAction on_key_action, void* user_ptr) {
   }
 
   g_unmapped_keycode_to_vk.clear();
+  g_passthrough_cmd_shift_s = false;
   g_on_key_action = on_key_action;
   g_user_ptr = user_ptr;
 
@@ -239,6 +267,7 @@ int PlatformKeyboardCapturer::Hook(OnKeyAction on_key_action, void* user_ptr) {
 
 int PlatformKeyboardCapturer::Unhook() {
   g_unmapped_keycode_to_vk.clear();
+  g_passthrough_cmd_shift_s = false;
   g_on_key_action = nullptr;
   g_user_ptr = nullptr;
 

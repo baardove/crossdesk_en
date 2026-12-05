@@ -157,5 +157,98 @@ int main() {
           R"({"downloads":{"android-arm64":{"version":"1.6.0","patch":3}}})",
           "android-arm64") == "1.6.0-3", true);
 
+  // Fork branch version comparisons (-BOM-branch-X.Y)
+  ok &= ExpectEqual("branch minor bump is newer",
+                    crossdesk::IsNewerVersion("1.7.7-BOM-branch-0.3",
+                                              "1.7.7-BOM-branch-0.4"),
+                    true);
+  ok &= ExpectEqual("branch double-digit minor bump is newer",
+                    crossdesk::IsNewerVersion("1.7.7-BOM-branch-0.9",
+                                              "1.7.7-BOM-branch-0.10"),
+                    true);
+  ok &= ExpectEqual("branch major bump is newer",
+                    crossdesk::IsNewerVersion("1.7.7-BOM-branch-0.9",
+                                              "1.7.7-BOM-branch-1.0"),
+                    true);
+  ok &= ExpectEqual("same branch version is not newer",
+                    crossdesk::IsNewerVersion("1.7.7-BOM-branch-0.3",
+                                              "v1.7.7-BOM-branch-0.3"),
+                    false);
+  ok &= ExpectEqual("older branch version is not newer",
+                    crossdesk::IsNewerVersion("1.7.7-BOM-branch-0.4",
+                                              "1.7.7-BOM-branch-0.3"),
+                    false);
+  ok &= ExpectEqual("branch version is newer than plain base version",
+                    crossdesk::IsNewerVersion("1.7.7",
+                                              "1.7.7-BOM-branch-0.1"),
+                    true);
+  ok &= ExpectEqual("higher base version beats higher branch suffix",
+                    crossdesk::IsNewerVersion("1.7.7-BOM-branch-9.9",
+                                              "1.7.8-BOM-branch-0.1"),
+                    true);
+
+  // GitHub release parsing & platform asset selection
+  const nlohmann::json gh_release = {
+      {"tag_name", "v1.7.7-BOM-branch-0.4"},
+      {"name", "CrossDesk 1.7.7-BOM-branch-0.4"},
+      {"body", "Fork release notes"},
+      {"published_at", "2026-12-05T08:19:09Z"},
+      {"draft", false},
+      {"prerelease", false},
+      {"html_url", "https://github.com/baardove/crossdesk_en/releases/tag/v1.7.7-BOM-branch-0.4"},
+      {"assets", {
+          {{"name", "crossdesk-macos-arm64-1.7.7-BOM-branch-0.4.pkg"},
+           {"browser_download_url", "https://github.com/baardove/crossdesk_en/releases/download/v1.7.7-BOM-branch-0.4/crossdesk-macos-arm64-1.7.7-BOM-branch-0.4.pkg"}},
+          {{"name", "crossdesk-win-x64-v1.7.7-BOM-branch-0.4.exe"},
+           {"browser_download_url", "https://github.com/baardove/crossdesk_en/releases/download/v1.7.7-BOM-branch-0.4/crossdesk-win-x64-v1.7.7-BOM-branch-0.4.exe"}}
+      }}
+  };
+  const auto parsed_mac =
+      crossdesk::ParseGitHubReleaseInfo(gh_release, "macos-arm64");
+  ok &= ExpectEqual(
+      "GitHub release parses macOS arm64 pkg asset",
+      parsed_mac && parsed_mac->version == "1.7.7-BOM-branch-0.4" &&
+          parsed_mac->release_date == "2026-12-05" &&
+          parsed_mac->release_notes == "Fork release notes" &&
+          parsed_mac->download_url.find("crossdesk-macos-arm64-1.7.7-BOM-branch-0.4.pkg") !=
+              std::string::npos,
+      true);
+  const auto parsed_linux =
+      crossdesk::ParseGitHubReleaseInfo(gh_release, "linux-amd64");
+  ok &= ExpectEqual(
+      "GitHub release falls back to html_url when platform asset missing",
+      parsed_linux &&
+          parsed_linux->download_url ==
+              "https://github.com/baardove/crossdesk_en/releases/tag/v1.7.7-BOM-branch-0.4",
+      true);
+  const nlohmann::json gh_list = {
+      {{"tag_name", "v1.7.7-BOM-branch-0.5"}, {"draft", true}},
+      {{"tag_name", "v1.7.7-BOM-branch-0.4"}, {"draft", false}, {"prerelease", true},
+       {"html_url", "https://github.com/baardove/crossdesk_en/releases/tag/v1.7.7-BOM-branch-0.4"}}
+  };
+  const auto parsed_list =
+      crossdesk::ParseGitHubReleaseList(gh_list, "macos-arm64");
+  ok &= ExpectEqual(
+      "GitHub release list skips draft and falls back to prerelease",
+      parsed_list && parsed_list->version == "1.7.7-BOM-branch-0.4", true);
+
+  // Fork updates JSON feed parsing
+  const nlohmann::json fork_feed = {
+      {"schema", 1},
+      {"updates", {
+          {{"id", "fork-0.4"},
+           {"version", "1.7.7-BOM-branch-0.4"},
+           {"title", "Fork Update 0.4"},
+           {"date", "2026-12-05"},
+           {"body", "Added multi-gateway popup and fork updates tab."}}
+      }}
+  };
+  const auto parsed_feed = crossdesk::ParseForkUpdates(fork_feed);
+  ok &= ExpectEqual("fork updates feed parses cleanly",
+                    parsed_feed && parsed_feed->size() == 1 &&
+                        (*parsed_feed)[0].id == "fork-0.4" &&
+                        (*parsed_feed)[0].title == "Fork Update 0.4",
+                    true);
+
   return ok ? 0 : 1;
 }

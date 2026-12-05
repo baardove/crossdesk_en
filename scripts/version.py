@@ -319,8 +319,15 @@ def main(argv=None, root=ROOT):
         elif args.json:
             print(json.dumps(values[args.component] if args.component else values, indent=2))
         else:
+            branch_file = Path(root) / "BRANCH_VERSION"
+            branch_suffix = branch_file.read_text(encoding="utf-8").strip() if branch_file.exists() else ""
             for component, data in values.items():
-                print(f"{component:8} " + "  ".join(f"{key}={value}" for key, value in data.items()))
+                line = f"{component:8} " + "  ".join(f"{key}={value}" for key, value in data.items())
+                if component == "desktop" and branch_suffix:
+                    line += f"  full={data['version']}{branch_suffix}"
+                print(line)
+            if branch_suffix and not args.component:
+                print(f"{'branch':8} suffix={branch_suffix}")
         return
     version, build = getattr(args, "version", None), args.build
     if args.command == "bump":

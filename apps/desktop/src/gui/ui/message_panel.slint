@@ -30,9 +30,15 @@ export global MessageStrings {
     in-out property <string> delete-confirmation: "Delete this announcement?";
     in-out property <string> delete-error: "Unable to delete this announcement. Please try again.";
     in-out property <string> cancel: "Cancel";
+    in-out property <string> tab-original: "Original";
+    in-out property <string> tab-fork: "English Fork";
+    in-out property <string> fork-empty: "No fork updates yet";
+    in-out property <string> fork-failed: "Failed to load updates from GitHub.";
+    in-out property <string> refresh: "Refresh";
 }
 
 export component MessagePanel inherits SettingsDialog {
+    in-out property <int> active-tab: 0; // 0 = Original announcements, 1 = English Fork updates
     in property <[AnnouncementItem]> items;
     in property <int> unread-count;
     in property <int> total;
@@ -48,13 +54,37 @@ export component MessagePanel inherits SettingsDialog {
     in property <styled-text> selected-body;
     in property <string> selected-date;
     in property <bool> selected-read;
+    in property <[AnnouncementItem]> fork-items;
+    in property <int> fork-unread-count;
+    in property <bool> fork-loading;
+    in property <bool> fork-failed;
+    in property <bool> fork-loaded;
+    in property <string> fork-selected-id;
+    in property <string> fork-selected-title;
+    in property <styled-text> fork-selected-body;
+    in property <string> fork-selected-date;
+    in property <bool> fork-selected-read;
     callback open-message(string, string);
     callback open-link(string);
     callback delete-message(string, string);
     callback load-more;
     callback read-all;
-    private property <string> notice-text: root.delete-failed ? MessageStrings.delete-error
-        : root.read-save-failed ? MessageStrings.read-save-error : "";
+    callback open-fork-message(string);
+    callback refresh-fork-updates;
+    callback read-all-fork-updates;
+    private property <bool> is-fork-tab: root.active-tab == 1;
+    private property <[AnnouncementItem]> visible-items: root.is-fork-tab ? root.fork-items : root.items;
+    private property <string> active-selected-id: root.is-fork-tab ? root.fork-selected-id : root.selected-id;
+    private property <string> active-selected-title: root.is-fork-tab ? root.fork-selected-title : root.selected-title;
+    private property <styled-text> active-selected-body: root.is-fork-tab ? root.fork-selected-body : root.selected-body;
+    private property <string> active-selected-date: root.is-fork-tab ? root.fork-selected-date : root.selected-date;
+    private property <bool> active-selected-read: root.is-fork-tab ? root.fork-selected-read : root.selected-read;
+    private property <int> active-unread-count: root.is-fork-tab ? root.fork-unread-count : root.unread-count;
+    private property <bool> active-loading: root.is-fork-tab ? root.fork-loading : root.loading;
+    private property <string> notice-text: root.is-fork-tab
+        ? (root.fork-failed ? MessageStrings.fork-failed : "")
+        : (root.delete-failed ? MessageStrings.delete-error
+           : root.read-save-failed ? MessageStrings.read-save-error : "");
     private property <string> pending-delete-id;
     private property <string> pending-delete-revision;
     function request-delete(id: string, revision: string) {
@@ -75,14 +105,73 @@ export component MessagePanel inherits SettingsDialog {
     }
     title: MessageStrings.messages;
     close-label: MessageStrings.close;
-    badge-count: root.unread-count;
-    badge-label: MessageStrings.unread + " " + root.unread-count;
-    header-status: root.loading ? MessageStrings.loading : "";
+    badge-count: root.unread-count + root.fork-unread-count;
+    badge-label: MessageStrings.unread + " " + (root.unread-count + root.fork-unread-count);
+    header-status: root.active-loading ? MessageStrings.loading : "";
     action-text: MessageStrings.read-all;
-    action-enabled: root.loaded && !root.loading && root.unread-count > 0;
-    action => { root.read-all(); }
+    action-enabled: root.is-fork-tab
+        ? (root.fork-loaded && !root.fork-loading && root.fork-unread-count > 0)
+        : (root.loaded && !root.loading && root.unread-count > 0);
+    action => {
+        if root.is-fork-tab { root.read-all-fork-updates(); }
+        else { root.read-all(); }
+    }
+    tab-bar := Rectangle {
+        x: 24px; y: root.content-top; width: parent.width - 48px; height: 32px;
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            for tab-idx in [0, 1]: FlatSurface {
+                property <bool> selected: root.active-tab == tab-idx;
+                property <int> count: tab-idx == 0 ? root.unread-count : root.fork-unread-count;
+                height: 30px;
+                width: tab-row.preferred-width;
+                border-radius: UiRadius.control;
+                background: selected
+                    ? ControlStyle.selected
+                    : tab-touch.pressed ? WorkbenchStyle.pressed-surface
+                    : tab-touch.has-hover ? WorkbenchStyle.hover-surface : WorkbenchStyle.surface;
+                outline-color: selected ? UiSurface.focus : UiSurface.edge;
+                tab-row := HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; spacing: 6px; alignment: center;
+                    Text {
+                        text: tab-idx == 0 ? MessageStrings.tab-original : MessageStrings.tab-fork;
+                        font-size: 12px; font-weight: selected ? 600 : 500;
+                        color: selected ? ControlStyle.selected-text : WorkbenchStyle.text;
+                        vertical-alignment: center;
+                    }
+                    if count > 0: Rectangle {
+                        width: max(16px, tab-badge-txt.preferred-width + 8px);
+                        height: 16px; border-radius: 8px;
+                        y: (parent.height - self.height) / 2;
+                        background: #fee4e2;
+                        tab-badge-txt := Text {
+                            text: count > 99 ? "99+" : "" + count;
+                            font-size: 10px; font-weight: 600; color: #b42318;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+                }
+                tab-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.active-tab = tab-idx;
+                        if tab-idx == 1 && !root.fork-loaded && !root.fork-loading {
+                            root.refresh-fork-updates();
+                        }
+                    }
+                }
+            }
+        }
+        if root.is-fork-tab: SettingsButton {
+            x: parent.width - self.width; y: 1px;
+            width: 78px; height: 28px;
+            text: MessageStrings.refresh;
+            enabled: !root.fork-loading;
+            clicked => { root.refresh-fork-updates(); }
+        }
+    }
     notice := Rectangle {
-        x: 24px; y: root.content-top; width: parent.width - 48px;
+        x: 24px; y: tab-bar.y + tab-bar.height + 8px; width: parent.width - 48px;
         height: root.notice-text == "" ? 0px : notice-label.preferred-height + 20px;
         visible: root.notice-text != "";
         border-radius: UiRadius.control; background: #fef2f2;
@@ -93,11 +182,11 @@ export component MessagePanel inherits SettingsDialog {
         }
     }
     message-content := FlatSurface {
-        x: 24px; y: root.content-top + (root.notice-text == "" ? 0px : notice.height + 12px);
+        x: 24px; y: notice.y + (root.notice-text == "" ? 0px : notice.height + 10px);
         width: parent.width - 48px; height: parent.height - self.y - 24px;
         background: WorkbenchStyle.surface;
         border-radius: UiRadius.surface; outline-color: UiSurface.edge;
-        if root.items.length > 0 || root.selected-id != "": Rectangle {
+        if root.visible-items.length > 0 || root.active-selected-id != "": Rectangle {
             x: 1px; y: 1px; width: content-divider.x - 1px; height: parent.height - 2px;
             background: WorkbenchStyle.field-surface;
             border-top-left-radius: UiRadius.surface - 1px;
@@ -114,19 +203,19 @@ export component MessagePanel inherits SettingsDialog {
                 announcement-entries := VerticalLayout {
                     width: announcements-scroll.viewport-width; spacing: 10px; padding: 0px;
                     alignment: start;
-                    for item in root.items: FlatSurface {
+                    for item in root.visible-items: FlatSurface {
                         height: 64px;
-                        background: root.selected-id == item.id
+                        background: root.active-selected-id == item.id
                             ? (entry-touch.pressed ? ControlStyle.selected-pressed : entry-touch.has-hover ? ControlStyle.selected-hover : ControlStyle.selected)
                             : entry-touch.pressed ? WorkbenchStyle.pressed-surface
                             : entry-touch.has-hover ? WorkbenchStyle.hover-surface : WorkbenchStyle.surface;
                         border-radius: UiRadius.control;
-                        outline-color: root.selected-id == item.id ? UiSurface.focus : UiSurface.edge;
+                        outline-color: root.active-selected-id == item.id ? UiSurface.focus : UiSurface.edge;
                         Text {
                             x: 10px; y: 9px; width: parent.width - 30px; height: 20px;
                             text: item.title; overflow: elide; font-size: 13px;
                             font-weight: item.read ? 400 : 600;
-                            color: root.selected-id == item.id ? ControlStyle.selected-text : WorkbenchStyle.text;
+                            color: root.active-selected-id == item.id ? ControlStyle.selected-text : WorkbenchStyle.text;
                             vertical-alignment: center;
                         }
                         if !item.read: Rectangle {
@@ -141,18 +230,30 @@ export component MessagePanel inherits SettingsDialog {
                         }
                         accessible-role: button;
                         accessible-label: item.title + " " + (item.read ? MessageStrings.read : MessageStrings.unread);
-                        accessible-action-default => { root.open-message(item.id, item.revision); }
+                        accessible-action-default => {
+                            if root.is-fork-tab { root.open-fork-message(item.id); }
+                            else { root.open-message(item.id, item.revision); }
+                        }
                         entry-touch := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.open-message(item.id, item.revision); }
+                            clicked => {
+                                if root.is-fork-tab { root.open-fork-message(item.id); }
+                                else { root.open-message(item.id, item.revision); }
+                            }
                         }
                     }
                 }
             }
         }
-        if root.items.length == 0 && root.total == 0 && root.loaded && root.connected && !root.loading && !root.failed: Text {
+        if !root.is-fork-tab && root.items.length == 0 && root.total == 0 && root.loaded && root.connected && !root.loading && !root.failed: Text {
             x: 24px; width: parent.width - 48px; height: parent.height;
             text: MessageStrings.empty; wrap: word-wrap;
+            color: WorkbenchStyle.muted; font-size: 13px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+        if root.is-fork-tab && root.fork-items.length == 0 && root.fork-loaded && !root.fork-loading && !root.fork-failed: Text {
+            x: 24px; width: parent.width - 48px; height: parent.height;
+            text: MessageStrings.fork-empty; wrap: word-wrap;
             color: WorkbenchStyle.muted; font-size: 13px;
             horizontal-alignment: center; vertical-alignment: center;
         }
@@ -160,19 +261,19 @@ export component MessagePanel inherits SettingsDialog {
             x: announcement-list.x + announcement-list.width + 8px;
             y: 1px; width: 1px; height: parent.height - 2px;
             vertical: true; outline-color: UiSurface.separator;
-            visible: root.items.length > 0 || root.selected-id != "";
+            visible: root.visible-items.length > 0 || root.active-selected-id != "";
             accessible-role: none;
         }
         announcement-details := Rectangle {
             x: content-divider.x + 17px; y: 16px;
             width: parent.width - self.x - 16px; height: parent.height - 32px;
             clip: true;
-            if root.selected-id == "" && root.items.length > 0: Text {
+            if root.active-selected-id == "" && root.visible-items.length > 0: Text {
                 width: parent.width; height: parent.height;
                 text: MessageStrings.select-message; color: WorkbenchStyle.muted; font-size: 13px;
                 wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
             }
-            if root.selected-id != "": details-scroll := ScrollView {
+            if root.active-selected-id != "": details-scroll := ScrollView {
                 width: parent.width; height: parent.height;
                 viewport-width: self.width - 12px;
                 viewport-height: details-content.preferred-height;
@@ -185,19 +286,19 @@ export component MessagePanel inherits SettingsDialog {
                         height: max(28px, selected-heading.preferred-height);
                         selected-heading := VerticalLayout {
                             x: 0px; y: 0px;
-                            width: parent.width - 40px; height: self.preferred-height;
+                            width: parent.width - (root.is-fork-tab ? 0px : 40px); height: self.preferred-height;
                             padding: 0px; spacing: 6px;
                             Text {
-                                vertical-stretch: 0; text: root.selected-title; wrap: word-wrap;
+                                vertical-stretch: 0; text: root.active-selected-title; wrap: word-wrap;
                                 font-size: 16px; font-weight: 600; color: WorkbenchStyle.text;
                             }
                             Text {
-                                vertical-stretch: 0; text: root.selected-date;
-                                accessible-label: root.selected-date + " · " + (root.selected-read ? MessageStrings.read : MessageStrings.unread);
+                                vertical-stretch: 0; text: root.active-selected-date;
+                                accessible-label: root.active-selected-date + " · " + (root.active-selected-read ? MessageStrings.read : MessageStrings.unread);
                                 color: WorkbenchStyle.muted; font-size: 11px; wrap: word-wrap;
                             }
                         }
-                        IconButton {
+                        if !root.is-fork-tab: IconButton {
                             x: parent.width - self.width; y: 0px; width: 28px; height: 28px;
                             icon: FontAwesomeIcons.trash-can; icon-size: 12px;
                             icon-color: WorkbenchStyle.muted; danger: true;
@@ -209,13 +310,13 @@ export component MessagePanel inherits SettingsDialog {
                         }
                     }
                     SurfaceSeparator { height: 1px; outline-color: UiSurface.separator; }
-                    if root.connected && root.failed: SettingsButton {
+                    if !root.is-fork-tab && root.connected && root.failed: SettingsButton {
                         text: MessageStrings.retry;
                         clicked => { root.open-message(root.selected-id, root.selected-revision); }
                     }
                     StyledText {
                         vertical-stretch: 0;
-                        text: root.selected-body;
+                        text: root.active-selected-body;
                         default-color: WorkbenchStyle.text; default-font-size: 13px;
                         // Metrics-only family provides 1.5em line height; visible
                         // glyphs continue to use Slint's normal font fallback.
@@ -229,7 +330,7 @@ export component MessagePanel inherits SettingsDialog {
     }
     Timer {
         interval: 100ms;
-        running: root.connected && !root.loading && !root.failed
+        running: !root.is-fork-tab && root.connected && !root.loading && !root.failed
             && root.pending-delete-id == "" && root.items.length > 0
             && root.items.length < root.total && announcements-scroll.viewport-height > 0px
             && announcements-scroll.viewport-height + announcements-scroll.viewport-y <= announcements-scroll.height + 80px;

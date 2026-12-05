@@ -280,7 +280,7 @@ struct MacTrayImpl {
   std::function<void()> open_settings;
   std::function<void()> exit_app;
   std::string tooltip;
-  int language_index = 0;
+  int language_index = 1;
   NSStatusItem *status_item = nil;
   CrossDeskMacTrayTarget *target = nil;
   bool had_dock_window = false;

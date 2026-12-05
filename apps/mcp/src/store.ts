@@ -14,6 +14,7 @@ import { z } from "zod";
 import {
   alias,
   host,
+  language,
   mode,
   panel,
   videoOptions,
@@ -22,6 +23,7 @@ import {
   token,
   unlockPassword,
   type Data,
+  type Language,
 } from "./common.js";
 
 const deviceSchema = z.strictObject({
@@ -41,6 +43,7 @@ const deviceSchema = z.strictObject({
 export type Device = z.infer<typeof deviceSchema>;
 const configSchema = z.strictObject({
   version: z.literal(1),
+  language: language.default("en"),
   panel: panel.default("auto"),
   video: videoOptions.prefault({}),
   server: host.default("api.crossdesk.cn"),
@@ -48,6 +51,55 @@ const configSchema = z.strictObject({
   devices: z.array(deviceSchema).max(256),
 });
 export type Config = z.infer<typeof configSchema>;
+
+function mapDesktopLanguageCode(raw: number): Language {
+  // Mirrors ConfigCenter::LanguageFromSetting (kSystemLanguageSetting = 10).
+  if (raw === 0 || raw === 3) return "zh-CN";
+  if (raw === 13) return "nb"; // LANGUAGE::NORWEGIAN (12) stored as 12 + 1
+  if (raw === 10) {
+    const locale = (
+      process.env.LC_ALL ||
+      process.env.LC_MESSAGES ||
+      process.env.LANG ||
+      Intl.DateTimeFormat().resolvedOptions().locale ||
+      "en"
+    ).toLowerCase();
+    if (locale.startsWith("nb") || locale.startsWith("no") || locale.startsWith("nn")) {
+      return "nb";
+    }
+    if (locale.startsWith("zh")) return "zh-CN";
+    return "en";
+  }
+  return "en";
+}
+
+async function readDesktopAppLanguage(): Promise<Language> {
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA;
+    if (localAppData) {
+      candidates.push(join(localAppData, "crossdesk", "config.ini"));
+      candidates.push(join(localAppData, "CrossDesk", "config.ini"));
+    }
+  } else {
+    const cacheHome = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
+    candidates.push(join(cacheHome, "crossdesk", "config.ini"));
+    candidates.push(join(cacheHome, "CrossDesk", "config.ini"));
+  }
+  for (const iniPath of candidates) {
+    try {
+      const content = await readFile(iniPath, "utf8");
+      const match = content.match(/^\s*language\s*=\s*(-?\d+)\s*$/m);
+      if (match) {
+        return mapDesktopLanguageCode(Number(match[1]));
+      }
+    } catch {
+      // Ignore missing or unreadable desktop config.ini; default to English.
+    }
+  }
+  return "en";
+}
+
 export class DeviceStore {
   readonly directory: string;
   readonly file: string;
@@ -64,10 +116,16 @@ export class DeviceStore {
   }
   async config(): Promise<Config> {
     try {
-      return parse(configSchema, JSON.parse(await readFile(this.file, "utf8")));
+      const raw = JSON.parse(await readFile(this.file, "utf8"));
+      if (raw && typeof raw === "object" && !("language" in raw)) {
+        raw.language = await readDesktopAppLanguage();
+      }
+      return parse(configSchema, raw);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT")
-        return configSchema.parse({ version: 1, devices: [] });
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        const desktopLang = await readDesktopAppLanguage();
+        return configSchema.parse({ version: 1, language: desktopLang, devices: [] });
+      }
       throw new Failure("CONFIG_INVALID");
     }
   }
@@ -121,7 +179,13 @@ export class DeviceStore {
     }
     throw new Failure(purpose === "unlock" ? "UNLOCK_CREDENTIAL_REQUIRED" : "AUTH_REQUIRED");
   }
-  async save(d: Device, password?: string, unlockSecret?: string, update: "device" | "unlock" = "device") {
+  async save(
+    d: Device,
+    password?: string,
+    unlockSecret?: string,
+    update: "device" | "unlock" = "device",
+    replace = false,
+  ) {
     parse(deviceSchema, d);
     if (unlockSecret !== undefined) parse(unlockPassword, unlockSecret);
     const lock = await this.lock("config");
@@ -131,6 +195,7 @@ export class DeviceStore {
       const previous = config.devices.find((item) => item.alias === d.alias);
       if (
         previous &&
+        !replace &&
         (previous.device_id !== d.device_id ||
           previous.server !== d.server ||
           previous.port !== d.port)
@@ -191,6 +256,28 @@ export class DeviceStore {
   }
   async saveUnlock(d: Device, password: string) {
     await this.save(d, undefined, password, "unlock");
+  }
+  async setLanguage(next: Language): Promise<Language> {
+    const validated = parse(language, next);
+    const lock = await this.lock("config");
+    try {
+      const config = await this.config();
+      config.language = validated;
+      parse(configSchema, config);
+      const temporary = `${this.file}.${token()}.tmp`;
+      try {
+        await writeFile(temporary, JSON.stringify(config, null, 2) + "\n", {
+          mode: 0o600,
+          flag: "wx",
+        });
+        await rename(temporary, this.file);
+      } finally {
+        await unlink(temporary).catch(() => {});
+      }
+      return validated;
+    } finally {
+      await lock();
+    }
   }
   async lock(name: string): Promise<() => Promise<void>> {
     const path = join(

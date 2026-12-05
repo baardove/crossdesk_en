@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { parse, uiConnect, unlockPassword, viewerInput, id, Failure, type Data } from "./common.js";
+import { parse, language, uiConnect, unlockPassword, viewerInput, id, Failure, type Data } from "./common.js";
 import { Sessions, type View } from "./sessions.js";
 
 export const uiSchemas = {
@@ -24,6 +24,7 @@ export const uiSchemas = {
   control: z.strictObject({
     operation: z.enum(["pause", "resume", "disconnect", "take_over"]),
   }),
+  language: z.strictObject({ language }),
 };
 export type UIAction = keyof typeof uiSchemas;
 export async function uiAction(
@@ -44,9 +45,11 @@ export async function uiAction(
       const config = await sessions.store.config();
       return {
         devices: await sessions.store.list(),
-        defaults: { server: config.server, port: config.port },
+        defaults: { server: config.server, port: config.port, language: config.language },
       };
     }
+    case "language":
+      return { language: await sessions.store.setLanguage(p.language) };
     case "status":
       return sessions.status(undefined, view.id, signal);
     case "preview":

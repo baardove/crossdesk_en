@@ -13,9 +13,21 @@ IDENTIFIER="cn.crossdesk.app"
 ICON_PATH="${PROJECT_ROOT}/apps/desktop/resources/macos/crossdesk.icns"
 MACOS_MIN_VERSION="14.0"
 
-if [[ $# -ne 1 ]]; then
-    echo "Usage: $0 <version>" >&2
+if [[ $# -gt 1 ]]; then
+    echo "Usage: $0 [version]" >&2
     exit 2
+fi
+
+RAW_VERSION="${1:-}"
+if [[ -z "${RAW_VERSION}" ]]; then
+    RAW_VERSION="$(sed -n 's/.*set_default("\([^"]*\)").*/\1/p' "${PROJECT_ROOT}/apps/desktop/xmake/options.lua" | head -n 1)"
+    RAW_VERSION="${RAW_VERSION:-1.7.7}"
+fi
+if [[ -f "${PROJECT_ROOT}/BRANCH_VERSION" ]]; then
+    BRANCH_SUFFIX="$(tr -d '[:space:]' < "${PROJECT_ROOT}/BRANCH_VERSION")"
+    if [[ -n "${BRANCH_SUFFIX}" && "${RAW_VERSION}" != *"${BRANCH_SUFFIX}" ]]; then
+        RAW_VERSION="${RAW_VERSION}${BRANCH_SUFFIX}"
+    fi
 fi
 
 # For distribution, configure both full Developer ID certificate names.
@@ -57,7 +69,7 @@ normalize_app_version() {
     fi
 }
 
-APP_VERSION="$(normalize_app_version "$1")"
+APP_VERSION="$(normalize_app_version "${RAW_VERSION}")"
 
 APP_BUNDLE="${APP_NAME_UPPER}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -113,9 +125,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>应用需要发送 Apple 事件</string>
+    <string>CrossDesk needs permission to send Apple events for remote control.</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>应用需要录屏权限以捕获屏幕内容</string>
+    <string>CrossDesk needs Screen Recording permission to capture your screen.</string>
 </dict>
 </plist>
 EOF
@@ -160,11 +172,11 @@ cat > build_pkg_resources/welcome.html <<EOF
     </style>
 </head>
 <body>
-    <h1>欢迎安装 ${INSTALLER_TITLE}</h1>
-    <p>CrossDesk 需要 macOS ${MACOS_MIN_VERSION} 或更高版本，将安装到“应用程序”文件夹。</p>
-    <p>首次启动时，CrossDesk 会引导你在系统设置中授予必要权限，包括辅助功能、录屏与系统录音等。</p>
-    <p>正式签名版本正常升级时会保留已有权限。从未签名或 ad-hoc 旧版升级后，请退出旧版并启动新版。新版会迁移当前用户的录屏与辅助功能授权，并引导你重新授权。遇到异常可在“设置 → 系统权限”中重试或稍后处理。</p>
-    <p>安装完成后，请从“应用程序”文件夹启动 CrossDesk。</p>
+    <h1>Welcome to ${INSTALLER_TITLE}</h1>
+    <p>CrossDesk requires macOS ${MACOS_MIN_VERSION} or later and will be installed in the Applications folder.</p>
+    <p>On first launch, CrossDesk will guide you to grant required permissions in System Settings, including Accessibility, Screen Recording, and System Audio Recording.</p>
+    <p>Normal upgrades of signed builds preserve existing permissions. When upgrading from an unsigned or ad-hoc build, quit the old version and launch the new one to migrate permissions. If anything goes wrong, you can retry later under Settings → System Permissions.</p>
+    <p>After installation completes, open CrossDesk from the Applications folder.</p>
 </body>
 </html>
 EOF

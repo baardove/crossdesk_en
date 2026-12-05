@@ -25,16 +25,234 @@ import {
   type Panel,
 } from "./common.js";
 
+async function readStdinLines(): Promise<string[]> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  const lines = text.split(/\r?\n/);
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+interface NonInteractiveSetupOptions {
+  alias?: string;
+  "device-id"?: string;
+  server?: string;
+  port?: string;
+  authorization?: string;
+  password?: string;
+  "password-stdin"?: boolean;
+  "password-env"?: string;
+  "unlock-password"?: string;
+  "unlock-password-stdin"?: boolean;
+  "unlock-password-env"?: string;
+  replace?: boolean;
+  json?: boolean;
+}
+
+async function setupNonInteractive(
+  store: DeviceStore,
+  opts: NonInteractiveSetupOptions,
+) {
+  const name = opts.alias?.trim();
+  if (!name) {
+    throw new Failure(
+      "INVALID_ARGUMENT",
+      false,
+      false,
+      "--alias is required for non-interactive setup.",
+    );
+  }
+
+  const passwordSources = [
+    opts.password !== undefined,
+    Boolean(opts["password-stdin"]),
+    opts["password-env"] !== undefined,
+  ].filter(Boolean).length;
+  if (passwordSources > 1) {
+    throw new Failure(
+      "INVALID_ARGUMENT",
+      false,
+      false,
+      "Specify at most one of --password, --password-stdin, or --password-env.",
+    );
+  }
+
+  const unlockSources = [
+    opts["unlock-password"] !== undefined,
+    Boolean(opts["unlock-password-stdin"]),
+    opts["unlock-password-env"] !== undefined,
+  ].filter(Boolean).length;
+  if (unlockSources > 1) {
+    throw new Failure(
+      "INVALID_ARGUMENT",
+      false,
+      false,
+      "Specify at most one of --unlock-password, --unlock-password-stdin, or --unlock-password-env.",
+    );
+  }
+
+  let stdinLines: string[] = [];
+  if (opts["password-stdin"] || opts["unlock-password-stdin"]) {
+    stdinLines = await readStdinLines();
+  }
+  let stdinCursor = 0;
+
+  let password: string | undefined;
+  if (opts.password !== undefined) {
+    password = opts.password;
+  } else if (opts["password-stdin"]) {
+    if (stdinCursor >= stdinLines.length) {
+      throw new Failure(
+        "INVALID_ARGUMENT",
+        false,
+        false,
+        "Missing access password on stdin.",
+      );
+    }
+    password = stdinLines[stdinCursor++];
+  }
+
+  let unlockSecret: string | undefined;
+  if (opts["unlock-password"] !== undefined) {
+    unlockSecret = parse(unlockPassword, opts["unlock-password"]);
+  } else if (opts["unlock-password-stdin"]) {
+    if (stdinCursor >= stdinLines.length) {
+      throw new Failure(
+        "INVALID_ARGUMENT",
+        false,
+        false,
+        "Missing unlock password on stdin.",
+      );
+    }
+    unlockSecret = parse(unlockPassword, stdinLines[stdinCursor++]);
+  }
+
+  const config = await store.config();
+  const previous = config.devices.find((d) => d.alias === name);
+  const device = opts["device-id"]?.trim() ?? previous?.device_id;
+  if (!device) {
+    throw new Failure(
+      "INVALID_ARGUMENT",
+      false,
+      false,
+      "--device-id is required when adding a new device.",
+    );
+  }
+
+  const server = opts.server?.trim() || previous?.server || config.server;
+  const port =
+    opts.port !== undefined
+      ? Number(opts.port)
+      : (previous?.port ?? config.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Failure("INVALID_ARGUMENT", false, false, "Invalid --port.");
+  }
+
+  let authorization = previous?.authorization;
+  if (opts.authorization !== undefined) {
+    if (opts.authorization === "none") {
+      authorization = undefined;
+    } else if (
+      opts.authorization === "observe" ||
+      opts.authorization === "control"
+    ) {
+      authorization = opts.authorization;
+    } else {
+      throw new Failure(
+        "INVALID_ARGUMENT",
+        false,
+        false,
+        "--authorization must be none, observe, or control.",
+      );
+    }
+  }
+
+  parse(uiConnect, {
+    device_id: device,
+    label: name,
+    server,
+    port,
+    password,
+  });
+
+  const d: Device = {
+    alias: name,
+    device_id: device,
+    server,
+    port,
+    ...(authorization ? { authorization } : {}),
+    ...(opts["password-env"]
+      ? {
+          credential: "environment" as const,
+          environment_variable: opts["password-env"],
+        }
+      : password === undefined && previous?.credential
+        ? {
+            credential: previous.credential,
+            ...(previous.environment_variable
+              ? { environment_variable: previous.environment_variable }
+              : {}),
+          }
+        : {}),
+    ...(opts["unlock-password-env"]
+      ? {
+          unlock_credential: "environment" as const,
+          unlock_environment_variable: opts["unlock-password-env"],
+        }
+      : unlockSecret === undefined && previous?.unlock_credential
+        ? {
+            unlock_credential: previous.unlock_credential,
+            ...(previous.unlock_environment_variable
+              ? {
+                  unlock_environment_variable:
+                    previous.unlock_environment_variable,
+                }
+              : {}),
+          }
+        : {}),
+  };
+
+  await store.save(d, password, unlockSecret, "device", Boolean(opts.replace));
+  password = undefined;
+  unlockSecret = undefined;
+
+  const savedEntry = {
+    saved: true,
+    device_alias: d.alias,
+    device_id: d.device_id,
+    server: d.server,
+    port: d.port,
+    authorization: d.authorization ?? "none",
+    credential_provider:
+      d.credential ?? (opts.password !== undefined || opts["password-stdin"] ? "keyring" : "none"),
+    unlock_credential_provider:
+      d.unlock_credential ??
+      (opts["unlock-password"] !== undefined || opts["unlock-password-stdin"]
+        ? "keyring"
+        : "none"),
+  };
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(savedEntry)}\n`);
+  } else {
+    process.stdout.write(
+      `Saved ${savedEntry.device_alias} (${savedEntry.device_id} @ ${savedEntry.server}:${savedEntry.port}, auth=${savedEntry.authorization}, credential=${savedEntry.credential_provider}).\n`,
+    );
+  }
+}
+
 async function setup(store: DeviceStore, view?: string) {
   if (!process.stdin.isTTY || !process.stdout.isTTY)
     throw new Failure("SETUP_REQUIRES_TERMINAL");
   if (view) {
     const url = await pairBrowser(store.directory, view);
     if (!url) throw new Failure("PANEL_NOT_FOUND");
-    if (await openURL(url)) process.stdout.write("浏览器配对入口已打开。\n");
+    if (await openURL(url)) process.stdout.write("Browser pairing page opened.\n");
     else
       process.stdout.write(
-        `请在本机浏览器打开下方一次性链接（60 秒有效，不要发送到聊天）：\n${url}\n`,
+        `Open this one-time link in your local browser (valid for 60s, do not paste into chat):\n${url}\n`,
       );
     return;
   }
@@ -55,27 +273,27 @@ async function setup(store: DeviceStore, view?: string) {
   try {
     const config = await store.config();
     process.stdout.write(
-      "CrossDesk MCP · 本地设备配置\n密码只保存到系统凭据库，不写入设备配置。\n",
+      "CrossDesk MCP · Local Device Setup\nPasswords are stored only in the system keychain, never in the config file.\n",
     );
-    const name = await question("设备别名：");
+    const name = await question("Device alias: ");
     const previous = config.devices.find((d) => d.alias === name);
-    const device = previous?.device_id ?? (await question("9 位设备 ID："));
+    const device = previous?.device_id ?? (await question("9-digit device ID: "));
     const server =
       previous?.server ??
-      ((await question(`服务器 [${config.server}]：`)) || config.server);
+      ((await question(`Server [${config.server}]: `)) || config.server);
     const port =
       previous?.port ??
-      Number((await question(`端口 [${config.port}]：`)) || config.port);
+      Number((await question(`Port [${config.port}]: `)) || config.port);
     const permission = await question(
-      "允许未来自动连接？[n / observe / control]：",
+      "Allow future automatic connections? [n / observe / control]: ",
     );
     const environment = await question(
-      "使用现有密码环境变量（留空使用系统凭据库）：",
+      "Password environment variable name (leave blank for system keychain): ",
     );
     let password: string | undefined;
     if (!environment) {
       hidden = true;
-      process.stdout.write("访问密码（隐藏输入，可为空）：");
+      process.stdout.write("Access password (hidden, optional): ");
       try {
         password = await rl.question("");
       } finally {
@@ -107,14 +325,14 @@ async function setup(store: DeviceStore, view?: string) {
       } : {}),
     };
     let unlockSecret: string | undefined;
-    if ((await question("配置锁屏密码，供 Agent 后续自动解锁？[y/N]：")).toLowerCase() === "y") {
-      const variable = await question("锁屏密码环境变量名称（留空使用系统凭据库）：");
+    if ((await question("Configure lock screen password for automatic unlock? [y/N]: ")).toLowerCase() === "y") {
+      const variable = await question("Lock screen password env var name (leave blank for system keychain): ");
       if (variable) {
         d.unlock_credential = "environment";
         d.unlock_environment_variable = variable;
       } else {
         hidden = true;
-        process.stdout.write("系统锁屏密码（隐藏输入）：");
+        process.stdout.write("System lock screen password (hidden): ");
         try { unlockSecret = parse(unlockPassword, await rl.question("")); }
         finally { hidden = false; process.stdout.write("\n"); }
       }
@@ -123,7 +341,7 @@ async function setup(store: DeviceStore, view?: string) {
     password = undefined;
     unlockSecret = undefined;
     process.stdout.write(
-      "已保存。Agent 可调用 crossdesk_list_devices；自动连接仍需有效授权和凭据。\n",
+      "Saved. The Agent can now call crossdesk_list_devices; auto-connect still requires valid authorization and credentials.\n",
     );
   } finally {
     hidden = false;
@@ -145,6 +363,19 @@ async function main() {
       "open-panel": { type: "boolean" },
       view: { type: "string" },
       "cell-aspect": { type: "string" },
+      alias: { type: "string" },
+      "device-id": { type: "string" },
+      server: { type: "string" },
+      port: { type: "string" },
+      authorization: { type: "string" },
+      password: { type: "string" },
+      "password-stdin": { type: "boolean" },
+      "password-env": { type: "string" },
+      "unlock-password": { type: "string" },
+      "unlock-password-stdin": { type: "boolean" },
+      "unlock-password-env": { type: "string" },
+      replace: { type: "boolean" },
+      json: { type: "boolean" },
       help: { type: "boolean" },
       version: { type: "boolean" },
     },
@@ -155,16 +386,29 @@ async function main() {
   }
   if (values.help || !positionals.length) {
     process.stdout.write(
-      "crossdesk-mcp serve --stdio [--panel auto|apps|browser|terminal|off] [--browser-launch auto|host|system] [--video-path browser|minirtc] [--video-decoder auto|software] [--config-dir directory]\nDefaults: --panel=auto --browser-launch=auto (Codex/DeepSeek Harness: host sidebar browser; other clients: local environment/system browser)\nExplicit host sidebar: --panel=browser --browser-launch=host\nSystem browser: --panel=browser --browser-launch=system\ncrossdesk-mcp view --view VIEW_ID [--config-dir directory] [--cell-aspect 0.5]\ncrossdesk-mcp setup [--config-dir directory]\ncrossdesk-mcp setup --open-panel --view VIEW_ID [--config-dir directory]\nDevelopment: --native-binary /absolute/path/to/crossdesk-cli\n",
+      "crossdesk-mcp serve --stdio [--panel auto|apps|browser|terminal|off] [--browser-launch auto|host|system] [--video-path browser|minirtc] [--video-decoder auto|software] [--config-dir directory]\nDefaults: --panel=auto --browser-launch=auto (Codex/DeepSeek Harness: host sidebar browser; other clients: local environment/system browser)\nExplicit host sidebar: --panel=browser --browser-launch=host\nSystem browser: --panel=browser --browser-launch=system\ncrossdesk-mcp view --view VIEW_ID [--config-dir directory] [--cell-aspect 0.5]\ncrossdesk-mcp list [--config-dir directory] [--json]\ncrossdesk-mcp setup [--config-dir directory]\ncrossdesk-mcp setup --alias NAME --device-id 9DIGITS [--server HOST] [--port PORT] [--authorization none|observe|control] [--password-stdin|--password PASS|--password-env VAR] [--unlock-password-stdin|--unlock-password PASS|--unlock-password-env VAR] [--replace] [--json] [--config-dir directory]\ncrossdesk-mcp setup --open-panel --view VIEW_ID [--config-dir directory]\nDevelopment: --native-binary /absolute/path/to/crossdesk-cli\n",
     );
     return;
   }
-  if (positionals.length !== 1 || !["serve", "setup", "view"].includes(positionals[0]!))
+  if (positionals.length !== 1 || !["serve", "setup", "view", "list"].includes(positionals[0]!))
     throw new Failure("INVALID_COMMAND");
   const store = new DeviceStore(
     values["config-dir"] ?? process.env.CROSSDESK_MCP_CONFIG_DIR,
   );
   await store.initialize();
+  if (positionals[0] === "list") {
+    const devices = await store.list();
+    if (values.json) {
+      process.stdout.write(`${JSON.stringify(devices, null, 2)}\n`);
+    } else {
+      for (const d of devices) {
+        process.stdout.write(
+          `${d.device_alias}\t${d.device_id}\t${d.server}:${d.port}\t${d.authorization}\t${d.credential_provider}\n`,
+        );
+      }
+    }
+    return;
+  }
   if (positionals[0] === "view") {
     if (!values.view) throw new Failure("VIEW_REQUIRED");
     await terminalView(store.directory, values.view, Number(values["cell-aspect"] ?? 0.5));
@@ -173,7 +417,26 @@ async function main() {
   if (positionals[0] === "setup") {
     if (values["open-panel"] && !values.view)
       throw new Failure("VIEW_REQUIRED");
-    await setup(store, values["open-panel"] ? values.view : undefined);
+    const nonInteractive =
+      !values["open-panel"] &&
+      (values.alias !== undefined ||
+        values["device-id"] !== undefined ||
+        values.server !== undefined ||
+        values.port !== undefined ||
+        values.authorization !== undefined ||
+        values.password !== undefined ||
+        Boolean(values["password-stdin"]) ||
+        values["password-env"] !== undefined ||
+        values["unlock-password"] !== undefined ||
+        Boolean(values["unlock-password-stdin"]) ||
+        values["unlock-password-env"] !== undefined ||
+        Boolean(values.replace) ||
+        Boolean(values.json));
+    if (nonInteractive) {
+      await setupNonInteractive(store, values);
+    } else {
+      await setup(store, values["open-panel"] ? values.view : undefined);
+    }
     return;
   }
   if (!values.stdio) throw new Failure("STDIO_REQUIRED");

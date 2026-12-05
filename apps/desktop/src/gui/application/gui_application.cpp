@@ -52,9 +52,13 @@
 #include "features/gallery/preview_resolution.h"
 #include "features/input/pointer_motion.h"
 #include "features/input/stream_keyboard_focus.h"
+#include "features/settings/ai_assistant.h"
+#include "features/settings/host_tools.h"
+#include "features/settings/ssh_terminal_session.h"
 #include "filesystem_utf8.h"
 #include "localization.h"
 #include "platform.h"
+#include "private_file.h"
 #ifndef __OHOS__
 #include "platform/instance_activation.h"
 #endif
@@ -63,6 +67,9 @@
 #include "rendering/video_geometry.h"
 #include "rendering/video_frame_diagnostics.h"
 #include "runtime/privacy_control_state.h"
+#if __has_include("branch_version_generated.h")
+#include "branch_version_generated.h"
+#endif
 #if _WIN32
 #include <windows.h>
 
@@ -77,6 +84,7 @@
 #include "platform/windows/service/interactive_desktop.h"
 #include "platform/windows/service/unattended_config.h"
 #elif defined(__APPLE__)
+#include "platform/macos/gui/stream_titlebar_toolbar.h"
 #include "platform/macos/gui/tray/mac_tray.h"
 #include "platform/macos/gui/video_frame_scheduler.h"
 #include "platform/window_drag.h"
@@ -1047,6 +1055,38 @@ struct GuiApplication::StreamView {
   DisplayResolutionInfo resolution_choices;
   std::shared_ptr<slint::VectorModel<ui::NetworkStatsRow>> stats_model =
       std::make_shared<slint::VectorModel<ui::NetworkStatsRow>>();
+  std::shared_ptr<slint::VectorModel<ui::BrowserBookmarkItem>> bookmark_model =
+      std::make_shared<slint::VectorModel<ui::BrowserBookmarkItem>>();
+  std::shared_ptr<slint::VectorModel<slint::SharedString>> terminal_option_model =
+      std::make_shared<slint::VectorModel<slint::SharedString>>();
+  std::shared_ptr<slint::VectorModel<slint::SharedString>> browser_option_model =
+      std::make_shared<slint::VectorModel<slint::SharedString>>();
+  std::shared_ptr<slint::VectorModel<slint::SharedString>> ai_model_option_model =
+      std::make_shared<slint::VectorModel<slint::SharedString>>();
+  std::shared_ptr<slint::VectorModel<ui::AiChatItem>> ai_messages_model =
+      std::make_shared<slint::VectorModel<ui::AiChatItem>>();
+  std::vector<ExternalAppOption> detected_terminals;
+  std::vector<ExternalAppOption> detected_browsers;
+  std::vector<std::string> ai_available_models;
+  uint64_t ai_model_fetch_gen = 0;
+  std::vector<AiChatMessage> ai_history;
+  ConfigCenter::AiLlmConfig ai_draft_config;
+  std::shared_ptr<std::atomic<bool>> ai_cancel =
+      std::make_shared<std::atomic<bool>>(false);
+  std::thread ai_worker;
+  int ai_last_screenshot_width = 0;
+  int ai_last_screenshot_height = 0;
+  bool last_ai_sidebar_open = false;
+  std::shared_ptr<SshTerminalSession> terminal_session;
+  std::optional<slint::ComponentHandle<ui::StreamTerminalWindow>> terminal_window;
+  uint64_t terminal_last_revision = 0;
+  bool terminal_last_running = false;
+  std::shared_ptr<slint::VectorModel<ui::AiChatItem>> terminal_ai_messages_model =
+      std::make_shared<slint::VectorModel<ui::AiChatItem>>();
+  std::vector<AiChatMessage> terminal_ai_history;
+  std::shared_ptr<std::atomic<bool>> terminal_ai_cancel =
+      std::make_shared<std::atomic<bool>>(false);
+  std::thread terminal_ai_worker;
   WindowDragState drag;
   std::string endpoint;
   unsigned endpoint_window_number = 1;
@@ -1054,8 +1094,10 @@ struct GuiApplication::StreamView {
   int position_attempts = 2;
 #if defined(__APPLE__)
   int chrome_attempts = 30;
+  bool titlebar_toolbar_attached = false;
 #endif
   bool was_visible = false;
+  bool suppress_desktop_show = false;
   slint::ComponentHandle<ui::StreamWindow> window = ui::StreamWindow::create();
 
   bool Visible() const {
@@ -1095,6 +1137,18 @@ struct GuiApplication::StreamView {
   }
 
   ~StreamView() {
+    if (ai_cancel) ai_cancel->store(true);
+    if (ai_worker.joinable()) ai_worker.join();
+    if (terminal_ai_cancel) terminal_ai_cancel->store(true);
+    if (terminal_ai_worker.joinable()) terminal_ai_worker.join();
+    if (terminal_session) terminal_session->Stop();
+    if (terminal_window) (*terminal_window)->hide();
+#if defined(__APPLE__)
+    if (titlebar_toolbar_attached) {
+      DetachMacStreamTitlebarToolbar(window->window().appkit_view());
+      titlebar_toolbar_attached = false;
+    }
+#endif
     session->SetVideoRenderer(nullptr);
     presenter.Detach();
     window->hide();
@@ -1109,6 +1163,9 @@ struct GuiApplication::SlintUi {
   std::filesystem::path gallery_path;
   std::vector<std::string> gallery_ids;
   std::set<std::string> gallery_hidden_active_ids;
+  std::shared_ptr<std::atomic<bool>> alive =
+      std::make_shared<std::atomic<bool>>(true);
+  std::unordered_map<std::string, std::vector<std::string>> ai_cached_models;
   struct GroupEditor {
     std::string id;
     std::shared_ptr<slint::VectorModel<ui::DeviceGroupOption>> options =
@@ -1168,6 +1225,21 @@ struct GuiApplication::SlintUi {
   PointerMotion pointer_motion;
   uint64_t announcement_version = UINT64_MAX;
   std::string announcement_selected_id, announcement_selected_revision;
+  std::future<std::optional<std::vector<ForkUpdateMessage>>>
+      fork_updates_pending;
+  std::vector<ForkUpdateMessage> fork_updates_items;
+  std::unordered_set<std::string> fork_updates_read_ids;
+  bool fork_updates_loaded = false;
+  bool fork_updates_failed = false;
+  bool fork_updates_loading = false;
+  std::string fork_update_selected_id;
+  struct PendingGatewayConnect {
+    std::string remote_id;
+    std::string password;
+    bool remember_password = false;
+    int mode = 0;
+  };
+  std::optional<PendingGatewayConnect> pending_gateway_connect;
   // Share the window shell and dialogs, but keep each component's UI state and
   // native window independent. Only the wall instance ever uses gallery mode.
   slint::ComponentHandle<ui::MainWindow> main = ui::MainWindow::create();
@@ -1205,6 +1277,9 @@ struct GuiApplication::SlintUi {
   bool connection_dialog_gallery = false;
   bool portable_service_dialog_initialized = false;
   std::string recent_model_signature;
+  std::unordered_map<std::string, int> pending_connect_modes;
+  int pending_lan_connect_mode = 0;
+  std::chrono::steady_clock::time_point connections_io_notice_until{};
   gallery::PreviewResolutionDebouncer recent_preview_resolution;
   gallery::PreviewResolution recent_preview_size;
   std::unordered_map<std::string, slint::Image> recent_preview_images;
@@ -1250,6 +1325,7 @@ struct GuiApplication::SlintUi {
 #endif
 
   ~SlintUi() {
+    if (alive) alive->store(false);
 #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
     if (x11_focus_display) {
       XCloseDisplay(x11_focus_display);
@@ -1391,6 +1467,10 @@ int GuiApplication::Run(bool login_launch) {
   updater_ = std::make_unique<updater::Controller>(path_manager_->GetCachePath());
 #endif
   InitializeUi();
+  LoadForkUpdatesReadIds();
+  SyncGatewaysUi();
+  SyncForkUpdatesUi();
+  StartForkUpdatesFetch();
   InitializeLan();
 #ifndef __OHOS__
   ui_->activation_receiver = std::move(activation_receiver);
@@ -1954,6 +2034,11 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     const std::string url(link);
     if (announcement_text::IsWebUrl(url)) OpenUrl(url);
   });
+  main->on_open_fork_update([this](slint::SharedString id) {
+    OpenForkUpdate(std::string(id));
+  });
+  main->on_refresh_fork_updates([this] { StartForkUpdatesFetch(); });
+  main->on_read_all_fork_updates([this] { ReadAllForkUpdates(); });
   main->on_load_more_announcements([this] {
     announcements_.LoadMore();
     SyncAnnouncements();
@@ -2154,7 +2239,18 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     try {
       ConnectLan(std::string(address), lan::ParsePort(std::string(port)),
                  std::string(password), remember);
-      if (lan_connecting_) main->set_lan_key_change("");
+      if (lan_connecting_) {
+        main->set_lan_key_change("");
+        const int mode = std::exchange(ui_->pending_lan_connect_mode, 0);
+        if (mode != 0) {
+          ui_->pending_connect_modes[lan_connecting_->key] = mode;
+          if (mode == 1) {
+            if (auto props = FindRemoteSession(lan_connecting_->key)) {
+              props->stream_window_open_ = false;
+            }
+          }
+        }
+      }
     } catch (const std::exception& error) {
       lan_error_ = error.what();
     }
@@ -2162,12 +2258,51 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     main->set_lan_message(UiText(lan_error_));
   });
   main->on_connect_requested(
-      [this](slint::SharedString id) { ConnectFromUi(std::string(id)); });
+      [this](slint::SharedString id) { ConnectFromUi(std::string(id), 0); });
+  main->on_connect_requested_mode(
+      [this](slint::SharedString id, int mode) {
+        ConnectFromUi(std::string(id), mode);
+      });
+  main->on_set_pending_lan_connect_mode([this](int mode) {
+    ui_->pending_lan_connect_mode = mode;
+  });
   main->on_format_remote_id([](slint::SharedString value) {
     return UiText(FormatRemotePeerIdInput(std::string_view(value)));
   });
   main->on_recent_connect(
-      [this](slint::SharedString id) { ConnectFromUi(std::string(id)); });
+      [this](slint::SharedString id) { ConnectFromUi(std::string(id), 0); });
+  main->on_recent_connect_mode(
+      [this](slint::SharedString id, int mode) {
+        ConnectFromUi(std::string(id), mode);
+      });
+  main->on_export_connections([this] { ExportConnectionsWithPasswords(); });
+  main->on_import_connections([this] { ImportConnectionsWithPasswords(); });
+  main->on_apply_quick_gateway([this, main] {
+    return ApplyQuickGatewayFromUi(main->get_gallery_mode());
+  });
+  main->on_select_gateway([this](slint::SharedString id) {
+    SelectGatewayFromUi(std::string(id));
+  });
+  main->on_toggle_gateway_enabled(
+      [this](slint::SharedString id, bool enabled) {
+        ToggleGatewayEnabledFromUi(std::string(id), enabled);
+      });
+  main->on_save_gateway([this, main](slint::SharedString edit_id,
+                                     slint::SharedString name,
+                                     slint::SharedString host,
+                                     slint::SharedString port) {
+    return SaveGatewayFromUi(std::string(edit_id), std::string(name),
+                             std::string(host), std::string(port),
+                             main->get_gallery_mode());
+  });
+  main->on_delete_gateway([this](slint::SharedString id) {
+    DeleteGatewayFromUi(std::string(id));
+  });
+  main->on_confirm_connect_gateway(
+      [this](slint::SharedString host, int port, bool self_hosted) {
+        ConfirmConnectGateway(std::string(host), port, self_hosted);
+      });
+  main->on_cancel_connect_gateway([this] { CancelConnectGateway(); });
   main->on_recent_disconnect([this](slint::SharedString id) {
     const std::string remote_id(id);
     if (auto props = FindRemoteSession(remote_id);
@@ -2196,7 +2331,26 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
         recent_connections_.begin(), recent_connections_.end(),
         [&](const auto& entry) { return entry.second.remote_id == remote_id; });
     if (connection != recent_connections_.end()) {
-      if (thumbnail_->DeleteThumbnail(connection->first) != 0) return;
+      bool deleted = thumbnail_->DeleteThumbnail(connection->first) == 0;
+      if (!deleted) {
+        std::error_code ec;
+        const auto servers_root =
+            std::filesystem::path(cache_path_) / "recent_servers";
+        if (std::filesystem::exists(servers_root, ec)) {
+          for (const auto& entry :
+               std::filesystem::directory_iterator(servers_root, ec)) {
+            if (ec || !entry.is_directory()) continue;
+            const auto thumbs_dir = entry.path() / "thumbnails";
+            if (!std::filesystem::exists(thumbs_dir, ec)) continue;
+            Thumbnail sibling(thumbs_dir.string(), aes128_key_, aes128_iv_);
+            if (sibling.DeleteThumbnail(connection->first) == 0) {
+              deleted = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!deleted) return;
       if (ui_->gallery.HasAssignments(remote_id) && !ui_->gallery.Contains(remote_id)) {
         auto updated = ui_->gallery;
         updated.Forget(remote_id);
@@ -2257,6 +2411,9 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   });
   main->on_cancel_self_hosted_settings([this, main] {
     main->set_self_host_settings_error("");
+    if (main->get_gateway_quick_apply()) {
+      main->set_self_hosted_enabled(config_center_->IsSelfHosted());
+    }
     const std::string host = config_center_->GetSignalServerHost();
     main->set_server_host(UiText(host));
     const int signal_port = config_center_->GetSignalServerPort();
@@ -2271,8 +2428,9 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   });
   main->on_open_manual_download([this] {
     const auto& latest = update_checker_->latest();
-    OpenUrl(latest && !latest->download_url.empty() ? latest->download_url
-                                                   : "https://crossdesk.cn");
+    OpenUrl(latest && !latest->download_url.empty()
+                ? latest->download_url
+                : "https://github.com/baardove/crossdesk_en/releases");
   });
   main->on_open_download([this, main] {
 #if CROSSDESK_HAS_UPDATER
@@ -2759,6 +2917,95 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_keyboard_focus_changed([this, &view](bool focused) {
     SetStreamKeyboardFocus(view, focused);
   });
+  stream->on_open_ssh_terminal([this, &view] { OpenStreamSshTerminal(view); });
+  stream->on_open_browser_bookmark(
+      [this, &view](int index) { OpenStreamBrowserBookmark(view, index); });
+  stream->on_prepare_tools_settings([this, &view](int tab) {
+    PrepareStreamToolsSettings(view, tab);
+  });
+  stream->on_terminal_option_changed([&view](int index) {
+    if (index >= 0 && index < static_cast<int>(view.detected_terminals.size())) {
+      view.window->set_show_custom_terminal(
+          view.detected_terminals[index].id == "custom");
+    }
+  });
+  stream->on_browser_option_changed([&view](int index) {
+    if (index >= 0 && index < static_cast<int>(view.detected_browsers.size())) {
+      view.window->set_show_custom_browser(
+          view.detected_browsers[index].id == "custom");
+    }
+  });
+  stream->on_ai_provider_changed([this, &view](int index) {
+    const auto providers = GetAiProviders();
+    if (index < 0 || index >= static_cast<int>(providers.size())) return;
+    // Save current edited key into the previous provider slot before switching.
+    const std::string prev_provider = view.ai_draft_config.provider;
+    const std::string prev_key(view.window->get_ai_api_key());
+    if (!prev_provider.empty()) {
+      view.ai_draft_config.api_keys[prev_provider] = prev_key;
+    }
+    const auto& next = providers[index];
+    view.ai_draft_config.provider = next.id;
+    const auto it = view.ai_draft_config.api_keys.find(next.id);
+    view.window->set_ai_api_key(
+        UiText(it != view.ai_draft_config.api_keys.end() ? it->second : ""));
+    ApplyAiModelList(view, next.models, next.models.empty() ? "" : next.models[0]);
+    FetchStreamAiModels(view, false);
+  });
+  stream->on_ai_model_changed([&view](int index) {
+    if (index >= 0 && index < static_cast<int>(view.ai_available_models.size())) {
+      view.window->set_ai_custom_model(UiText(view.ai_available_models[index]));
+    }
+  });
+  stream->on_ai_refresh_models([this, &view] {
+    FetchStreamAiModels(view, true);
+  });
+  stream->on_add_browser_bookmark(
+      [this, &view](slint::SharedString name, slint::SharedString scheme,
+                    slint::SharedString host, slint::SharedString port_str,
+                    slint::SharedString path) {
+        if (!config_center_) return;
+        auto bookmarks = config_center_->GetBrowserBookmarks();
+        ConfigCenter::BrowserBookmark bm;
+        bm.name = std::string(name);
+        bm.id = bm.name + "_" + std::to_string(bookmarks.size() + 1);
+        bm.scheme = std::string(scheme) == "https" ? "https" : "http";
+        bm.host = std::string(host);
+        int parsed_port = 0;
+        try {
+          const std::string ps(port_str);
+          if (!ps.empty()) parsed_port = std::stoi(ps);
+        } catch (...) {
+          parsed_port = 0;
+        }
+        bm.port = (parsed_port >= 1 && parsed_port <= 65535) ? parsed_port : 0;
+        bm.path = std::string(path);
+        if (bm.path.empty()) bm.path = "/";
+        bookmarks.push_back(std::move(bm));
+        config_center_->SetBrowserBookmarks(bookmarks);
+        for (auto& [_, other] : ui_->streams) SyncStreamToolsState(other);
+      });
+  stream->on_delete_browser_bookmark([this, &view](int index) {
+    if (!config_center_) return;
+    auto bookmarks = config_center_->GetBrowserBookmarks();
+    if (index < 0 || index >= static_cast<int>(bookmarks.size())) return;
+    bookmarks.erase(bookmarks.begin() + index);
+    config_center_->SetBrowserBookmarks(bookmarks);
+    for (auto& [_, other] : ui_->streams) SyncStreamToolsState(other);
+  });
+  stream->on_save_tools_settings([this, &view] {
+    SaveStreamToolsSettings(view);
+  });
+  stream->on_ai_send_message([this, &view](slint::SharedString text) {
+    StartAiChatTurn(view, std::string(text));
+  });
+  stream->on_ai_stop_generation([this, &view] { StopAiChatTurn(view); });
+  stream->on_ai_clear_chat([&view] {
+    if (view.window->get_ai_busy()) return;
+    view.ai_history.clear();
+    ui::UpdateModelRows(*view.ai_messages_model, std::vector<ui::AiChatItem>{});
+    view.window->set_ai_status_text("");
+  });
 }
 
 void GuiApplication::UpdateTickInterval() {
@@ -3083,6 +3330,7 @@ void GuiApplication::Tick() {
 }
 
 void GuiApplication::PollUpdateCheck() {
+  PollForkUpdates();
 #if CROSSDESK_HAS_UPDATER
   if (updater_) {
     // The event loop is running and initialization has completed.
@@ -3751,6 +3999,37 @@ void GuiApplication::SyncMainWindow() {
     main->set_release_name(UiText(release_name_));
     main->set_release_date(UiText(release_date_));
     main->set_settings_session_active(HasActiveSession());
+    const bool self_hosted = config_center_->IsSelfHosted();
+    const std::string gw_host = self_hosted
+                                    ? config_center_->GetSignalServerHost()
+                                    : config_center_->GetDefaultServerHost();
+    const int gw_port = self_hosted
+                            ? config_center_->GetSignalServerPort()
+                            : config_center_->GetDefaultSignalServerPort();
+    std::string gw_name = "Official";
+    if (self_hosted) {
+      gw_name = gw_host;
+      const auto active_id = config_center_->GetActiveGatewayId();
+      for (const auto& gw : config_center_->GetSavedGateways()) {
+        if ((!active_id.empty() && gw.id == active_id) ||
+            (gw.host == gw_host && gw.port == gw_port)) {
+          gw_name = gw.name;
+          break;
+        }
+      }
+    }
+    const std::string gw_endpoint = gw_host + ":" + std::to_string(gw_port);
+    const std::string gw_label =
+        self_hosted ? (gw_name == gw_host ? gw_endpoint : (gw_name + " (" + gw_endpoint + ")"))
+                    : ("Official (" + gw_endpoint + ")");
+    main->set_active_gateway_name(UiText(gw_name));
+    main->set_active_gateway_endpoint(UiText(gw_endpoint));
+    main->set_active_gateway_label(UiText(gw_label));
+  }
+  if (ui_->connections_io_notice_until.time_since_epoch().count() != 0 &&
+      std::chrono::steady_clock::now() >= ui_->connections_io_notice_until) {
+    ui_->connections_io_notice_until = {};
+    ui_->main->set_connections_io_notice("");
   }
   if (show_offline_warning_window_) {
     ui_->main->set_offline_warning(UiText(offline_warning_text_));
@@ -3830,9 +4109,16 @@ void GuiApplication::SyncMainWindow() {
                     << lan_mode << '\n'
                     << bool(ui_->recent_group_filter) << '\0'
                     << ui_->recent_group_filter.value_or("") << '\n';
+  const std::string active_gw_host = config_center_->IsSelfHosted()
+                                         ? config_center_->GetSignalServerHost()
+                                         : config_center_->GetDefaultServerHost();
+  const int active_gw_port = config_center_->IsSelfHosted()
+                                 ? config_center_->GetSignalServerPort()
+                                 : config_center_->GetDefaultSignalServerPort();
   for (const auto& [key, connection] : recent_connections_) {
     signature_builder << key << '\0' << connection.remote_id << '\0'
                       << connection.lan.address << ':' << connection.lan.port << '\0'
+                      << connection.gateway.host << ':' << connection.gateway.port << '\0'
                       << connection.remote_host_name << '\0'
                       << static_cast<int>(connection.platform) << '\0'
                       << settings_.RecentConnectionDisplayName(connection)
@@ -3870,6 +4156,14 @@ void GuiApplication::SyncMainWindow() {
         UiText(item.lan ? lan::FormatEndpoint(connection.lan.address,
                                               connection.lan.port)
                         : "");
+    if (!item.lan && !connection.gateway.host.empty() &&
+        connection.gateway.port > 0 &&
+        (connection.gateway.self_hosted ||
+         connection.gateway.host != active_gw_host ||
+         connection.gateway.port != active_gw_port)) {
+      item.gateway_label = UiText(connection.gateway.host + ":" +
+                                  std::to_string(connection.gateway.port));
+    }
     item.online =
         !item.lan && device_presence_cache_.IsOnline(connection.remote_id);
     item.connected = is_connected(connection.remote_id);
@@ -4165,7 +4459,59 @@ GuiApplication::StreamView* GuiApplication::FindStreamView(const std::string& id
   return it == ui_->streams.end() ? nullptr : &it->second;
 }
 
+void GuiApplication::ProcessPendingConnectModes() {
+  if (!ui_ || ui_->pending_connect_modes.empty()) return;
+  for (auto it = ui_->pending_connect_modes.begin();
+       it != ui_->pending_connect_modes.end();) {
+    const std::string id = it->first;
+    const int mode = it->second;
+    auto session = FindRemoteSession(id);
+    if (!session || session->closing_) {
+      it = ui_->pending_connect_modes.erase(it);
+      continue;
+    }
+    if (!session->was_connected_) {
+      ++it;
+      continue;
+    }
+    if (mode == 1) {
+      // File Transfer mode: keep desktop window closed and launch File Browser.
+      session->stream_window_open_ = false;
+      if (!transfers_.BrowserConnected(session->remote_id_)) {
+        ++it;
+        continue;
+      }
+      const std::string target_id = session->remote_id_;
+      it = ui_->pending_connect_modes.erase(it);
+      OpenFileManager(target_id);
+      continue;
+    }
+    if (mode == 2) {
+      // Wait briefly for host info or P2P endpoint so SSH has a resolved address.
+      if (ResolveRemoteHostAddress(*session).empty()) {
+        std::lock_guard lock(session->remote_version_mutex_);
+        if (!session->remote_host_info_received_) {
+          ++it;
+          continue;
+        }
+      }
+      // Terminal mode: create StreamView silently (no desktop popup) and open Terminal.
+      session->stream_window_open_ = true;
+      auto [view_it, created] = ui_->streams.try_emplace(session->remote_id_, session);
+      if (created) {
+        view_it->second.suppress_desktop_show = true;
+        InitializeStreamWindow(view_it->second);
+      }
+      it = ui_->pending_connect_modes.erase(it);
+      OpenStreamSshTerminal(view_it->second);
+      continue;
+    }
+    it = ui_->pending_connect_modes.erase(it);
+  }
+}
+
 void GuiApplication::SyncStreamWindows() {
+  ProcessPendingConnectModes();
   std::map<std::string, std::shared_ptr<RemoteSession>> open;
   {
     std::shared_lock lock(remote_sessions_mutex_);
@@ -4214,6 +4560,12 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   stream->set_displays(view.display_model);
   stream->set_remote_resolutions(view.resolution_model);
   stream->set_stats_rows(view.stats_model);
+  stream->set_browser_bookmarks(view.bookmark_model);
+  stream->set_terminal_options(view.terminal_option_model);
+  stream->set_browser_options(view.browser_option_model);
+  stream->set_ai_model_options(view.ai_model_option_model);
+  stream->set_ai_messages(view.ai_messages_model);
+  SyncStreamToolsState(view);
   BindStreamCallbacks(view);
   view.presenter.PrepareWindow(stream, [this, &view] {
     NotifyVideoFrameReady(*view.session);
@@ -4258,7 +4610,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       --view.position_attempts;
     else
       view.position_attempts = 0;
-    if (view.position_attempts == 0) stream->show();
+    if (view.position_attempts == 0 && !view.suppress_desktop_show) stream->show();
   }
   const bool visible = view.Visible();
   if (view.presenter.EnsureAttached() || (visible && !view.was_visible)) {
@@ -4514,7 +4866,1575 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
               net.rtt_ms,
               display_rtt.value_or(-1));
   }
+  const bool sidebar_open = stream->get_ai_sidebar_open();
+  if (sidebar_open != view.last_ai_sidebar_open) {
+    view.last_ai_sidebar_open = sidebar_open;
+#if defined(__APPLE__)
+    NotifyVideoFrameReady(*props);
+#endif
+  }
+  SyncStreamToolsState(view);
+  SyncStreamTerminalWindow(view);
+#if defined(__APPLE__)
+  SyncMacStreamTitlebar(view);
+#endif
 }
+
+std::string GuiApplication::ResolveRemoteHostAddress(
+    const RemoteSession& session) const {
+  if (config_center_) {
+    const auto ov =
+        config_center_->GetDeviceHostOverride(session.device_preference_key_);
+    if (!ov.host.empty()) return ov.host;
+  }
+  if (session.lan_session_ && !session.lan_session_->target.address.empty()) {
+    return ExtractHostFromEndpoint(session.lan_session_->target.address);
+  }
+  const auto mode = session.traversal_mode_.load();
+  if (mode == MiniRtcTraversalP2P) {
+    const auto net = session.net_traffic_stats_.Load();
+    const std::string ip = ExtractHostFromEndpoint(net.remote_endpoint);
+    if (!ip.empty()) return ip;
+  }
+  if (!session.remote_host_name_.empty() &&
+      session.remote_host_name_ != "unknown") {
+    return session.remote_host_name_;
+  }
+  return "";
+}
+
+void GuiApplication::SyncStreamToolsState(StreamView& view) {
+  if (!config_center_) return;
+  auto& stream = view.window;
+  const std::string resolved_host = ResolveRemoteHostAddress(*view.session);
+  stream->set_resolved_host_address(UiText(resolved_host));
+
+  const auto bookmarks = config_center_->GetBrowserBookmarks();
+  std::vector<ui::BrowserBookmarkItem> rows;
+  rows.reserve(bookmarks.size());
+  for (const auto& bm : bookmarks) {
+    ui::BrowserBookmarkItem item;
+    item.id = UiText(bm.id);
+    item.name = UiText(bm.name);
+    item.scheme = UiText(bm.scheme);
+    item.host = UiText(bm.host);
+    item.port = UiText(bm.port > 0 ? std::to_string(bm.port) : "");
+    item.path = UiText(bm.path);
+    const std::string preview = BuildBookmarkUrl(bm, resolved_host);
+    item.preview_url = UiText(
+        preview.empty()
+            ? (bm.scheme + "://{host}" +
+               (bm.port > 0 ? ":" + std::to_string(bm.port) : "") + bm.path)
+            : preview);
+    rows.push_back(std::move(item));
+  }
+  ui::UpdateModelRows(*view.bookmark_model, std::move(rows));
+
+  const auto ai = config_center_->GetAiLlmConfig();
+  std::string provider_name = "OpenAI";
+  for (const auto& p : GetAiProviders()) {
+    if (p.id == ai.provider) {
+      provider_name = p.display_name;
+      break;
+    }
+  }
+  stream->set_ai_provider_label(UiText(provider_name));
+  stream->set_ai_model_label(UiText(ai.model));
+  const auto key_it = ai.api_keys.find(ai.provider);
+  const bool has_key = key_it != ai.api_keys.end() && !key_it->second.empty();
+  stream->set_ai_has_api_key(has_key);
+  if (view.terminal_window) {
+    (*view.terminal_window)->set_ai_provider_label(UiText(provider_name));
+    (*view.terminal_window)->set_ai_model_label(UiText(ai.model));
+    (*view.terminal_window)->set_ai_has_api_key(has_key);
+  }
+}
+
+void GuiApplication::PrepareStreamToolsSettings(StreamView& view, int tab) {
+  if (!config_center_) return;
+  auto& stream = view.window;
+  stream->set_tools_settings_tab(tab);
+  stream->set_tools_settings_feedback("");
+
+  // Detect installed terminal clients & browsers dynamically.
+  view.detected_terminals = DetectTerminalClients();
+  std::vector<slint::SharedString> term_labels;
+  int selected_term = 0;
+  const std::string cur_term = config_center_->GetDefaultTerminal();
+  for (size_t i = 0; i < view.detected_terminals.size(); ++i) {
+    const auto& opt = view.detected_terminals[i];
+    std::string label = opt.display_name;
+    if (opt.id != "auto" && opt.id != "custom" && opt.installed) {
+      label += " (Installed)";
+    }
+    term_labels.push_back(UiText(label));
+    if (opt.id == cur_term) selected_term = static_cast<int>(i);
+  }
+  ui::UpdateModelRows(*view.terminal_option_model, std::move(term_labels));
+  stream->set_terminal_index(selected_term);
+  stream->set_custom_terminal_command(
+      UiText(config_center_->GetCustomTerminalCommand()));
+  stream->set_show_custom_terminal(cur_term == "custom");
+
+  view.detected_browsers = DetectBrowsers();
+  std::vector<slint::SharedString> browser_labels;
+  int selected_browser = 0;
+  const std::string cur_browser = config_center_->GetDefaultBrowser();
+  for (size_t i = 0; i < view.detected_browsers.size(); ++i) {
+    const auto& opt = view.detected_browsers[i];
+    std::string label = opt.display_name;
+    if (opt.id != "system" && opt.id != "custom" && opt.installed) {
+      label += " (Installed)";
+    }
+    browser_labels.push_back(UiText(label));
+    if (opt.id == cur_browser) selected_browser = static_cast<int>(i);
+  }
+  ui::UpdateModelRows(*view.browser_option_model, std::move(browser_labels));
+  stream->set_browser_index(selected_browser);
+  stream->set_custom_browser_command(
+      UiText(config_center_->GetCustomBrowserCommand()));
+  stream->set_show_custom_browser(cur_browser == "custom");
+
+  stream->set_ssh_default_user(UiText(config_center_->GetSshDefaultUser()));
+  stream->set_ssh_default_port(
+      UiText(std::to_string(config_center_->GetSshDefaultPort())));
+  const auto ov = config_center_->GetDeviceHostOverride(
+      view.session->device_preference_key_);
+  stream->set_device_host_override(UiText(ov.host));
+  stream->set_device_ssh_user_override(UiText(ov.ssh_user));
+  stream->set_device_ssh_port_override(
+      UiText(ov.ssh_port > 0 ? std::to_string(ov.ssh_port) : ""));
+
+  // AI settings
+  view.ai_draft_config = config_center_->GetAiLlmConfig();
+  const auto providers = GetAiProviders();
+  int provider_idx = 0;
+  for (size_t i = 0; i < providers.size(); ++i) {
+    if (providers[i].id == view.ai_draft_config.provider) {
+      provider_idx = static_cast<int>(i);
+      break;
+    }
+  }
+  stream->set_ai_provider_index(provider_idx);
+  const auto key_it =
+      view.ai_draft_config.api_keys.find(view.ai_draft_config.provider);
+  stream->set_ai_api_key(
+      UiText(key_it != view.ai_draft_config.api_keys.end() ? key_it->second
+                                                           : ""));
+  stream->set_ai_base_url(UiText(view.ai_draft_config.base_url));
+  stream->set_ai_allow_control(view.ai_draft_config.allow_control);
+  stream->set_ai_show_tool_windows(view.ai_draft_config.show_tool_windows);
+  ApplyAiModelList(view, providers[provider_idx].models,
+                   view.ai_draft_config.model);
+  FetchStreamAiModels(view, false);
+  SyncStreamToolsState(view);
+}
+
+void GuiApplication::ApplyAiModelList(StreamView& view,
+                                      std::vector<std::string> models,
+                                      const std::string& preferred_model) {
+  auto& stream = view.window;
+  view.ai_available_models = std::move(models);
+  std::vector<slint::SharedString> labels;
+  labels.reserve(view.ai_available_models.size());
+  int model_idx = 0;
+  bool found = false;
+  for (size_t i = 0; i < view.ai_available_models.size(); ++i) {
+    labels.push_back(UiText(view.ai_available_models[i]));
+    if (!preferred_model.empty() &&
+        view.ai_available_models[i] == preferred_model) {
+      model_idx = static_cast<int>(i);
+      found = true;
+    }
+  }
+  ui::UpdateModelRows(*view.ai_model_option_model, std::move(labels));
+  stream->set_ai_model_index(model_idx);
+  if (!preferred_model.empty()) {
+    stream->set_ai_custom_model(UiText(preferred_model));
+  } else if (!view.ai_available_models.empty() && !found) {
+    stream->set_ai_custom_model(UiText(view.ai_available_models[0]));
+  }
+}
+
+void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
+  if (!ui_) return;
+  auto& stream = view.window;
+  const auto providers = GetAiProviders();
+  const int p_idx = stream->get_ai_provider_index();
+  if (p_idx < 0 || p_idx >= static_cast<int>(providers.size())) return;
+  const std::string provider_id = providers[p_idx].id;
+  const std::string api_key(stream->get_ai_api_key());
+  const std::string base_url(stream->get_ai_base_url());
+  const std::string current_model(stream->get_ai_custom_model());
+  const std::string cache_key = provider_id + "|" + base_url;
+
+  if (!force_refresh) {
+    const auto cached = ui_->ai_cached_models.find(cache_key);
+    if (cached != ui_->ai_cached_models.end() && !cached->second.empty()) {
+      ApplyAiModelList(view, cached->second, current_model);
+      stream->set_ai_models_loading(false);
+      stream->set_ai_models_status(
+          UiText("Loaded " + std::to_string(cached->second.size()) +
+                 " live models (cached). Click Refresh to update."));
+      return;
+    }
+  }
+
+  if (api_key.empty() && base_url.empty()) {
+    stream->set_ai_models_loading(false);
+    stream->set_ai_models_status(
+        "Enter an API key and click Refresh to fetch live models (showing fallback presets).");
+    return;
+  }
+
+  const uint64_t gen = ++view.ai_model_fetch_gen;
+  const std::string remote_id = view.session->remote_id_;
+  auto alive = ui_->alive;
+  stream->set_ai_models_loading(true);
+  stream->set_ai_models_status("Fetching latest models from API…");
+
+  std::thread([this, alive, remote_id, gen, provider_id, api_key, base_url,
+               cache_key]() {
+    auto res = FetchAiProviderModels(provider_id, api_key, base_url);
+    slint::invoke_from_event_loop(
+        [this, alive, remote_id, gen, provider_id, cache_key,
+         res = std::move(res)]() mutable {
+          if (!alive || !alive->load() || !ui_) return;
+          auto* v = FindStreamView(remote_id);
+          if (!v || v->ai_model_fetch_gen != gen) return;
+          v->window->set_ai_models_loading(false);
+          if (!res.ok || res.models.empty()) {
+            v->window->set_ai_models_status(UiText(
+                "Could not fetch models: " + res.error +
+                " (showing fallback presets)"));
+            return;
+          }
+          ui_->ai_cached_models[cache_key] = res.models;
+          const std::string cur_model(v->window->get_ai_custom_model());
+          // If the currently displayed model is not in the live list and was a
+          // static fallback default, switch cleanly to the newest fetched model.
+          std::string preferred = cur_model;
+          const bool in_live =
+              std::find(res.models.begin(), res.models.end(), cur_model) !=
+              res.models.end();
+          if (!in_live && cur_model.empty()) {
+            preferred = res.models[0];
+          }
+          const size_t count = res.models.size();
+          ApplyAiModelList(*v, std::move(res.models), preferred);
+          v->window->set_ai_models_status(
+              UiText("Loaded " + std::to_string(count) +
+                     " models from " + provider_id + " API."));
+        });
+  }).detach();
+}
+
+void GuiApplication::SaveStreamToolsSettings(StreamView& view) {
+  if (!config_center_) return;
+  auto& stream = view.window;
+  const int term_idx = stream->get_terminal_index();
+  if (term_idx >= 0 &&
+      term_idx < static_cast<int>(view.detected_terminals.size())) {
+    config_center_->SetDefaultTerminal(view.detected_terminals[term_idx].id);
+  }
+  config_center_->SetCustomTerminalCommand(
+      std::string(stream->get_custom_terminal_command()));
+
+  const int browser_idx = stream->get_browser_index();
+  if (browser_idx >= 0 &&
+      browser_idx < static_cast<int>(view.detected_browsers.size())) {
+    config_center_->SetDefaultBrowser(view.detected_browsers[browser_idx].id);
+  }
+  config_center_->SetCustomBrowserCommand(
+      std::string(stream->get_custom_browser_command()));
+
+  int ssh_port = 22;
+  try {
+    const std::string ps(stream->get_ssh_default_port());
+    if (!ps.empty()) ssh_port = std::stoi(ps);
+  } catch (...) {
+    ssh_port = 22;
+  }
+  config_center_->SetSshDefaults(std::string(stream->get_ssh_default_user()),
+                                 ssh_port);
+
+  ConfigCenter::DeviceHostOverride ov;
+  ov.host = std::string(stream->get_device_host_override());
+  ov.ssh_user = std::string(stream->get_device_ssh_user_override());
+  try {
+    const std::string ps(stream->get_device_ssh_port_override());
+    if (!ps.empty()) ov.ssh_port = std::stoi(ps);
+  } catch (...) {
+    ov.ssh_port = 0;
+  }
+  config_center_->SetDeviceHostOverride(view.session->device_preference_key_,
+                                        ov);
+
+  const auto providers = GetAiProviders();
+  const int p_idx = stream->get_ai_provider_index();
+  if (p_idx >= 0 && p_idx < static_cast<int>(providers.size())) {
+    view.ai_draft_config.provider = providers[p_idx].id;
+  }
+  view.ai_draft_config.model = std::string(stream->get_ai_custom_model());
+  view.ai_draft_config.base_url = std::string(stream->get_ai_base_url());
+  view.ai_draft_config.allow_control = stream->get_ai_allow_control();
+  view.ai_draft_config.show_tool_windows = stream->get_ai_show_tool_windows();
+  view.ai_draft_config.api_keys[view.ai_draft_config.provider] =
+      std::string(stream->get_ai_api_key());
+  config_center_->SetAiLlmConfig(view.ai_draft_config);
+
+  for (auto& [_, other] : ui_->streams) {
+    SyncStreamToolsState(other);
+#if defined(__APPLE__)
+    SyncMacStreamTitlebar(other);
+#endif
+  }
+  stream->set_tools_settings_feedback("Saved");
+  stream->set_tools_settings_open(false);
+}
+
+bool GuiApplication::EnsureStreamTerminalStarted(
+    StreamView& view, bool show_window, const std::string& user_override,
+    int port_override, std::string* error_out) {
+  if (!config_center_) {
+    if (error_out) *error_out = "Configuration not available.";
+    return false;
+  }
+  const std::string host = ResolveRemoteHostAddress(*view.session);
+  const auto ov = config_center_->GetDeviceHostOverride(
+      view.session->device_preference_key_);
+  const std::string user =
+      !user_override.empty()
+          ? user_override
+          : (ov.ssh_user.empty() ? config_center_->GetSshDefaultUser()
+                                 : ov.ssh_user);
+  const int port =
+      port_override > 0
+          ? port_override
+          : (ov.ssh_port > 0 ? ov.ssh_port : config_center_->GetSshDefaultPort());
+
+  if (!view.terminal_session) {
+    view.terminal_session = std::make_shared<SshTerminalSession>();
+  }
+
+  if (!view.terminal_window) {
+    auto tw = ui::StreamTerminalWindow::create();
+    const std::string remote_id = view.session->remote_id_;
+    tw->set_ai_messages(view.terminal_ai_messages_model);
+    tw->on_send_command([this, remote_id](slint::SharedString cmd) {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_session && v->terminal_session->IsRunning()) {
+          v->terminal_session->WriteInput(std::string(cmd), true);
+        }
+      }
+    });
+    tw->on_send_raw_input([this, remote_id](slint::SharedString raw) {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_session && v->terminal_session->IsRunning()) {
+          v->terminal_session->WriteInput(std::string(raw), false);
+        }
+      }
+    });
+    tw->on_send_terminal_key([this, remote_id](slint::SharedString text,
+                                               bool ctrl, bool alt) {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (!v->terminal_session || !v->terminal_session->IsRunning()) return;
+        const std::string s(text);
+        if (s.empty()) return;
+        std::string payload;
+        if (ctrl && s.size() == 1) {
+          unsigned char ch = static_cast<unsigned char>(s[0]);
+          if (ch >= 'a' && ch <= 'z') {
+            payload.push_back(static_cast<char>(ch - 'a' + 1));
+          } else if (ch >= 'A' && ch <= 'Z') {
+            payload.push_back(static_cast<char>(ch - 'A' + 1));
+          } else if (ch == '[' || ch == '3') {
+            payload.push_back('\x1b');
+          } else if (ch == '\\' || ch == '4') {
+            payload.push_back('\x1c');
+          } else if (ch == ']' || ch == '5') {
+            payload.push_back('\x1d');
+          } else if (ch == '^' || ch == '6') {
+            payload.push_back('\x1e');
+          } else if (ch == '_' || ch == '7') {
+            payload.push_back('\x1f');
+          } else if (ch == ' ' || ch == '@' || ch == '2') {
+            payload.push_back('\x00');
+          } else {
+            payload = s;
+          }
+        } else if (alt) {
+          payload.push_back('\x1b');
+          payload += s;
+        } else {
+          payload = s;
+        }
+        v->terminal_session->WriteInput(payload, false);
+      }
+    });
+    tw->on_paste_clipboard([this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (!v->terminal_session || !v->terminal_session->IsRunning()) return;
+        if (char* clip = SDL_GetClipboardText()) {
+          std::string text(clip);
+          SDL_free(clip);
+          if (!text.empty()) {
+            v->terminal_session->WriteInput(text, false);
+          }
+        }
+      }
+    });
+    tw->on_send_control([this, remote_id](slint::SharedString ctrl) {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_session && v->terminal_session->IsRunning()) {
+          v->terminal_session->SendControl(std::string(ctrl));
+        }
+      }
+    });
+    tw->on_close_terminal([this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_window) (*v->terminal_window)->hide();
+      }
+    });
+    tw->on_reconnect_terminal([this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_session) v->terminal_session->Stop();
+        std::string err;
+        if (!EnsureStreamTerminalStarted(*v, true, "", 0, &err) &&
+            v->terminal_window) {
+          (*v->terminal_window)->set_status_banner(UiText(err));
+        }
+      }
+    });
+    tw->on_clear_terminal([this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_session) v->terminal_session->Clear();
+      }
+    });
+    tw->on_open_external_terminal([this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (!config_center_) return;
+        const std::string h = ResolveRemoteHostAddress(*v->session);
+        const auto dev_ov = config_center_->GetDeviceHostOverride(
+            v->session->device_preference_key_);
+        const std::string u = dev_ov.ssh_user.empty()
+                                  ? config_center_->GetSshDefaultUser()
+                                  : dev_ov.ssh_user;
+        const int p = dev_ov.ssh_port > 0 ? dev_ov.ssh_port
+                                          : config_center_->GetSshDefaultPort();
+        std::string err;
+        if (!LaunchSshTerminal(config_center_->GetDefaultTerminal(),
+                               config_center_->GetCustomTerminalCommand(), h, u,
+                               p, "", &err) &&
+            v->terminal_window) {
+          (*v->terminal_window)->set_status_banner(UiText(err));
+        }
+      }
+    });
+    tw->on_ai_send_message([this, remote_id](slint::SharedString text) {
+      if (auto* v = FindStreamView(remote_id)) {
+        StartTerminalAiChatTurn(*v, std::string(text));
+      }
+    });
+    tw->on_ai_stop_generation([this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) StopTerminalAiChatTurn(*v);
+    });
+    tw->on_ai_clear_chat([this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_window && (*v->terminal_window)->get_ai_busy()) return;
+        v->terminal_ai_history.clear();
+        ui::UpdateModelRows(*v->terminal_ai_messages_model,
+                            std::vector<ui::AiChatItem>{});
+        if (v->terminal_window) (*v->terminal_window)->set_ai_status_text("");
+      }
+    });
+    tw->on_open_ai_settings([this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        v->window->show();
+        v->window->invoke_open_tools_settings_tab(1);
+      }
+    });
+    view.terminal_window = std::move(tw);
+    SyncStreamToolsState(view);
+  }
+
+  bool ok = true;
+  if (!view.terminal_session->IsRunning()) {
+    std::string err;
+    ok = view.terminal_session->Start(host, user, port, 100, 30, &err);
+    if (!ok) {
+      if (error_out) *error_out = err;
+      if (view.terminal_window) {
+        (*view.terminal_window)->set_status_banner(UiText(err));
+      }
+    } else if (view.terminal_window) {
+      (*view.terminal_window)->set_status_banner("");
+    }
+  }
+
+  SyncStreamTerminalWindow(view);
+  if (show_window && view.terminal_window) {
+    (*view.terminal_window)->show();
+  }
+  return ok;
+}
+
+void GuiApplication::SyncStreamTerminalWindow(StreamView& view) {
+  if (!view.terminal_window || !view.terminal_session) return;
+  const uint64_t rev = view.terminal_session->Revision();
+  const bool running = view.terminal_session->IsRunning();
+  if (rev == view.terminal_last_revision && running == view.terminal_last_running) {
+    return;
+  }
+  view.terminal_last_revision = rev;
+  view.terminal_last_running = running;
+  auto& tw = *view.terminal_window;
+  tw->set_target_label(UiText(view.terminal_session->Target()));
+  tw->set_running(running);
+  tw->set_terminal_text(UiText(view.terminal_session->ScreenText(400)));
+  tw->set_output_revision(static_cast<int>(rev & 0x7fffffff));
+}
+
+void GuiApplication::StopTerminalAiChatTurn(StreamView& view) {
+  if (view.terminal_ai_cancel) view.terminal_ai_cancel->store(true);
+  if (view.terminal_window) {
+    (*view.terminal_window)->set_ai_status_text("Stopping…");
+  }
+}
+
+void GuiApplication::StartTerminalAiChatTurn(StreamView& view,
+                                             const std::string& prompt) {
+  if (!config_center_ || prompt.empty() || !view.terminal_window ||
+      (*view.terminal_window)->get_ai_busy()) {
+    return;
+  }
+  if (view.terminal_ai_worker.joinable()) view.terminal_ai_worker.join();
+
+  view.terminal_ai_history.push_back({"user", prompt, ""});
+  {
+    std::vector<ui::AiChatItem> rows;
+    rows.reserve(view.terminal_ai_history.size());
+    for (const auto& m : view.terminal_ai_history) {
+      rows.push_back({UiText(m.role), UiText(m.content), UiText(m.tool_name)});
+    }
+    ui::UpdateModelRows(*view.terminal_ai_messages_model, std::move(rows));
+  }
+
+  const auto ai_cfg = config_center_->GetAiLlmConfig();
+  const std::string remote_id = view.session->remote_id_;
+  const std::string resolved_host = ResolveRemoteHostAddress(*view.session);
+  std::string terminal_snapshot;
+  std::string terminal_target;
+  bool terminal_running = false;
+  uint64_t total_lines = 0;
+  if (view.terminal_session) {
+    terminal_target = view.terminal_session->Target();
+    terminal_running = view.terminal_session->IsRunning();
+    total_lines = view.terminal_session->TotalLines();
+    // Provide incremental/recent context snapshot using a dedicated cursor so
+    // the chat is immediately aware of what is on the attached terminal screen.
+    const auto read_res =
+        view.terminal_session->Read("last_lines", 30, "terminal_chat_ctx");
+    terminal_snapshot = read_res.output;
+  }
+
+  std::string session_ctx =
+      "ATTACHED TERMINAL CONTEXT (Primary Focus):\n"
+      "- You are attached directly to the live interactive SSH terminal window for this remote host.\n"
+      "- Target: " + (terminal_target.empty() ? "(not started yet)" : terminal_target) +
+      "\n- Terminal Running: " + (terminal_running ? "yes" : "no") +
+      "\n- Total History Lines: " + std::to_string(total_lines) +
+      "\n- Focus on this attached terminal: use crossdesk_terminal_write to enter commands so the user sees them and their output live on screen, and use crossdesk_terminal_read with mode='since_last_pull' (or mode='last_lines' with last_lines=N) to read new output incrementally without pulling full history every time."
+      "\n- You ALSO have full access to all CrossDesk MCP tools (screenshots, remote desktop click/type, files, clipboard, browser, display switch, system commands) whenever helpful.\n"
+      "\nRemote Session:\n"
+      "- Remote ID: " + remote_id +
+      "\n- Device Name: " + SessionDisplayName(remote_id) +
+      "\n- Resolved Host Address: " +
+      (resolved_host.empty() ? "(unknown)" : resolved_host);
+  if (!terminal_snapshot.empty()) {
+    session_ctx += "\n\nLatest Terminal Screen Snapshot (last <=30 lines):\n```\n" +
+                   terminal_snapshot + "\n```";
+  }
+
+  std::vector<AiChatMessage> prior_history(view.terminal_ai_history.begin(),
+                                           view.terminal_ai_history.end() - 1);
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  view.terminal_ai_cancel = cancel;
+  (*view.terminal_window)->set_ai_busy(true);
+  (*view.terminal_window)->set_ai_status_text("Thinking…");
+
+  view.terminal_ai_worker = std::thread(
+      [this, remote_id, ai_cfg, session_ctx,
+       prior_history = std::move(prior_history), prompt, cancel]() {
+        auto on_message = [this, remote_id](const AiChatMessage& msg) {
+          slint::invoke_from_event_loop([this, remote_id, msg] {
+            auto* v = FindStreamView(remote_id);
+            if (!v) return;
+            v->terminal_ai_history.push_back(msg);
+            std::vector<ui::AiChatItem> rows;
+            rows.reserve(v->terminal_ai_history.size());
+            for (const auto& m : v->terminal_ai_history) {
+              rows.push_back(
+                  {UiText(m.role), UiText(m.content), UiText(m.tool_name)});
+            }
+            ui::UpdateModelRows(*v->terminal_ai_messages_model, std::move(rows));
+            if (v->terminal_window && msg.role == "tool") {
+              (*v->terminal_window)
+                  ->set_ai_status_text(UiText("Ran " + msg.tool_name));
+            }
+          });
+        };
+
+        auto exec_tool = [this, remote_id](const std::string& name,
+                                           const nlohmann::json& args) {
+          return ExecuteAiTool(remote_id, name, args.dump());
+        };
+
+        RunAiAssistantTurn(ai_cfg, session_ctx, prior_history, prompt, exec_tool,
+                           on_message, cancel.get(), 10);
+
+        slint::invoke_from_event_loop([this, remote_id] {
+          auto* v = FindStreamView(remote_id);
+          if (!v || !v->terminal_window) return;
+          (*v->terminal_window)->set_ai_busy(false);
+          (*v->terminal_window)->set_ai_status_text("");
+        });
+      });
+}
+
+void GuiApplication::OpenStreamSshTerminal(StreamView& view) {
+  if (!config_center_) return;
+  const std::string term = config_center_->GetDefaultTerminal();
+  if (term.empty() || term == "auto" || term == "builtin") {
+    std::string err;
+    if (!EnsureStreamTerminalStarted(view, true, "", 0, &err) && !err.empty()) {
+      view.window->set_service_warning(UiText(err));
+    }
+    return;
+  }
+  const std::string host = ResolveRemoteHostAddress(*view.session);
+  const auto ov = config_center_->GetDeviceHostOverride(
+      view.session->device_preference_key_);
+  const std::string user =
+      ov.ssh_user.empty() ? config_center_->GetSshDefaultUser() : ov.ssh_user;
+  const int port =
+      ov.ssh_port > 0 ? ov.ssh_port : config_center_->GetSshDefaultPort();
+  std::string err;
+  if (!LaunchSshTerminal(term, config_center_->GetCustomTerminalCommand(), host,
+                         user, port, "", &err)) {
+    view.window->set_service_warning(UiText(err));
+  }
+}
+
+void GuiApplication::OpenStreamBrowserBookmark(StreamView& view, int index) {
+  if (!config_center_) return;
+  const auto bookmarks = config_center_->GetBrowserBookmarks();
+  if (index < 0 || index >= static_cast<int>(bookmarks.size())) {
+    view.window->invoke_open_tools_settings_tab(0);
+    return;
+  }
+  const std::string host = ResolveRemoteHostAddress(*view.session);
+  const std::string url = BuildBookmarkUrl(bookmarks[index], host);
+  if (url.empty()) {
+    view.window->set_service_warning(
+        "No remote host address available. Set a host in Settings → Tools.");
+    return;
+  }
+  std::string err;
+  if (!LaunchBrowserUrl(config_center_->GetDefaultBrowser(),
+                        config_center_->GetCustomBrowserCommand(), url, &err)) {
+    view.window->set_service_warning(UiText(err));
+  }
+}
+
+void GuiApplication::StopAiChatTurn(StreamView& view) {
+  if (view.ai_cancel) view.ai_cancel->store(true);
+  view.window->set_ai_status_text("Stopping…");
+}
+
+void GuiApplication::StartAiChatTurn(StreamView& view,
+                                     const std::string& prompt) {
+  if (!config_center_ || prompt.empty() || view.window->get_ai_busy()) return;
+  if (view.ai_worker.joinable()) view.ai_worker.join();
+
+  view.ai_history.push_back({"user", prompt, ""});
+  {
+    std::vector<ui::AiChatItem> rows;
+    rows.reserve(view.ai_history.size());
+    for (const auto& m : view.ai_history) {
+      rows.push_back({UiText(m.role), UiText(m.content), UiText(m.tool_name)});
+    }
+    ui::UpdateModelRows(*view.ai_messages_model, std::move(rows));
+  }
+
+  const auto ai_cfg = config_center_->GetAiLlmConfig();
+  const std::string remote_id = view.session->remote_id_;
+  const std::string resolved_host = ResolveRemoteHostAddress(*view.session);
+  const std::string session_ctx =
+      "Remote ID: " + remote_id +
+      "\nDevice Name: " + SessionDisplayName(remote_id) +
+      "\nResolved Host Address: " +
+      (resolved_host.empty() ? "(unknown)" : resolved_host);
+
+  // Snapshot history prior to the new user prompt (RunAiAssistantTurn appends prompt).
+  std::vector<AiChatMessage> prior_history(view.ai_history.begin(),
+                                           view.ai_history.end() - 1);
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  view.ai_cancel = cancel;
+  view.window->set_ai_busy(true);
+  view.window->set_ai_status_text("Thinking…");
+
+  view.ai_worker = std::thread([this, remote_id, ai_cfg, session_ctx,
+                                prior_history = std::move(prior_history),
+                                prompt, cancel]() {
+    auto on_message = [this, remote_id](const AiChatMessage& msg) {
+      slint::invoke_from_event_loop([this, remote_id, msg] {
+        auto* v = FindStreamView(remote_id);
+        if (!v) return;
+        v->ai_history.push_back(msg);
+        std::vector<ui::AiChatItem> rows;
+        rows.reserve(v->ai_history.size());
+        for (const auto& m : v->ai_history) {
+          rows.push_back(
+              {UiText(m.role), UiText(m.content), UiText(m.tool_name)});
+        }
+        ui::UpdateModelRows(*v->ai_messages_model, std::move(rows));
+        if (msg.role == "tool") {
+          v->window->set_ai_status_text(UiText("Ran " + msg.tool_name));
+        }
+      });
+    };
+
+    auto exec_tool = [this, remote_id](const std::string& name,
+                                       const nlohmann::json& args) {
+      return ExecuteAiTool(remote_id, name, args.dump());
+    };
+
+    RunAiAssistantTurn(ai_cfg, session_ctx, prior_history, prompt, exec_tool,
+                       on_message, cancel.get(), 8);
+
+    slint::invoke_from_event_loop([this, remote_id] {
+      auto* v = FindStreamView(remote_id);
+      if (!v) return;
+      v->window->set_ai_busy(false);
+      v->window->set_ai_status_text("");
+    });
+  });
+}
+
+AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
+                                           const std::string& tool_name,
+                                           const std::string& args_json) {
+  using json = nlohmann::json;
+  const json args = json::parse(args_json, nullptr, false);
+  const json safe_args = args.is_object() ? args : json::object();
+
+  // Helper to run a small synchronous lambda on the Slint UI thread.
+  auto on_ui = [](auto fn) {
+    using R = decltype(fn());
+    std::promise<R> promise;
+    auto future = promise.get_future();
+    slint::invoke_from_event_loop([&promise, fn = std::move(fn)]() mutable {
+      try {
+        promise.set_value(fn());
+      } catch (...) {
+        promise.set_exception(std::current_exception());
+      }
+    });
+    return future.get();
+  };
+
+  // --- Interactive Built-in Terminal MCP tools (incremental pull & live write) ---
+  if (tool_name == "crossdesk_terminal_read" ||
+      tool_name == "crossdesk_terminal_write") {
+    const bool is_write = (tool_name == "crossdesk_terminal_write");
+    const bool open_win = safe_args.value("open_window", is_write);
+    const std::string cursor_id = safe_args.value("cursor_id", "default");
+    struct TermHandle {
+      bool valid = false;
+      std::shared_ptr<SshTerminalSession> session;
+      std::string error;
+    };
+    const TermHandle handle = on_ui([this, &remote_id, is_write, open_win]() {
+      TermHandle out;
+      auto* v = FindStreamView(remote_id);
+      if (!v) {
+        out.error = "Remote session is no longer active.";
+        return out;
+      }
+      if (is_write || open_win) {
+        std::string err;
+        if (!EnsureStreamTerminalStarted(*v, open_win, "", 0, &err) &&
+            !err.empty()) {
+          out.error = err;
+        }
+      }
+      out.valid = true;
+      out.session = v->terminal_session;
+      return out;
+    });
+
+    AiToolResult res;
+    if (!handle.valid) {
+      res.ok = false;
+      res.data = {{"error", handle.error}};
+      res.summary = "Session closed";
+      return res;
+    }
+    if (!handle.session) {
+      res.ok = false;
+      res.data = {
+          {"error",
+           "No active terminal session yet. Call crossdesk_terminal_write or "
+           "crossdesk_ssh_open to start the interactive terminal."}};
+      res.summary = "Terminal not started";
+      return res;
+    }
+
+    if (!is_write) {
+      const std::string mode = safe_args.value("mode", "since_last_pull");
+      const int last_lines = safe_args.value("last_lines", 0);
+      const auto r = handle.session->Read(mode, last_lines, cursor_id);
+      res.ok = true;
+      res.data = {
+          {"running", r.running},
+          {"target", r.target},
+          {"mode", r.mode},
+          {"total_lines", r.total_lines},
+          {"returned_from_line", r.returned_from_line},
+          {"returned_to_line", r.returned_to_line},
+          {"new_lines_count", r.new_lines_count},
+          {"truncated", r.truncated},
+          {"current_prompt", r.current_prompt},
+          {"output", r.output},
+      };
+      res.summary = "Read " + std::to_string(r.new_lines_count) +
+                    " terminal lines (" + r.mode + ")";
+      return res;
+    }
+
+    // Write command or control sequence to the live PTY and wait for incremental output.
+    if (!handle.session->IsRunning()) {
+      res.ok = false;
+      res.data = {{"error", handle.error.empty()
+                                ? "SSH terminal session is not running."
+                                : handle.error}};
+      res.summary = "Terminal disconnected";
+      return res;
+    }
+
+    // Advance cursor up to right before our input so we return only output caused
+    // by this command (unless there is unread output, which we leave cleanly).
+    const std::string command = safe_args.value("command", "");
+    const bool press_enter = safe_args.value("press_enter", true);
+    const std::string control = safe_args.value("control", "none");
+    const int wait_ms = std::clamp(safe_args.value("wait_ms", 1200), 0, 15000);
+
+    const uint64_t rev_before = handle.session->Revision();
+    bool wrote = false;
+    if (control != "none" && !control.empty()) {
+      wrote = handle.session->SendControl(control);
+    } else {
+      wrote = handle.session->WriteInput(command, press_enter);
+    }
+    if (!wrote) {
+      res.ok = false;
+      res.data = {{"error", "Failed to write to terminal PTY."}};
+      res.summary = "Terminal write failed";
+      return res;
+    }
+
+    // Wait briefly for live output to arrive and settle so the AI immediately sees results.
+    const auto start_tp = std::chrono::steady_clock::now();
+    const auto deadline = start_tp + std::chrono::milliseconds(wait_ms);
+    uint64_t last_rev = rev_before;
+    auto last_change = start_tp;
+    while (std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      const uint64_t cur_rev = handle.session->Revision();
+      if (cur_rev != last_rev) {
+        last_rev = cur_rev;
+        last_change = std::chrono::steady_clock::now();
+      } else if (last_rev != rev_before &&
+                 std::chrono::steady_clock::now() - last_change >=
+                     std::chrono::milliseconds(250)) {
+        break;
+      }
+    }
+
+    const auto r = handle.session->Read("since_last_pull", 200, cursor_id);
+    res.ok = true;
+    res.data = {
+        {"written", true},
+        {"command", command},
+        {"control", control},
+        {"running", r.running},
+        {"target", r.target},
+        {"total_lines", r.total_lines},
+        {"returned_from_line", r.returned_from_line},
+        {"returned_to_line", r.returned_to_line},
+        {"new_lines_count", r.new_lines_count},
+        {"truncated", r.truncated},
+        {"current_prompt", r.current_prompt},
+        {"output", r.output},
+    };
+    const std::string label =
+        (control != "none" && !control.empty()) ? control : command.substr(0, 40);
+    res.summary = "Terminal `" + label + "` (" +
+                  std::to_string(r.new_lines_count) + " new lines)";
+    return res;
+  }
+
+  // --- SSH tools can run blocking command capture OFF the UI thread ---
+  if (tool_name == "crossdesk_ssh_exec" || tool_name == "crossdesk_ssh_open") {
+    struct SshParams {
+      bool valid = false;
+      std::string host;
+      std::string user;
+      int port = 22;
+      std::string terminal_id;
+      std::string custom_cmd;
+      bool default_open_window = true;
+    };
+    const SshParams p = on_ui([this, &remote_id, &safe_args]() {
+      SshParams out;
+      auto* v = FindStreamView(remote_id);
+      if (!v || !config_center_) return out;
+      out.valid = true;
+      out.host = ResolveRemoteHostAddress(*v->session);
+      const auto ov = config_center_->GetDeviceHostOverride(
+          v->session->device_preference_key_);
+      out.user = safe_args.value(
+          "user", ov.ssh_user.empty() ? config_center_->GetSshDefaultUser()
+                                      : ov.ssh_user);
+      out.port = safe_args.value(
+          "port",
+          ov.ssh_port > 0 ? ov.ssh_port : config_center_->GetSshDefaultPort());
+      out.terminal_id = config_center_->GetDefaultTerminal();
+      out.custom_cmd = config_center_->GetCustomTerminalCommand();
+      out.default_open_window =
+          config_center_->GetAiLlmConfig().show_tool_windows;
+      return out;
+    });
+    AiToolResult res;
+    if (!p.valid) {
+      res.ok = false;
+      res.data = {{"error", "Remote session is no longer active."}};
+      res.summary = "Session closed";
+      return res;
+    }
+    const std::string cmd =
+        tool_name == "crossdesk_ssh_exec" ? safe_args.value("command", "") : "";
+    const bool open_win =
+        tool_name == "crossdesk_ssh_open" ||
+        safe_args.value("open_window", false);
+    if (open_win) {
+      if (p.terminal_id.empty() || p.terminal_id == "auto" ||
+          p.terminal_id == "builtin") {
+        std::string err;
+        const bool started = on_ui([this, &remote_id, &p, &cmd, &err]() {
+          auto* v = FindStreamView(remote_id);
+          if (!v) {
+            err = "Remote session is no longer active.";
+            return false;
+          }
+          const bool ok =
+              EnsureStreamTerminalStarted(*v, true, p.user, p.port, &err);
+          if (ok && !cmd.empty() && v->terminal_session) {
+            v->terminal_session->WriteInput(cmd, true);
+          }
+          return ok;
+        });
+        res.ok = started;
+        res.data = started
+                       ? json{{"launched", true},
+                              {"builtin_terminal", true},
+                              {"host", p.host},
+                              {"command", cmd}}
+                       : json{{"error", err}};
+        res.summary = started ? ("Opened built-in terminal to " + p.host)
+                              : ("Terminal failed: " + err);
+        return res;
+      }
+      std::string err;
+      const bool launched = LaunchSshTerminal(
+          p.terminal_id, p.custom_cmd, p.host, p.user, p.port, cmd, &err);
+      res.ok = launched;
+      res.data = launched ? json{{"launched", true}, {"host", p.host}, {"command", cmd}}
+                          : json{{"error", err}};
+      res.summary = launched
+                        ? ("Opened SSH terminal to " + p.host)
+                        : ("SSH failed: " + err);
+      return res;
+    }
+    const auto ssh_res = RunSshCommand(p.host, p.user, p.port, cmd, 25);
+    res.ok = ssh_res.started && ssh_res.error.empty();
+    res.data = {{"host", p.host},
+                {"command", cmd},
+                {"exit_code", ssh_res.exit_code},
+                {"output", ssh_res.output},
+                {"error", ssh_res.error}};
+    res.summary = res.ok
+                      ? ("SSH `" + cmd.substr(0, 48) + "` (exit " +
+                         std::to_string(ssh_res.exit_code) + ")")
+                      : ("SSH error: " + ssh_res.error);
+    return res;
+  }
+
+  // --- Remote file listing (polls FileBrowser off the UI thread) ---
+  if (tool_name == "crossdesk_files_list") {
+    const std::string path = safe_args.value("path", "");
+    const bool open_win = safe_args.value("open_window", false);
+    const uint32_t req_id = on_ui([this, &remote_id, &path, open_win]() -> uint32_t {
+      auto* v = FindStreamView(remote_id);
+      if (!v) return 0;
+      if (open_win) OpenFileManager(remote_id);
+      if (!transfers_.OpenBrowser(remote_id)) return 0;
+      return transfers_.browser().List(remote_id, path, false);
+    });
+    AiToolResult res;
+    if (req_id == 0) {
+      res.ok = false;
+      res.data = {{"error", "Remote file browser unavailable for this session."}};
+      res.summary = "File browser unavailable";
+      return res;
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (auto ev = transfers_.browser().TakeEvent(remote_id, req_id)) {
+        res.ok = ev->result.value("ok", true);
+        res.data = ev->result;
+        const size_t count = ev->result.contains("entries") &&
+                                     ev->result["entries"].is_array()
+                                 ? ev->result["entries"].size()
+                                 : 0;
+        res.summary = "Listed " + (path.empty() ? std::string("~") : path) +
+                      " (" + std::to_string(count) + " items)";
+        return res;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    transfers_.browser().CancelList(remote_id, req_id);
+    res.ok = false;
+    res.data = {{"error", "Timed out waiting for remote directory listing."}};
+    res.summary = "Directory listing timed out";
+    return res;
+  }
+
+  // --- All other tools run quickly on the UI thread ---
+  return on_ui([this, &remote_id, &tool_name, &safe_args]() -> AiToolResult {
+    AiToolResult res;
+    auto* v = FindStreamView(remote_id);
+    if (!v || !v->session) {
+      res.ok = false;
+      res.data = {{"error", "Remote session is no longer active."}};
+      res.summary = "Session closed";
+      return res;
+    }
+    const auto& props = v->session;
+    const auto ai_cfg = config_center_ ? config_center_->GetAiLlmConfig()
+                                       : ConfigCenter::AiLlmConfig{};
+
+    if (tool_name == "crossdesk_get_session") {
+      const auto net = props->net_traffic_stats_.Load();
+      const auto mode = props->traversal_mode_.load();
+      json displays = json::array();
+      for (const auto& d : props->display_info_list_) {
+        displays.push_back(
+            {{"name", d.name}, {"width", d.width}, {"height", d.height}});
+      }
+      res.data = {
+          {"remote_id", props->remote_id_},
+          {"display_name", SessionDisplayName(props->remote_id_)},
+          {"host_name", props->remote_host_name_},
+          {"resolved_host", ResolveRemoteHostAddress(*props)},
+          {"selected_display", props->selected_display_},
+          {"displays", displays},
+          {"video_width", props->video_width_},
+          {"video_height", props->video_height_},
+          {"mode", mode == MiniRtcTraversalP2P ? "direct" : "relay"},
+          {"rtt_ms", net.rtt_ms},
+          {"mouse_control_enabled", props->control_mouse_},
+          {"audio_enabled", props->audio_capture_button_pressed_},
+      };
+      res.summary = "Read session state";
+      return res;
+    }
+
+    if (tool_name == "crossdesk_screenshot") {
+      const int max_edge = safe_args.value("max_edge", 1024);
+      std::vector<unsigned char> nv12;
+      int w = 0;
+      int h = 0;
+      bool got = v->renderer &&
+                 v->renderer->CopyLatestNv12(remote_id, &nv12, &w, &h);
+      if (!got) {
+        std::lock_guard lock(props->video_frame_mutex_);
+        if (props->front_frame_ && props->video_width_ > 0 &&
+            props->video_height_ > 0) {
+          nv12 = *props->front_frame_;
+          w = props->video_width_;
+          h = props->video_height_;
+          got = true;
+        }
+      }
+      if (!got || nv12.empty()) {
+        res.ok = false;
+        res.data = {{"error", "No video frame received yet."}};
+        res.summary = "No frame available";
+        return res;
+      }
+      std::string b64;
+      int out_w = 0;
+      int out_h = 0;
+      if (!EncodeNv12ToBase64Jpeg(nv12.data(), nv12.size(), w, h, max_edge,
+                                  &b64, &out_w, &out_h)) {
+        res.ok = false;
+        res.data = {{"error", "Failed to encode screenshot."}};
+        res.summary = "Screenshot encode failed";
+        return res;
+      }
+      v->ai_last_screenshot_width = out_w;
+      v->ai_last_screenshot_height = out_h;
+      res.image_base64_jpeg = std::move(b64);
+      res.image_width = out_w;
+      res.image_height = out_h;
+      res.data = {{"width", out_w},
+                  {"height", out_h},
+                  {"source_width", w},
+                  {"source_height", h},
+                  {"selected_display", props->selected_display_}};
+      res.summary = "Captured " + std::to_string(out_w) + "×" +
+                    std::to_string(out_h) + " screenshot";
+      return res;
+    }
+
+    if (tool_name == "crossdesk_action") {
+      if (!ai_cfg.allow_control) {
+        res.ok = false;
+        res.data = {{"error", "AI remote control is disabled in Settings → AI."}};
+        res.summary = "Control blocked by setting";
+        return res;
+      }
+      if (!props->peer_ || !props->control_mouse_ ||
+          props->connection_status_.load() !=
+              MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+        res.ok = false;
+        res.data = {{"error", "Session is not connected or mouse control is off."}};
+        res.summary = "Control unavailable";
+        return res;
+      }
+      const std::string type = safe_args.value("type", "");
+      auto norm_coords = [&]() -> std::pair<float, float> {
+        float x = safe_args.value("x", 0.0f);
+        float y = safe_args.value("y", 0.0f);
+        const bool normalized = safe_args.value("normalized", false);
+        if (!normalized) {
+          const float rw = v->ai_last_screenshot_width > 0
+                               ? static_cast<float>(v->ai_last_screenshot_width)
+                               : static_cast<float>(std::max(1, props->video_width_));
+          const float rh = v->ai_last_screenshot_height > 0
+                               ? static_cast<float>(v->ai_last_screenshot_height)
+                               : static_cast<float>(std::max(1, props->video_height_));
+          x /= rw;
+          y /= rh;
+        }
+        return {std::clamp(x, 0.0f, 1.0f), std::clamp(y, 0.0f, 1.0f)};
+      };
+      auto send_mouse = [&](float nx, float ny, MouseFlag flag, int scroll = 0) {
+        RemoteAction act{};
+        act.type = ControlType::mouse;
+        act.m.x = nx;
+        act.m.y = ny;
+        act.m.s = scroll;
+        act.m.flag = flag;
+        const std::string msg = act.to_json();
+        MiniRtcSendReliableDataFrame(props->peer_, msg.c_str(), msg.size(),
+                                     props->mouse_label_.c_str());
+      };
+
+      if (type == "move") {
+        auto [nx, ny] = norm_coords();
+        send_mouse(nx, ny, MouseFlag::move);
+        res.summary = "Moved cursor";
+      } else if (type == "click" || type == "double_click" ||
+                 type == "right_click") {
+        auto [nx, ny] = norm_coords();
+        const MouseFlag down =
+            type == "right_click" ? MouseFlag::right_down : MouseFlag::left_down;
+        const MouseFlag up =
+            type == "right_click" ? MouseFlag::right_up : MouseFlag::left_up;
+        send_mouse(nx, ny, MouseFlag::move);
+        send_mouse(nx, ny, down);
+        send_mouse(nx, ny, up);
+        if (type == "double_click") {
+          send_mouse(nx, ny, down);
+          send_mouse(nx, ny, up);
+        }
+        res.summary = type + " at (" +
+                      std::to_string(static_cast<int>(safe_args.value("x", 0.0))) +
+                      ", " +
+                      std::to_string(static_cast<int>(safe_args.value("y", 0.0))) +
+                      ")";
+      } else if (type == "scroll") {
+        auto [nx, ny] = norm_coords();
+        const int dy = static_cast<int>(safe_args.value("delta_y", -3.0));
+        const int dx = static_cast<int>(safe_args.value("delta_x", 0.0));
+        if (dy != 0) send_mouse(nx, ny, MouseFlag::wheel_vertical, dy);
+        if (dx != 0) send_mouse(nx, ny, MouseFlag::wheel_horizontal, dx);
+        res.summary = "Scrolled (" + std::to_string(dx) + ", " +
+                      std::to_string(dy) + ")";
+      } else if (type == "type_text") {
+        const std::string text = safe_args.value("text", "");
+        RemoteAction act{};
+        act.type = ControlType::text_input;
+        act.text = text;
+        const std::string msg = act.to_json();
+        MiniRtcSendReliableDataFrame(props->peer_, msg.c_str(), msg.size(),
+                                     props->keyboard_label_.c_str());
+        res.summary = "Typed \"" + text.substr(0, 40) + "\"";
+      } else if (type == "key_press" || type == "hotkey") {
+        auto map_vk = [](std::string key) -> int {
+          std::transform(key.begin(), key.end(), key.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+          if (key == "ENTER" || key == "RETURN") return 0x0D;
+          if (key == "ESC" || key == "ESCAPE") return 0x1B;
+          if (key == "TAB") return 0x09;
+          if (key == "BACKSPACE") return 0x08;
+          if (key == "DELETE" || key == "DEL") return 0x2E;
+          if (key == "SPACE") return 0x20;
+          if (key == "LEFT") return 0x25;
+          if (key == "UP") return 0x26;
+          if (key == "RIGHT") return 0x27;
+          if (key == "DOWN") return 0x28;
+          if (key == "CTRL" || key == "CONTROL") return 0x11;
+          if (key == "ALT" || key == "OPTION") return 0x12;
+          if (key == "SHIFT") return 0x10;
+          if (key == "META" || key == "CMD" || key == "WIN" || key == "SUPER")
+            return 0x5B;
+          if (key.size() == 1 && key[0] >= 'A' && key[0] <= 'Z')
+            return static_cast<int>(key[0]);
+          if (key.size() == 1 && key[0] >= '0' && key[0] <= '9')
+            return static_cast<int>(key[0]);
+          if (key.size() >= 2 && key[0] == 'F') {
+            try {
+              const int fn = std::stoi(key.substr(1));
+              if (fn >= 1 && fn <= 12) return 0x6F + fn;
+            } catch (...) {
+            }
+          }
+          return -1;
+        };
+        auto send_vk = [&](int vk, bool down) {
+          RemoteAction act{};
+          act.type = ControlType::keyboard;
+          act.k.key_value = static_cast<std::size_t>(vk);
+          act.k.flag = down ? KeyFlag::key_down : KeyFlag::key_up;
+          const std::string msg = act.to_json();
+          MiniRtcSendReliableDataFrame(props->peer_, msg.c_str(), msg.size(),
+                                       props->keyboard_label_.c_str());
+        };
+        std::vector<int> vks;
+        if (type == "key_press") {
+          const int vk = map_vk(safe_args.value("key", ""));
+          if (vk >= 0) vks.push_back(vk);
+        } else if (safe_args.contains("keys") && safe_args["keys"].is_array()) {
+          for (const auto& k : safe_args["keys"]) {
+            if (k.is_string()) {
+              const int vk = map_vk(k.get<std::string>());
+              if (vk >= 0) vks.push_back(vk);
+            }
+          }
+        }
+        if (vks.empty()) {
+          res.ok = false;
+          res.data = {{"error", "Unrecognized key name."}};
+          res.summary = "Unknown key";
+          return res;
+        }
+        for (int vk : vks) send_vk(vk, true);
+        for (auto it = vks.rbegin(); it != vks.rend(); ++it)
+          send_vk(*it, false);
+        res.summary = "Sent " + type;
+      } else {
+        res.ok = false;
+        res.data = {{"error", "Unsupported action type: " + type}};
+        res.summary = "Unsupported action";
+        return res;
+      }
+      res.data = {{"applied", true}, {"type", type}};
+      return res;
+    }
+
+    if (tool_name == "crossdesk_select_display") {
+      const int idx = safe_args.value("display_index", 0);
+      if (idx < 0 || idx >= static_cast<int>(props->display_info_list_.size())) {
+        res.ok = false;
+        res.data = {{"error", "Invalid display_index"}};
+        res.summary = "Invalid display";
+        return res;
+      }
+      props->selected_display_ = idx;
+      RemoteAction act{};
+      act.type = ControlType::display_id;
+      act.d = idx;
+      const std::string msg = act.to_json();
+      MiniRtcSendReliableDataFrame(props->peer_, msg.c_str(), msg.size(),
+                                   props->control_data_label_.c_str());
+      res.data = {{"selected_display", idx}};
+      res.summary = "Switched to display " + std::to_string(idx + 1);
+      return res;
+    }
+
+    if (tool_name == "crossdesk_clipboard_get") {
+      char* text = SDL_GetClipboardText();
+      const std::string value = text ? text : "";
+      if (text) SDL_free(text);
+      res.data = {{"text", value}};
+      res.summary = "Read clipboard (" + std::to_string(value.size()) + " chars)";
+      return res;
+    }
+
+    if (tool_name == "crossdesk_clipboard_set") {
+      const std::string text = safe_args.value("text", "");
+      SDL_SetClipboardText(text.c_str());
+      clipboard_.HandleLocalUpdate(ClipboardController::LocalUpdate::ExternalChange);
+      res.data = {{"applied", true}, {"length", text.size()}};
+      res.summary = "Updated clipboard (" + std::to_string(text.size()) + " chars)";
+      return res;
+    }
+
+    if (tool_name == "crossdesk_open_file_transfer") {
+      OpenFileManager(remote_id);
+      res.data = {{"opened", true}};
+      res.summary = "Opened two-column File Transfer window";
+      return res;
+    }
+
+    if (tool_name == "crossdesk_files_transfer") {
+      const std::string direction = safe_args.value("direction", "upload");
+      const bool download = direction == "download";
+      const std::string destination = safe_args.value("destination", "");
+      std::vector<std::string> paths;
+      if (safe_args.contains("paths") && safe_args["paths"].is_array()) {
+        for (const auto& p : safe_args["paths"]) {
+          if (p.is_string() && !p.get<std::string>().empty()) {
+            paths.push_back(p.get<std::string>());
+          }
+        }
+      }
+      if (paths.empty() || destination.empty()) {
+        res.ok = false;
+        res.data = {{"error", "paths and destination are required."}};
+        res.summary = "Invalid transfer arguments";
+        return res;
+      }
+      const bool open_win =
+          safe_args.value("open_window", ai_cfg.show_tool_windows);
+      if (open_win) OpenFileManager(remote_id);
+      if (!transfers_.OpenBrowser(remote_id)) {
+        res.ok = false;
+        res.data = {{"error", "File transfer channel unavailable."}};
+        res.summary = "File transfer unavailable";
+        return res;
+      }
+      transfers_.browser().Copy(remote_id, paths, destination, download);
+      res.data = {{"queued", true},
+                  {"direction", direction},
+                  {"count", paths.size()},
+                  {"destination", destination},
+                  {"window_opened", open_win}};
+      res.summary = (download ? "Downloading " : "Uploading ") +
+                    std::to_string(paths.size()) + " item(s) → " + destination;
+      return res;
+    }
+
+    if (tool_name == "crossdesk_browser_open") {
+      std::string url = safe_args.value("url", "");
+      const std::string host = ResolveRemoteHostAddress(*props);
+      ConfigCenter::BrowserBookmark tmp;
+      tmp.name = "AI";
+      tmp.host = url;
+      const std::string expanded = BuildBookmarkUrl(tmp, host);
+      std::string err;
+      const bool opened = config_center_ &&
+                          LaunchBrowserUrl(
+                              config_center_->GetDefaultBrowser(),
+                              config_center_->GetCustomBrowserCommand(),
+                              expanded, &err);
+      res.ok = opened;
+      res.data = opened ? json{{"opened", true}, {"url", expanded}}
+                        : json{{"error", err.empty() ? "Invalid URL" : err}};
+      res.summary = opened ? ("Opened " + expanded) : ("Browser error: " + err);
+      return res;
+    }
+
+    if (tool_name == "crossdesk_system_command") {
+      if (!ai_cfg.allow_control) {
+        res.ok = false;
+        res.data = {{"error", "AI remote control is disabled in Settings → AI."}};
+        res.summary = "Control blocked by setting";
+        return res;
+      }
+      const std::string cmd = safe_args.value("command", "");
+      RemoteAction act{};
+      act.type = ControlType::service_command;
+      act.c.flag = cmd == "send_sas" ? ServiceCommandFlag::send_sas
+                                     : ServiceCommandFlag::lock_workstation;
+      const std::string msg = act.to_json();
+      MiniRtcSendReliableDataFrame(props->peer_, msg.c_str(), msg.size(),
+                                   props->control_data_label_.c_str());
+      res.data = {{"sent", true}, {"command", cmd}};
+      res.summary = "Sent system command: " + cmd;
+      return res;
+    }
+
+    if (tool_name == "crossdesk_video_settings") {
+      const int quality = safe_args.value("quality", 2);
+      const int fps = safe_args.value("fps", 60);
+      const int pref = safe_args.value("preference", 1);
+      RemoteAction act{};
+      act.type = ControlType::video_settings;
+      act.vs = {quality, fps, pref};
+      if (props->peer_ && ValidVideoSettings(act.vs)) {
+        std::lock_guard lock(props->video_settings_mutex_);
+        act.vs.request_id = props->video_settings_.request_id + 1;
+        const std::string msg = act.to_json();
+        MiniRtcSendReliableDataFrame(props->peer_, msg.c_str(), msg.size(),
+                                     props->control_data_label_.c_str());
+        props->video_settings_ = act.vs;
+      }
+      res.data = {{"applied", true},
+                  {"quality", quality},
+                  {"fps", fps},
+                  {"preference", pref}};
+      res.summary = "Updated video settings";
+      return res;
+    }
+
+    res.ok = false;
+    res.data = {{"error", "Unknown tool: " + tool_name}};
+    res.summary = "Unknown tool: " + tool_name;
+    return res;
+  });
+}
+
+#if defined(__APPLE__)
+void GuiApplication::SyncMacStreamTitlebar(StreamView& view) {
+  auto& stream = view.window;
+  void* appkit_view = stream->window().appkit_view();
+  if (!appkit_view) return;
+
+  if (!view.titlebar_toolbar_attached) {
+    const std::string remote_id = view.session->remote_id_;
+    StreamTitlebarCallbacks cbs;
+    cbs.on_toggle_tools_collapsed = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        const bool next_expanded = !v->window->get_topbar_tools_expanded();
+        v->window->set_topbar_tools_expanded(next_expanded);
+        SyncMacStreamTitlebar(*v);
+      }
+    };
+    cbs.on_display = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) v->window->invoke_toggle_display_menu();
+    };
+    cbs.on_shortcut = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) v->window->invoke_toggle_shortcut_menu();
+    };
+    cbs.on_mouse = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        v->window->invoke_toggle_mouse_control();
+      }
+    };
+    cbs.on_privacy = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        v->window->invoke_toggle_privacy();
+      }
+    };
+    cbs.on_audio = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        v->window->invoke_toggle_audio();
+      }
+    };
+    cbs.on_file_transfer = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        v->window->invoke_select_file();
+      }
+    };
+    cbs.on_video_settings = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) v->window->invoke_toggle_video_menu();
+    };
+    cbs.on_stats = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        v->window->invoke_toggle_stats();
+      }
+    };
+    cbs.on_ssh_terminal = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) OpenStreamSshTerminal(*v);
+    };
+    cbs.on_browser_menu = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) v->window->invoke_toggle_browser_menu();
+    };
+    cbs.on_browser_bookmark = [this, remote_id](int idx) {
+      if (auto* v = FindStreamView(remote_id)) OpenStreamBrowserBookmark(*v, idx);
+    };
+    cbs.on_ai_sidebar = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        v->window->invoke_toggle_ai_sidebar();
+        NotifyVideoFrameReady(*v->session);
+      }
+    };
+    cbs.on_tools_settings = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        v->window->invoke_open_tools_settings_tab(0);
+      }
+    };
+    cbs.on_fullscreen = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        v->window->invoke_toggle_fullscreen();
+      }
+    };
+    cbs.on_disconnect = [this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) v->window->invoke_toggle_disconnect_menu();
+    };
+
+    if (AttachMacStreamTitlebarToolbar(appkit_view, std::move(cbs))) {
+      view.titlebar_toolbar_attached = true;
+      stream->set_topbar_controls_hosted(true);
+    }
+  }
+
+  if (!view.titlebar_toolbar_attached) return;
+
+  StreamTitlebarState st;
+  st.tools_collapsed = !stream->get_topbar_tools_expanded();
+  st.display_number = stream->get_selected_display() + 1;
+  st.secure_attention_supported = stream->get_secure_attention_supported();
+  st.mouse_control_enabled = stream->get_mouse_control_enabled();
+  st.privacy_visible = stream->get_privacy_visible();
+  st.privacy_active = stream->get_privacy_active();
+  st.privacy_off = stream->get_privacy_off();
+  st.privacy_unsupported = stream->get_privacy_unsupported();
+  st.privacy_can_toggle = stream->get_privacy_can_toggle();
+  st.privacy_tooltip = std::string(stream->get_privacy_status_text());
+  st.audio_enabled = stream->get_audio_enabled();
+  st.video_menu_open = stream->get_video_menu_open();
+  st.stats_visible = stream->get_stats_visible();
+  st.ai_sidebar_open = stream->get_ai_sidebar_open();
+  st.fullscreen_enabled = stream->get_fullscreen_enabled();
+  st.disconnect_menu_open = stream->get_disconnect_menu_open();
+  if (config_center_) {
+    const std::string resolved_host = ResolveRemoteHostAddress(*view.session);
+    for (const auto& bm : config_center_->GetBrowserBookmarks()) {
+      const std::string url = BuildBookmarkUrl(bm, resolved_host);
+      st.bookmarks.push_back(
+          {bm.name, bm.name + (url.empty() ? "" : (" — " + url))});
+    }
+  }
+  UpdateMacStreamTitlebarToolbar(appkit_view, st);
+}
+#endif
 
 void GuiApplication::SyncVideoFrameGapStats() {
   const auto now = VideoLatencyFrame::Clock::now();
@@ -5518,6 +7438,7 @@ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
   HeadlessConsole::Instance().SetLanguage(localization_language_index_);
 #endif
   if (ui_) {
+    SyncGatewaysUi();
     ui_->localized_language = -1;
     for (const auto& window : {ui_->main, ui_->wall})
       window->set_ip_direct_enabled(config_center_->IsIpDirectEnabled());
@@ -5550,17 +7471,647 @@ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
   }
 }
 
-void GuiApplication::ConnectFromUi(const std::string& input) {
+bool GuiApplication::ApplyQuickGatewayFromUi(bool gallery_window) {
+  auto& main = ui_->Window(gallery_window);
+  const bool self_hosted = main->get_self_hosted_enabled();
+  if (self_hosted) {
+    if (!ValidateSelfHostedSettingsFromUi(gallery_window)) return false;
+    const auto port = ParsePort(main->get_server_port());
+    if (!port || config_center_->SetServerEndpoint(
+                     std::string(main->get_server_host()), *port) != 0) {
+      main->set_self_host_settings_error(UiText(
+          localization::self_hosted_save_failed[localization_language_index_]));
+      return false;
+    }
+  }
+  if (config_center_->SetSelfHosted(self_hosted) != 0) {
+    main->set_self_host_settings_error(UiText(
+        localization::self_hosted_save_failed[localization_language_index_]));
+    return false;
+  }
+  main->set_self_host_settings_error("");
+  ApplySettingsFromConfig(true);
+  return true;
+}
+
+void GuiApplication::SyncGatewaysUi() {
+  if (!ui_ || !config_center_) return;
+  const bool self_hosted = config_center_->IsSelfHosted();
+  const std::string active_host = config_center_->GetSignalServerHost();
+  const int active_port = config_center_->GetSignalServerPort();
+  const std::string active_id = config_center_->GetActiveGatewayId();
+  const auto saved = config_center_->GetSavedGateways();
+
+  std::vector<ui::SavedGatewayItem> items;
+  items.reserve(saved.size());
+  for (const auto& gw : saved) {
+    ui::SavedGatewayItem row{};
+    row.id = UiText(gw.id);
+    row.name = UiText(gw.name);
+    row.host = UiText(gw.host);
+    row.port = gw.port;
+    row.enabled = gw.enabled;
+    row.active = self_hosted && gw.enabled &&
+                 ((!active_id.empty() && gw.id == active_id) ||
+                  (active_id.empty() && gw.host == active_host &&
+                   gw.port == active_port));
+    items.push_back(std::move(row));
+  }
+  auto model =
+      std::make_shared<slint::VectorModel<ui::SavedGatewayItem>>(std::move(items));
+  for (const auto& window : {ui_->main, ui_->wall}) {
+    window->set_saved_gateways(model);
+    window->set_self_hosted_enabled(self_hosted);
+  }
+}
+
+void GuiApplication::SelectGatewayFromUi(const std::string& id) {
+  if (!config_center_) return;
+  if (id.empty()) {
+    config_center_->SetActiveGatewayId("");
+    config_center_->SetSelfHosted(false);
+    ApplySettingsFromConfig(true);
+    SyncGatewaysUi();
+    return;
+  }
+  const auto saved = config_center_->GetSavedGateways();
+  for (const auto& gw : saved) {
+    if (gw.id == id) {
+      if (!gw.enabled) return;
+      if (config_center_->SetServerEndpoint(gw.host, gw.port) != 0) return;
+      if (config_center_->SetSelfHosted(true) != 0) return;
+      config_center_->SetActiveGatewayId(gw.id);
+      ApplySettingsFromConfig(true);
+      SyncGatewaysUi();
+      return;
+    }
+  }
+}
+
+void GuiApplication::ToggleGatewayEnabledFromUi(const std::string& id,
+                                                bool enabled) {
+  if (!config_center_ || id.empty()) return;
+  auto saved = config_center_->GetSavedGateways();
+  bool found = false;
+  bool disabled_active = false;
+  const bool self_hosted = config_center_->IsSelfHosted();
+  const std::string active_id = config_center_->GetActiveGatewayId();
+  const std::string active_host = config_center_->GetSignalServerHost();
+  const int active_port = config_center_->GetSignalServerPort();
+  for (auto& gw : saved) {
+    if (gw.id == id) {
+      gw.enabled = enabled;
+      found = true;
+      if (!enabled && self_hosted &&
+          ((!active_id.empty() && gw.id == active_id) ||
+           (gw.host == active_host && gw.port == active_port))) {
+        disabled_active = true;
+      }
+      break;
+    }
+  }
+  if (!found) return;
+  if (config_center_->SetSavedGateways(saved) != 0) return;
+  if (disabled_active) {
+    config_center_->SetActiveGatewayId("");
+    config_center_->SetSelfHosted(false);
+    ApplySettingsFromConfig(true);
+  }
+  SyncGatewaysUi();
+}
+
+bool GuiApplication::SaveGatewayFromUi(const std::string& edit_id,
+                                       const std::string& name,
+                                       const std::string& host,
+                                       const std::string& port_text,
+                                       bool gallery_window) {
+  auto& main = ui_->Window(gallery_window);
+  const std::string trimmed_host = Trim(host);
+  MiniRtcSignalServerAddress address{};
+  if (trimmed_host.empty() ||
+      MiniRtcParseSignalServerAddress(trimmed_host.data(), trimmed_host.size(),
+                                      &address) != 0) {
+    main->set_gateway_form_error(UiText(
+        localization::self_hosted_address_invalid[localization_language_index_]));
+    return false;
+  }
+  const auto parsed_port =
+      address.port ? std::optional<int>(address.port)
+                   : ParsePort(UiText(Trim(port_text)));
+  if (!parsed_port) {
+    main->set_gateway_form_error(UiText(
+        localization::self_hosted_port_invalid[localization_language_index_]));
+    return false;
+  }
+  const std::string normalized_host =
+      std::string(address.host) + address.target;
+  const std::string trimmed_name = Trim(name);
+  const std::string final_name =
+      trimmed_name.empty() ? normalized_host : trimmed_name;
+
+  auto saved = config_center_->GetSavedGateways();
+  bool active_updated = false;
+  if (edit_id.empty()) {
+    int max_num = 0;
+    for (const auto& gw : saved) {
+      if (gw.id.rfind("gw-", 0) == 0) {
+        try {
+          max_num = std::max(max_num, std::stoi(gw.id.substr(3)));
+        } catch (...) {
+        }
+      }
+    }
+    ConfigCenter::SavedGateway entry;
+    entry.id = "gw-" + std::to_string(max_num + 1);
+    entry.name = final_name;
+    entry.host = normalized_host;
+    entry.port = *parsed_port;
+    entry.enabled = true;
+    saved.push_back(std::move(entry));
+  } else {
+    const std::string active_id = config_center_->GetActiveGatewayId();
+    for (auto& gw : saved) {
+      if (gw.id == edit_id) {
+        gw.name = final_name;
+        gw.host = normalized_host;
+        gw.port = *parsed_port;
+        if (config_center_->IsSelfHosted() && active_id == gw.id) {
+          active_updated = true;
+        }
+        break;
+      }
+    }
+  }
+  if (config_center_->SetSavedGateways(saved) != 0) {
+    main->set_gateway_form_error(UiText(
+        localization::self_hosted_save_failed[localization_language_index_]));
+    return false;
+  }
+  if (active_updated) {
+    config_center_->SetServerEndpoint(normalized_host, *parsed_port);
+    ApplySettingsFromConfig(true);
+  }
+  main->set_gateway_form_error("");
+  SyncGatewaysUi();
+  return true;
+}
+
+void GuiApplication::DeleteGatewayFromUi(const std::string& id) {
+  if (!config_center_ || id.empty()) return;
+  auto saved = config_center_->GetSavedGateways();
+  bool deleted_active = false;
+  const bool self_hosted = config_center_->IsSelfHosted();
+  const std::string active_id = config_center_->GetActiveGatewayId();
+  const std::string active_host = config_center_->GetSignalServerHost();
+  const int active_port = config_center_->GetSignalServerPort();
+  const auto it = std::remove_if(saved.begin(), saved.end(), [&](const auto& gw) {
+    if (gw.id != id) return false;
+    if (self_hosted && ((!active_id.empty() && gw.id == active_id) ||
+                        (gw.host == active_host && gw.port == active_port))) {
+      deleted_active = true;
+    }
+    return true;
+  });
+  if (it == saved.end()) return;
+  saved.erase(it, saved.end());
+  if (config_center_->SetSavedGateways(saved) != 0) return;
+  if (deleted_active) {
+    config_center_->SetActiveGatewayId("");
+    config_center_->SetSelfHosted(false);
+    ApplySettingsFromConfig(true);
+  }
+  SyncGatewaysUi();
+}
+
+void GuiApplication::ConfirmConnectGateway(const std::string& host, int port,
+                                           bool self_hosted) {
+  if (!ui_ || !ui_->pending_gateway_connect) return;
+  const auto pending = *ui_->pending_gateway_connect;
+  ui_->pending_gateway_connect.reset();
+  if (pending.mode != 0) {
+    ui_->pending_connect_modes[pending.remote_id] = pending.mode;
+  } else {
+    ui_->pending_connect_modes.erase(pending.remote_id);
+  }
+  ConnectTo(pending.remote_id, pending.password.c_str(),
+            pending.remember_password, false, false, host, port, self_hosted);
+  if (pending.mode == 1) {
+    if (auto props = FindRemoteSession(pending.remote_id)) {
+      props->stream_window_open_ = false;
+    }
+  }
+}
+
+void GuiApplication::CancelConnectGateway() {
+  if (!ui_) return;
+  ui_->pending_gateway_connect.reset();
+}
+
+void GuiApplication::LoadForkUpdatesReadIds() {
+  if (!ui_) return;
+  ui_->fork_updates_read_ids.clear();
+  try {
+    const auto path =
+        std::filesystem::path(cache_path_) / "fork_updates_read.json";
+    if (!std::filesystem::exists(path)) return;
+    std::ifstream in(path);
+    const auto parsed = nlohmann::json::parse(in, nullptr, false);
+    if (parsed.is_array()) {
+      for (const auto& entry : parsed) {
+        if (entry.is_string() && !entry.get<std::string>().empty()) {
+          ui_->fork_updates_read_ids.insert(entry.get<std::string>());
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    LOG_WARN("Failed to load fork updates read state: {}", e.what());
+  }
+}
+
+void GuiApplication::SaveForkUpdatesReadIds() {
+  if (!ui_) return;
+  try {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& id : ui_->fork_updates_read_ids) {
+      arr.push_back(id);
+    }
+    const auto path =
+        std::filesystem::path(cache_path_) / "fork_updates_read.json";
+    std::ofstream out(path, std::ios::trunc);
+    out << arr.dump(2);
+  } catch (const std::exception& e) {
+    LOG_WARN("Failed to save fork updates read state: {}", e.what());
+  }
+}
+
+void GuiApplication::StartForkUpdatesFetch() {
+  if (!ui_ || ui_->fork_updates_pending.valid()) return;
+  ui_->fork_updates_loading = true;
+  ui_->fork_updates_failed = false;
+  SyncForkUpdatesUi();
+  try {
+    ui_->fork_updates_pending = std::async(std::launch::async, FetchForkUpdates);
+  } catch (const std::exception& e) {
+    LOG_WARN("Failed to start fork updates fetch: {}", e.what());
+    ui_->fork_updates_loading = false;
+    ui_->fork_updates_failed = true;
+    SyncForkUpdatesUi();
+  }
+}
+
+void GuiApplication::PollForkUpdates() {
+  if (!ui_ || !ui_->fork_updates_pending.valid()) return;
+  if (ui_->fork_updates_pending.wait_for(0ms) != std::future_status::ready)
+    return;
+  std::optional<std::vector<ForkUpdateMessage>> result;
+  try {
+    result = ui_->fork_updates_pending.get();
+  } catch (const std::exception& e) {
+    LOG_WARN("Fork updates fetch threw: {}", e.what());
+  } catch (...) {
+    LOG_WARN("Fork updates fetch failed with unknown error");
+  }
+  ui_->fork_updates_loading = false;
+  if (result) {
+    ui_->fork_updates_items = std::move(*result);
+    ui_->fork_updates_loaded = true;
+    ui_->fork_updates_failed = false;
+    if (ui_->fork_update_selected_id.empty() &&
+        !ui_->fork_updates_items.empty()) {
+      ui_->fork_update_selected_id = ui_->fork_updates_items.front().id;
+    }
+  } else {
+    ui_->fork_updates_failed = true;
+  }
+  SyncForkUpdatesUi();
+}
+
+void GuiApplication::SyncForkUpdatesUi() {
+  if (!ui_) return;
+  int unread = 0;
+  std::vector<ui::AnnouncementItem> rows;
+  rows.reserve(ui_->fork_updates_items.size());
+  const ForkUpdateMessage* selected_msg = nullptr;
+  for (const auto& item : ui_->fork_updates_items) {
+    const bool is_read = ui_->fork_updates_read_ids.count(item.id) > 0;
+    if (!is_read) ++unread;
+    ui::AnnouncementItem row{};
+    row.id = UiText(item.id);
+    row.revision = UiText(item.version);
+    row.title = UiText(item.title);
+    row.date = UiText(item.date);
+    row.read = is_read;
+    if (item.id == ui_->fork_update_selected_id) {
+      selected_msg = &item;
+    }
+    rows.push_back(std::move(row));
+  }
+  auto model =
+      std::make_shared<slint::VectorModel<ui::AnnouncementItem>>(std::move(rows));
+  for (const auto& window : {ui_->main, ui_->wall}) {
+    window->set_fork_updates(model);
+    window->set_fork_updates_unread(unread);
+    window->set_fork_updates_loading(ui_->fork_updates_loading);
+    window->set_fork_updates_failed(ui_->fork_updates_failed);
+    window->set_fork_updates_loaded(ui_->fork_updates_loaded);
+    if (selected_msg) {
+      const bool is_read =
+          ui_->fork_updates_read_ids.count(selected_msg->id) > 0;
+      window->set_fork_update_selected_id(UiText(selected_msg->id));
+      window->set_fork_update_selected_title(UiText(selected_msg->title));
+      window->set_fork_update_selected_date(UiText(selected_msg->date));
+      window->set_fork_update_selected_read(is_read);
+      window->set_fork_update_selected_body(
+          announcement_text::Format(selected_msg->body));
+    } else {
+      window->set_fork_update_selected_id("");
+      window->set_fork_update_selected_title("");
+      window->set_fork_update_selected_date("");
+      window->set_fork_update_selected_read(true);
+      window->set_fork_update_selected_body(slint::StyledText{});
+    }
+  }
+}
+
+void GuiApplication::OpenForkUpdate(const std::string& id) {
+  if (!ui_ || id.empty()) return;
+  ui_->fork_update_selected_id = id;
+  if (ui_->fork_updates_read_ids.insert(id).second) {
+    SaveForkUpdatesReadIds();
+  }
+  SyncForkUpdatesUi();
+}
+
+void GuiApplication::ReadAllForkUpdates() {
+  if (!ui_) return;
+  bool changed = false;
+  for (const auto& item : ui_->fork_updates_items) {
+    if (ui_->fork_updates_read_ids.insert(item.id).second) {
+      changed = true;
+    }
+  }
+  if (changed) SaveForkUpdatesReadIds();
+  SyncForkUpdatesUi();
+}
+
+void GuiApplication::ExportConnectionsWithPasswords() {
+  if (!ui_ || exit_ || ui_->file_dialog_open) return;
+  ui_->file_dialog_open = true;
+  std::weak_ptr<void> lifetime = ui_->file_dialog_lifetime;
+  auto finished = [this, lifetime](std::string path) {
+    if (lifetime.expired()) return;
+    ui_->file_dialog_open = false;
+    if (exit_ || path.empty()) return;
+    try {
+      auto destination = PathFromUtf8(path);
+      if (destination.extension() != ".json") {
+        destination += ".json";
+      }
+      const std::string active_gw_host = config_center_->IsSelfHosted()
+                                             ? config_center_->GetSignalServerHost()
+                                             : config_center_->GetDefaultServerHost();
+      const int active_gw_port = config_center_->IsSelfHosted()
+                                     ? config_center_->GetSignalServerPort()
+                                     : config_center_->GetDefaultSignalServerPort();
+      const bool active_gw_self_hosted = config_center_->IsSelfHosted();
+
+      nlohmann::json items = nlohmann::json::array();
+      std::set<std::string> seen_keys;
+      const auto append_record = [&](const Thumbnail::RecentConnection& conn,
+                                     const std::string& alias,
+                                     const std::vector<std::string>& groups,
+                                     const std::string& fallback_gw_host,
+                                     int fallback_gw_port,
+                                     bool fallback_gw_self_hosted) {
+        const bool is_lan = !conn.lan.address.empty();
+        const std::string gw_host =
+            !is_lan ? (!conn.gateway.host.empty() ? conn.gateway.host : fallback_gw_host)
+                    : "";
+        const int gw_port =
+            !is_lan ? (conn.gateway.port > 0 ? conn.gateway.port : fallback_gw_port)
+                    : 0;
+        const bool gw_self_hosted =
+            !is_lan ? (!conn.gateway.host.empty() ? conn.gateway.self_hosted
+                                                  : fallback_gw_self_hosted)
+                    : false;
+        const std::string dedup_key =
+            is_lan ? ("lan|" + conn.remote_id)
+                   : ("id|" + conn.remote_id + "|" + gw_host + ":" + std::to_string(gw_port));
+        if (!seen_keys.insert(dedup_key).second) return;
+
+        nlohmann::json entry = {
+            {"kind", is_lan ? "lan_direct" : "cloud_id"},
+            {"remote_id", conn.remote_id},
+            {"host_name", conn.remote_host_name},
+            {"alias", alias},
+            {"platform", HostPlatformName(conn.platform)},
+            {"password", conn.remember_password ? conn.password : ""},
+            {"remember_password", conn.remember_password},
+            {"groups", groups},
+        };
+        if (is_lan) {
+          entry["lan"] = {{"address", conn.lan.address},
+                          {"port", conn.lan.port},
+                          {"fingerprint", conn.lan.fingerprint}};
+        } else if (!gw_host.empty() && gw_port > 0) {
+          entry["gateway"] = {{"host", gw_host},
+                              {"port", gw_port},
+                              {"self_hosted", gw_self_hosted}};
+        }
+        items.push_back(std::move(entry));
+      };
+
+      // Export all records from the current active history store first.
+      for (const auto& [_, conn] : recent_connections_) {
+        const std::string display = settings_.RecentConnectionDisplayName(conn);
+        const std::string alias =
+            (display != conn.remote_host_name && display != conn.remote_id &&
+             display != lan::FormatEndpoint(conn.lan.address, conn.lan.port))
+                ? display
+                : "";
+        std::vector<std::string> groups;
+        for (const auto& member : ui_->gallery.members) {
+          if (member.id == conn.remote_id && !member.group.empty()) {
+            groups.push_back(member.group);
+          }
+        }
+        append_record(conn, alias, groups,
+                      active_gw_host, active_gw_port, active_gw_self_hosted);
+      }
+
+      // Also scan sibling server history directories so connections across
+      // multiple gateways are included in one export.
+      std::error_code ec;
+      const auto servers_root = settings_.HistoryDirectory().parent_path();
+      if (!servers_root.empty() && std::filesystem::is_directory(servers_root, ec)) {
+        for (const auto& dir_entry : std::filesystem::directory_iterator(servers_root, ec)) {
+          if (!dir_entry.is_directory() ||
+              dir_entry.path() == settings_.HistoryDirectory())
+            continue;
+          const auto thumbs_dir = dir_entry.path() / "thumbnails";
+          if (!std::filesystem::is_directory(thumbs_dir, ec)) continue;
+          Thumbnail other_store(thumbs_dir.string(), aes128_key_, aes128_iv_);
+          std::vector<std::pair<std::string, Thumbnail::RecentConnection>> other_conns;
+          if (other_store.LoadThumbnail(other_conns) != 0) continue;
+          std::unordered_map<std::string, std::string> other_aliases;
+          std::ifstream af(dir_entry.path() / "recent_connection_aliases.json");
+          if (af.good()) {
+            auto aj = nlohmann::json::parse(af, nullptr, false);
+            if (aj.is_object()) {
+              const auto* map_obj =
+                  aj.contains("aliases") && aj["aliases"].is_object()
+                      ? &aj["aliases"]
+                      : &aj;
+              for (auto it = map_obj->begin(); it != map_obj->end(); ++it) {
+                if (it.value().is_string())
+                  other_aliases[it.key()] = it.value().get<std::string>();
+              }
+            }
+          }
+          for (const auto& [_, conn] : other_conns) {
+            auto ait = other_aliases.find(conn.remote_id);
+            append_record(conn, ait != other_aliases.end() ? ait->second : "",
+                          {}, "", 0, false);
+          }
+        }
+      }
+
+      nlohmann::json root = {
+          {"format", "crossdesk-connections"},
+          {"version", 1},
+          {"includes_passwords", true},
+          {"connections", std::move(items)},
+      };
+      private_file::Write(destination, root.dump(2));
+      ui_->main->set_connections_io_notice(
+          UiText("Exported " + std::to_string(root["connections"].size()) +
+                 " connections"));
+      ui_->connections_io_notice_until = std::chrono::steady_clock::now() + 6s;
+    } catch (const std::exception& error) {
+      LOG_ERROR("Failed to export connections: {}", error.what());
+      ui_->main->set_connections_io_notice(
+          UiText("Export failed: " + std::string(error.what())));
+      ui_->connections_io_notice_until = std::chrono::steady_clock::now() + 6s;
+    }
+  };
+  const std::string title = "Export Connections (with Passwords)";
+  const std::string filename = "crossdesk-connections.json";
+#if defined(__APPLE__)
+  SaveNativeFileDialog(title, filename, std::move(finished));
+#else
+  const char* filters[] = {"*.json"};
+  const char* path = tinyfd_saveFileDialog(title.c_str(), filename.c_str(), 1,
+                                           filters, "JSON file");
+  finished(path ? path : "");
+#endif
+}
+
+void GuiApplication::ImportConnectionsWithPasswords() {
+  if (!ui_ || exit_ || !thumbnail_) return;
+  OpenFileDialog("Import Connections", [this](std::string path) {
+    if (path.empty() || !thumbnail_) return;
+    try {
+      std::ifstream input(PathFromUtf8(path), std::ios::binary);
+      auto root = nlohmann::json::parse(input, nullptr, false);
+      if (!root.is_object() || !root.contains("connections") ||
+          !root["connections"].is_array()) {
+        throw std::runtime_error("Invalid CrossDesk connections file");
+      }
+      int imported = 0;
+      bool aliases_dirty = false;
+      bool gallery_dirty = false;
+      auto updated_gallery = ui_->gallery;
+      for (const auto& entry : root["connections"]) {
+        if (!entry.is_object()) continue;
+        Thumbnail::RecentConnection rec;
+        const std::string kind = entry.value("kind", "cloud_id");
+        rec.remote_id = entry.value("remote_id", std::string{});
+        rec.remote_host_name = entry.value("host_name", std::string{});
+        rec.password = entry.value("password", std::string{});
+        rec.remember_password =
+            entry.value("remember_password", !rec.password.empty()) &&
+            !rec.password.empty();
+        rec.platform = ParseHostPlatform(entry.value("platform", "unknown"));
+        if (kind == "lan_direct" && entry.contains("lan") &&
+            entry["lan"].is_object()) {
+          const auto& lan_obj = entry["lan"];
+          rec.lan.address = lan_obj.value("address", std::string{});
+          rec.lan.port = lan_obj.value("port", 52888u);
+          rec.lan.fingerprint = lan_obj.value("fingerprint", std::string{});
+          if (!rec.lan.address.empty() && rec.lan.port > 0) {
+            rec.remote_id = Thumbnail::LanRecordId(rec.lan.address, rec.lan.port);
+          }
+        } else if (entry.contains("gateway") && entry["gateway"].is_object()) {
+          const auto& gw = entry["gateway"];
+          rec.gateway.host = gw.value("host", std::string{});
+          rec.gateway.port = gw.value("port", 0);
+          rec.gateway.self_hosted = gw.value("self_hosted", false);
+        }
+        if (rec.remote_id.empty()) continue;
+        if (!thumbnail_->UpsertRecord(rec)) continue;
+        ++imported;
+        const std::string alias = Trim(entry.value("alias", std::string{}));
+        if (!alias.empty()) {
+          settings_.SetRecentConnectionAlias(rec.remote_id, alias);
+          aliases_dirty = true;
+        }
+        if (kind != "lan_direct" && entry.contains("groups") &&
+            entry["groups"].is_array()) {
+          std::vector<std::string> groups;
+          for (const auto& g : entry["groups"]) {
+            if (g.is_string() && !g.get<std::string>().empty())
+              groups.push_back(g.get<std::string>());
+          }
+          if (!groups.empty()) {
+            updated_gallery.SetGroups(rec.remote_id, groups);
+            gallery_dirty = true;
+          }
+        }
+      }
+      if (aliases_dirty) settings_.SaveRecentConnectionAliases();
+      if (gallery_dirty && updated_gallery.Save(ui_->gallery_path)) {
+        ui_->gallery = std::move(updated_gallery);
+        ui_->gallery_synced = {};
+      }
+      reload_recent_connections_ = true;
+      ui_->recent_model_signature.clear();
+      ui_->main->set_connections_io_notice(
+          UiText("Imported " + std::to_string(imported) + " connections"));
+      ui_->connections_io_notice_until = std::chrono::steady_clock::now() + 6s;
+    } catch (const std::exception& error) {
+      LOG_ERROR("Failed to import connections: {}", error.what());
+      ui_->main->set_connections_io_notice(
+          UiText("Import failed: " + std::string(error.what())));
+      ui_->connections_io_notice_until = std::chrono::steady_clock::now() + 6s;
+    }
+  });
+}
+
+void GuiApplication::ConnectFromUi(const std::string& input, int mode) {
   ui_->gallery_auth_id.clear();
   if (input.rfind("lan-", 0) == 0) {
     if (!LanAvailable()) return;
     if (auto existing = FindRemoteSession(input);
         existing && existing->connection_established_) {
-      ShowStreamWindow(existing);
+      if (mode == 1) {
+        OpenFileManager(existing->remote_id_);
+      } else if (mode == 2) {
+        existing->stream_window_open_ = true;
+        auto [view_it, created] =
+            ui_->streams.try_emplace(existing->remote_id_, existing);
+        if (created) {
+          view_it->second.suppress_desktop_show = true;
+          InitializeStreamWindow(view_it->second);
+        }
+        OpenStreamSshTerminal(view_it->second);
+      } else {
+        ShowStreamWindow(existing);
+      }
       return;
     }
     for (const auto& [_, recent] : recent_connections_)
       if (recent.remote_id == input && !recent.lan.address.empty()) {
+        ui_->pending_lan_connect_mode = mode;
         ui_->main->invoke_request_lan_connection(
             UiText(lan::FormatEndpoint(recent.lan.address, recent.lan.port)));
         return;
@@ -5576,23 +8127,151 @@ void GuiApplication::ConnectFromUi(const std::string& input) {
   ui_->main->set_connection_input_error("");
   if (auto existing = FindRemoteSession(remote_id);
       existing && !existing->closing_ && existing->connection_established_) {
-    ShowStreamWindow(existing);
+    if (mode == 1) {
+      OpenFileManager(existing->remote_id_);
+    } else if (mode == 2) {
+      existing->stream_window_open_ = true;
+      auto [view_it, created] =
+          ui_->streams.try_emplace(existing->remote_id_, existing);
+      if (created) {
+        view_it->second.suppress_desktop_show = true;
+        InitializeStreamWindow(view_it->second);
+      }
+      OpenStreamSshTerminal(view_it->second);
+    } else {
+      ShowStreamWindow(existing);
+    }
     return;
   }
 
+  if (mode != 0) {
+    ui_->pending_connect_modes[remote_id] = mode;
+  } else {
+    ui_->pending_connect_modes.erase(remote_id);
+  }
+
+  bool found = false;
   for (const auto& [_, connection] : recent_connections_) {
     if (connection.remote_id == remote_id) {
+      found = true;
+      const bool has_stored_gw =
+          !connection.gateway.host.empty() && connection.gateway.port > 0;
+      if (has_stored_gw) {
+        const std::string official_host = config_center_->GetDefaultServerHost();
+        const int official_port = config_center_->GetDefaultSignalServerPort();
+        const bool active_self_hosted = config_center_->IsSelfHosted();
+        const std::string active_host =
+            active_self_hosted ? config_center_->GetSignalServerHost()
+                               : official_host;
+        const int active_port =
+            active_self_hosted ? config_center_->GetSignalServerPort()
+                               : official_port;
+        const auto saved_gateways = config_center_->GetSavedGateways();
+
+        auto label_for = [&](const std::string& h, int p,
+                             bool sh) -> std::string {
+          if (!sh && h == official_host && p == official_port) return "Official";
+          for (const auto& gw : saved_gateways) {
+            if (gw.host == h && gw.port == p) return gw.name;
+          }
+          return h;
+        };
+
+        bool stored_disabled = false;
+        for (const auto& gw : saved_gateways) {
+          if (gw.host == connection.gateway.host &&
+              gw.port == connection.gateway.port) {
+            stored_disabled = !gw.enabled;
+            break;
+          }
+        }
+
+        std::vector<ui::GatewayChoiceItem> choices;
+        auto add_choice = [&](const std::string& cid, const std::string& label,
+                              const std::string& h, int p, bool sh,
+                              bool is_stored) {
+          for (const auto& existing : choices) {
+            if (std::string(existing.host) == h && existing.port == p) return;
+          }
+          ui::GatewayChoiceItem item{};
+          item.id = UiText(cid);
+          item.label = UiText(label);
+          item.endpoint = UiText(h + ":" + std::to_string(p));
+          item.host = UiText(h);
+          item.port = p;
+          item.self_hosted = sh;
+          item.is_stored = is_stored;
+          choices.push_back(std::move(item));
+        };
+
+        const std::string stored_label = label_for(
+            connection.gateway.host, connection.gateway.port,
+            connection.gateway.self_hosted);
+        if (!stored_disabled) {
+          add_choice("stored", stored_label, connection.gateway.host,
+                     connection.gateway.port, connection.gateway.self_hosted,
+                     true);
+        }
+        // Active gateway next (if different)
+        add_choice("active",
+                   label_for(active_host, active_port, active_self_hosted) +
+                       " (Current)",
+                   active_host, active_port, active_self_hosted, false);
+        // Official gateway
+        add_choice("official", "Official", official_host, official_port, false,
+                   false);
+        // All other enabled saved gateways
+        for (const auto& gw : saved_gateways) {
+          if (!gw.enabled) continue;
+          add_choice(gw.id, gw.name, gw.host, gw.port, true, false);
+        }
+
+        const bool same_as_active =
+            connection.gateway.host == active_host &&
+            connection.gateway.port == active_port;
+        if (!same_as_active || stored_disabled || choices.size() > 1) {
+          using Pending = decltype(ui_->pending_gateway_connect)::value_type;
+          ui_->pending_gateway_connect = Pending{
+              remote_id, connection.password, connection.remember_password,
+              mode};
+          const auto display_name =
+              settings_.RecentConnectionDisplayName(connection);
+          auto model =
+              std::make_shared<slint::VectorModel<ui::GatewayChoiceItem>>(
+                  std::move(choices));
+          ui_->main->set_connect_gateway_target_name(UiText(display_name));
+          ui_->main->set_connect_gateway_target_id(UiText(remote_id));
+          ui_->main->set_connect_gateway_stored_label(UiText(stored_label));
+          ui_->main->set_connect_gateway_stored_endpoint(
+              UiText(connection.gateway.host + ":" +
+                     std::to_string(connection.gateway.port)));
+          ui_->main->set_connect_gateway_stored_disabled(stored_disabled);
+          ui_->main->set_connect_gateway_choices(model);
+          ui_->main->set_connect_gateway_prompt_open(true);
+          return;
+        }
+      }
       ConnectTo(remote_id, connection.password.c_str(),
-                connection.remember_password);
-      return;
+                connection.remember_password, false, false,
+                connection.gateway.host, connection.gateway.port,
+                connection.gateway.self_hosted);
+      break;
     }
   }
-  ConnectTo(remote_id, "", false);
+  if (!found) {
+    ConnectTo(remote_id, "", false);
+  }
+  if (mode == 1) {
+    if (auto props = FindRemoteSession(remote_id)) {
+      props->stream_window_open_ = false;
+    }
+  }
 }
 
 void GuiApplication::ShowStreamWindow(const std::shared_ptr<RemoteSession>& session) {
   session->stream_window_open_ = true;
   if (auto* view = FindStreamView(session->remote_id_)) {
+    view->suppress_desktop_show = false;
     auto& window = view->window->window();
     window.set_minimized(false);
     view->window->show();
@@ -7532,6 +10211,9 @@ void GuiApplication::Cleanup() {
   if (!ui_) {
     SDL_Quit();
     return;
+  }
+  if (ui_->fork_updates_pending.valid()) {
+    ui_->fork_updates_pending.wait();
   }
   ui_->file_dialog_lifetime.reset();
 #if _WIN32

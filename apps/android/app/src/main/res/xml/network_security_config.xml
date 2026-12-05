@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
+    <!-- Public CrossDesk services trust system CAs only to prevent user-CA MitM. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">crossdesk.cn</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+    <!-- Self-hosted gateways may use system CAs or user-installed private CAs. -->
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />

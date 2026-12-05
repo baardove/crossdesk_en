@@ -24,6 +24,7 @@
 
 namespace crossdesk {
 
+struct AiToolResult;
 class UpdateChecker;
 namespace updater { class Controller; }
 
@@ -109,6 +110,30 @@ private:
   void SyncStreamWindows();
   void InitializeStreamWindow(StreamView& view);
   void SyncStreamWindow(StreamView& view);
+  std::string ResolveRemoteHostAddress(const RemoteSession& session) const;
+  void SyncStreamToolsState(StreamView& view);
+  void PrepareStreamToolsSettings(StreamView& view, int tab);
+  void ApplyAiModelList(StreamView& view, std::vector<std::string> models,
+                        const std::string& preferred_model);
+  void FetchStreamAiModels(StreamView& view, bool force_refresh);
+  void SaveStreamToolsSettings(StreamView& view);
+  void OpenStreamSshTerminal(StreamView& view);
+  bool EnsureStreamTerminalStarted(StreamView& view, bool show_window,
+                                   const std::string& user_override = "",
+                                   int port_override = 0,
+                                   std::string* error_out = nullptr);
+  void SyncStreamTerminalWindow(StreamView& view);
+  void StartTerminalAiChatTurn(StreamView& view, const std::string& prompt);
+  void StopTerminalAiChatTurn(StreamView& view);
+  void OpenStreamBrowserBookmark(StreamView& view, int index);
+  void StartAiChatTurn(StreamView& view, const std::string& prompt);
+  void StopAiChatTurn(StreamView& view);
+  AiToolResult ExecuteAiTool(const std::string& remote_id,
+                             const std::string& tool_name,
+                             const std::string& args_json);
+#if defined(__APPLE__)
+  void SyncMacStreamTitlebar(StreamView& view);
+#endif
   void ShowStreamWindow(const std::shared_ptr<RemoteSession>& session);
   void SyncStreamVideoFrame(StreamView& view, std::optional<double> timer_lateness_ms);
   void SyncVideoFrameGapStats();
@@ -135,15 +160,36 @@ private:
   void UpdateLocalization();
   void ResetSettingsUi(bool gallery_window = false);
   bool ValidateSelfHostedSettingsFromUi(bool gallery_window = false);
+  bool ApplyQuickGatewayFromUi(bool gallery_window = false);
+  void SyncGatewaysUi();
+  void SelectGatewayFromUi(const std::string& id);
+  void ToggleGatewayEnabledFromUi(const std::string& id, bool enabled);
+  bool SaveGatewayFromUi(const std::string& edit_id, const std::string& name,
+                         const std::string& host, const std::string& port_text,
+                         bool gallery_window = false);
+  void DeleteGatewayFromUi(const std::string& id);
+  void ConfirmConnectGateway(const std::string& host, int port,
+                             bool self_hosted);
+  void CancelConnectGateway();
+  void StartForkUpdatesFetch();
+  void PollForkUpdates();
+  void SyncForkUpdatesUi();
+  void OpenForkUpdate(const std::string& id);
+  void ReadAllForkUpdates();
+  void LoadForkUpdatesReadIds();
+  void SaveForkUpdatesReadIds();
   bool SaveSettingsFromUi(bool gallery_window = false);
   bool PersistSettingsFromUi(bool gallery_window);
   void ApplySettingsFromConfig(bool reconnect);
+  void ExportConnectionsWithPasswords();
+  void ImportConnectionsWithPasswords();
+  void ProcessPendingConnectModes();
 #if _WIN32 && CROSSDESK_PORTABLE
   void CheckPortableWindowsService();
   void StartPortableWindowsServiceInstall();
   void JoinPortableWindowsServiceInstallThread();
 #endif
-  void ConnectFromUi(const std::string &remote_id);
+  void ConnectFromUi(const std::string &remote_id, int mode = 0);
   void DisconnectSession(const std::string &remote_id);
   void CloseDisconnectedSessions();
   void ResetPointerMotion();

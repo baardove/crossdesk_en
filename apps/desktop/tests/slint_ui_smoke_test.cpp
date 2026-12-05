@@ -737,6 +737,9 @@ bool VerifyWorkbenchActions() {
   window->on_connect_requested([&](slint::SharedString id) {
     if (id == "987 654 321") ++connections;
   });
+  window->on_connect_requested_mode([&](slint::SharedString id, int) {
+    if (id == "987 654 321") ++connections;
+  });
   click(width / 2 - 48, 150);
   click(width / 2 - 118, 216);
   click(width / 2 - 80, 216);
@@ -771,8 +774,13 @@ bool VerifyWorkbenchActions() {
   if (window->get_settings_tab() != 0) return false;
   window->set_gallery_settings_error("");
   window->set_settings_open(false);
-  // DeskHub follows the ID/IP mode switch when direct IP connections are enabled.
-  click(window->get_ip_direct_enabled() ? 204 : 60, 20);
+  // Gateway button sits before DeskHub on the top bar and opens its popup.
+  const float gateway_x = window->get_ip_direct_enabled() ? 196 : 60;
+  click(gateway_x, 20);
+  if (!window->get_gateway_popup_open()) return false;
+  window->set_gateway_popup_open(false);
+  // DeskHub follows the Gateway button on the top bar.
+  click(window->get_ip_direct_enabled() ? 296 : 160, 20);
   if (!gallery_opened) return false;
   crossdesk::ui::RecentConnection device{};
   device.remote_id = "987654321";
@@ -783,6 +791,9 @@ bool VerifyWorkbenchActions() {
           std::vector{device}));
   bool recent_connected = false;
   window->on_recent_connect([&](slint::SharedString id) {
+    recent_connected = id == "987654321";
+  });
+  window->on_recent_connect_mode([&](slint::SharedString id, int) {
     recent_connected = id == "987654321";
   });
   click(100, 344);

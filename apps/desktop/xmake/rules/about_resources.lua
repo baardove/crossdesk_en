@@ -38,8 +38,21 @@ rule("crossdesk.about_resources")
             miniaudio = {"miniaudio", "https://github.com/mackron/miniaudio/tree/"},
             aom = {"libaom", "https://aomedia.googlesource.com/aom/+/v"}
         }
+        import("core.cache.memcache")
+        local branch_cache = memcache.cache("crossdesk.branch_version")
+        local app_version = branch_cache:get("full_version")
+        if not app_version or app_version == "" then
+            app_version = config.get("CROSSDESK_VERSION") or "0.0.0"
+            local branch_file = path.join(root, "BRANCH_VERSION")
+            if os.isfile(branch_file) then
+                local suffix = (io.readfile(branch_file) or ""):trim()
+                if suffix ~= "" and not app_version:endswith(suffix) then
+                    app_version = app_version .. suffix
+                end
+            end
+        end
         local components = {{
-            id = "crossdesk", name = "CrossDesk", version = config.get("CROSSDESK_VERSION") or "0.0.0",
+            id = "crossdesk", name = "CrossDesk", version = app_version,
             license = "GPL-3.0-only", sourceURL = source,
             documents = {{title = "GNU GPL v3", text = read("LICENSE")}}
         }, {

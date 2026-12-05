@@ -10,10 +10,30 @@
 #include <nlohmann/json_fwd.hpp>
 #include <app_version.h>
 
+#include <optional>
+#include <string>
+#include <vector>
+
 namespace crossdesk {
 
+struct ForkUpdateMessage {
+  std::string id;
+  std::string version;
+  std::string title;
+  std::string date;
+  std::string body;
+};
+
 std::optional<VersionInfo> ParseVersionInfo(const nlohmann::json& json);
+std::optional<VersionInfo> ParseGitHubReleaseInfo(
+    const nlohmann::json& release, const std::string& platform = "");
+std::optional<VersionInfo> ParseGitHubReleaseList(
+    const nlohmann::json& releases, const std::string& platform = "");
 std::optional<VersionInfo> CheckUpdate();
+
+std::optional<std::vector<ForkUpdateMessage>> ParseForkUpdates(
+    const nlohmann::json& json);
+std::optional<std::vector<ForkUpdateMessage>> FetchForkUpdates();
 
 }  // namespace crossdesk
 

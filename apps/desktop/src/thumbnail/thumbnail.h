@@ -26,6 +26,11 @@ class Thumbnail {
     unsigned port = 52888;
     std::string fingerprint;
   };
+  struct GatewayTarget {
+    std::string host;
+    int port = 0;
+    bool self_hosted = false;
+  };
   static std::string Digest(const std::string& value);
   static std::string LanRecordId(const std::string& address, unsigned port);
   uint64_t RecordGeneration(const std::string& id);
@@ -37,6 +42,7 @@ class Thumbnail {
     std::string password;
     bool remember_password = false;
     LanTarget lan;
+    GatewayTarget gateway;
     HostPlatform platform = HostPlatform::Unknown;
   };
 
@@ -54,7 +60,8 @@ class Thumbnail {
                       const std::string& remote_id,
                       const std::string& host_name, const std::string& password,
                       HostPlatform platform = HostPlatform::Unknown,
-                      const LanTarget* lan = nullptr, uint64_t generation = 0);
+                      const LanTarget* lan = nullptr, uint64_t generation = 0,
+                      const GatewayTarget* gateway = nullptr);
 
   int LoadThumbnail(
       std::vector<std::pair<std::string, Thumbnail::RecentConnection>>&
@@ -62,6 +69,8 @@ class Thumbnail {
 
   // An existing destination wins when importing a legacy record or retrying.
   bool ImportRecord(const RecentConnection& record, std::filesystem::file_time_type modified);
+  // Upserts an imported connection record (overwriting existing metadata/credentials).
+  bool UpsertRecord(const RecentConnection& record);
 
   // Crop from the saved master and downsample for a physical-pixel viewport.
   // Low-resolution legacy images are never enlarged in the cache.

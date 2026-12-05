@@ -17,6 +17,7 @@
 #include <optional>
 #include <utility>
 #include <string>
+#include <vector>
 
 
 namespace crossdesk {
@@ -26,7 +27,8 @@ class ConfigCenter {
   enum class LANGUAGE {
     CHINESE = 0, ENGLISH = 1, RUSSIAN = 2, TRADITIONAL_CHINESE = 3,
     JAPANESE = 4, KOREAN = 5, GERMAN = 6, FRENCH = 7, SPANISH = 8,
-    BRAZILIAN_PORTUGUESE = 9, TURKISH = 10, HEBREW = 11, SYSTEM = 12
+    BRAZILIAN_PORTUGUESE = 9, TURKISH = 10, HEBREW = 11, NORWEGIAN = 12,
+    SYSTEM = 13
   };
   // config.ini and numeric console commands reserve 10 for "follow system".
   static constexpr int kSystemLanguageSetting = 10;
@@ -51,6 +53,38 @@ class ConfigCenter {
     bool operator==(const StreamWindowSize& other) const {
       return width == other.width && height == other.height;
     }
+  };
+
+  struct BrowserBookmark {
+    std::string id;
+    std::string name;
+    std::string scheme = "http";
+    std::string host;
+    int port = 0;
+    std::string path = "/";
+  };
+
+  struct DeviceHostOverride {
+    std::string host;
+    std::string ssh_user;
+    int ssh_port = 0;
+  };
+
+  struct AiLlmConfig {
+    std::string provider = "openai";  // openai, claude, gemini, grok
+    std::string model = "gpt-5.4";
+    std::string base_url;
+    bool allow_control = true;
+    bool show_tool_windows = true;
+    std::map<std::string, std::string> api_keys;
+  };
+
+  struct SavedGateway {
+    std::string id;
+    std::string name;
+    std::string host;
+    int port = 9099;
+    bool enabled = true;
   };
 
   // write config
@@ -87,6 +121,17 @@ class ConfigCenter {
   int SetPortableServicePromptSuppressed(bool suppressed);
   int SetLastPresentedRelease(const std::string& version);
   int SetFileTransferSavePath(const std::string& path);
+  int SetDefaultTerminal(const std::string& terminal_id);
+  int SetCustomTerminalCommand(const std::string& command);
+  int SetDefaultBrowser(const std::string& browser_id);
+  int SetCustomBrowserCommand(const std::string& command);
+  int SetSshDefaults(const std::string& user, int port);
+  int SetBrowserBookmarks(const std::vector<BrowserBookmark>& bookmarks);
+  int SetDeviceHostOverride(const std::string& device,
+                            const DeviceHostOverride& host_override);
+  int SetAiLlmConfig(const AiLlmConfig& config);
+  int SetSavedGateways(const std::vector<SavedGateway>& gateways);
+  int SetActiveGatewayId(const std::string& id);
 
   // read config
 
@@ -125,6 +170,17 @@ class ConfigCenter {
   bool IsPortableServicePromptSuppressed() const;
   std::string GetLastPresentedRelease() const;
   std::string GetFileTransferSavePath() const;
+  std::string GetDefaultTerminal() const;
+  std::string GetCustomTerminalCommand() const;
+  std::string GetDefaultBrowser() const;
+  std::string GetCustomBrowserCommand() const;
+  std::string GetSshDefaultUser() const;
+  int GetSshDefaultPort() const;
+  std::vector<BrowserBookmark> GetBrowserBookmarks() const;
+  DeviceHostOverride GetDeviceHostOverride(const std::string& device) const;
+  AiLlmConfig GetAiLlmConfig() const;
+  std::vector<SavedGateway> GetSavedGateways() const;
+  std::string GetActiveGatewayId() const;
 
   int Load();
   int Save();
@@ -141,7 +197,7 @@ class ConfigCenter {
   std::unique_ptr<IniStorage> ini_;
   const char* section_ = "Settings";
 
-  LANGUAGE language_ = LANGUAGE::SYSTEM;
+  LANGUAGE language_ = LANGUAGE::ENGLISH;
   CONNECTION_MODE connection_mode_ = CONNECTION_MODE::DEVICE_ID;
   bool enable_ip_direct_ = true;
   std::atomic<bool> desktop_realtime_rate_control_{true};
@@ -176,6 +232,17 @@ class ConfigCenter {
   bool portable_service_prompt_suppressed_ = false;
   std::string last_presented_release_;
   std::string file_transfer_save_path_ = "";
+  std::string default_terminal_ = "auto";
+  std::string custom_terminal_command_;
+  std::string default_browser_ = "system";
+  std::string custom_browser_command_;
+  std::string ssh_default_user_;
+  int ssh_default_port_ = 22;
+  std::vector<BrowserBookmark> browser_bookmarks_;
+  std::map<std::string, DeviceHostOverride> device_host_overrides_;
+  AiLlmConfig ai_llm_config_;
+  std::vector<SavedGateway> saved_gateways_;
+  std::string active_gateway_id_;
 };
 }  // namespace crossdesk
 #endif

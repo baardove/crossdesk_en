@@ -21,7 +21,8 @@
 namespace crossdesk {
 namespace localization {
 
-inline constexpr int kSystemLanguage = 12;
+inline constexpr int kSystemLanguage = 13;
+inline constexpr int kNorwegianLanguage = 12;
 inline constexpr int kHebrewLanguage = 11;
 inline constexpr int kEnglishLanguage = 1;
 
@@ -41,11 +42,12 @@ inline int MatchLanguage(std::string tag) {
                    parts.find("-hk-") != std::string::npos ||
                    parts.find("-mo-") != std::string::npos ? 3 : 0;
   }
-  const char* codes[] = {"zh", "en", "ru", "zh", "ja", "ko", "de", "fr", "es", "pt", "tr", "he"};
+  const char* codes[] = {"zh", "en", "ru", "zh", "ja", "ko", "de", "fr", "es", "pt", "tr", "he", "nb"};
   for (int i = 1; i < kSystemLanguage; ++i)
     if (i != 3 && base == codes[i]) return i;
   // iw הוא קוד ה-ISO הישן לעברית, ש-Java ו-glibc ישנים עדיין מחזירים.
   if (base == "iw") return kHebrewLanguage;
+  if (base == "no" || base == "nn") return kNorwegianLanguage;
   if (base == "c" || base == "posix") return kEnglishLanguage;
   return -1;
 }

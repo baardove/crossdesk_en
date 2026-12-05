@@ -110,7 +110,9 @@ void GuiRuntime::HandlePendingRejoins() {
     // cache (for example, a newly added DeskHub device). A failed presence
     // probe has no auth callback and would leave the prompt validating forever.
     ConnectTo(props->remote_id_, props->remote_password_,
-              props->remember_password_, true, props->wall_managed_.load());
+              props->remember_password_, true, props->wall_managed_.load(),
+              props->gateway_host_, props->gateway_port_,
+              props->gateway_self_hosted_);
   }
 }
 
@@ -434,11 +436,16 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
           const auto record_id = direct
                                      ? Thumbnail::LanRecordId(target.address, target.port)
                                      : props->remote_id_;
+          const Thumbnail::GatewayTarget gw{props->gateway_host_,
+                                            props->gateway_port_,
+                                            props->gateway_self_hosted_};
+          const bool has_gw = !direct && !gw.host.empty() && gw.port > 0;
           if (thumbnail->SaveToThumbnail(
                   nv12, video_width, video_height, record_id,
                   props->remote_host_name_,
                   props->remember_password_ ? props->remote_password_ : "",
-                  platform, direct ? &target : nullptr, props->history_generation_) != 0) {
+                  platform, direct ? &target : nullptr, props->history_generation_,
+                  has_gw ? &gw : nullptr) != 0) {
             LOG_ERROR("Failed to save recent connection");
           }
         }
@@ -580,7 +587,8 @@ void GuiRuntime::HandleSessionCleanup() {
   }
   for (const auto& [id, request] : reconnects) {
     ConnectTo(id, request.password.c_str(), request.remember_password, false,
-              request.background);
+              request.background, request.gateway_host, request.gateway_port,
+              request.gateway_self_hosted);
   }
 }
 
@@ -663,7 +671,22 @@ std::shared_ptr<GuiRuntime::RemoteSession> GuiRuntime::FindRemoteSession(
 
 int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
                           bool remember_password, bool bypass_presence_check,
-                          bool background) {
+                          bool background, const std::string& gateway_host,
+                          int gateway_port, bool gateway_self_hosted) {
+  const bool explicit_gw = !gateway_host.empty() && gateway_port > 0;
+  const std::string active_gw_host =
+      config_center_->IsSelfHosted() ? config_center_->GetSignalServerHost()
+                                     : config_center_->GetDefaultServerHost();
+  const int active_gw_port =
+      config_center_->IsSelfHosted()
+          ? config_center_->GetSignalServerPort()
+          : config_center_->GetDefaultSignalServerPort();
+  const bool different_gw =
+      explicit_gw &&
+      (gateway_host != active_gw_host || gateway_port != active_gw_port);
+  if (different_gw) {
+    bypass_presence_check = true;
+  }
   // Do not recreate a failed peer or send another probe during a server cooldown.
   if (const auto current = FindRemoteSession(remote_id);
       current && current->connection_auth_.Get().retry_after > 0) {
@@ -674,7 +697,9 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
   }
   if (session_cleanup_tasks_.count(remote_id)) {
     pending_reconnects_[remote_id] = {password ? password : "",
-                                      remember_password, background};
+                                      remember_password, background,
+                                      gateway_host, gateway_port,
+                                      gateway_self_hosted};
     LOG_INFO("Reconnect queued until previous peer is destroyed");
     return 0;
   }
@@ -685,7 +710,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     int ret = RequestSingleDevicePresence(remote_id, password,
                                           remember_password);
     if (ret != 0 && DetachedHostFrontend()) {
-      return ConnectTo(remote_id, password, remember_password, true);
+      return ConnectTo(remote_id, password, remember_password, true, false,
+                       gateway_host, gateway_port, gateway_self_hosted);
     }
     if (ret != 0) {
       offline_warning_text_ =
@@ -700,7 +726,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
 
   // A DeskHub request may bypass presence checks while a server switch is
   // draining the old peer. Its connection template still points at that server.
-  if (!peer_) return -1;
+  if (!peer_ && !explicit_gw) return -1;
   LOG_INFO("Connecting to remote device");
   LOG_DEBUG("Connect to [{}]", remote_id);
   if (!background) connection_dialog_target_ = remote_id;
@@ -732,7 +758,10 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         pending_reconnects_[remote_id] = {
             keep_stored_password ? std::string(stale->remote_password_)
                                  : std::string(password),
-            remember_password, background};
+            remember_password, background,
+            explicit_gw ? gateway_host : stale->gateway_host_,
+            explicit_gw ? gateway_port : stale->gateway_port_,
+            explicit_gw ? gateway_self_hosted : stale->gateway_self_hosted_};
         CloseRemoteSession(stale);
         LOG_INFO("Reconnecting after terminal peer status {}",
                  static_cast<int>(status));
@@ -754,15 +783,31 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->history_generation_ = thumbnail_->RecordGeneration(remote_id);
         props->local_id_ = "C-" + std::string(client_id_);
         props->remote_id_ = remote_id;
-        props->device_preference_key_ = nlohmann::json::array({"signal",
-            config_center_->GetSignalServerHost(), config_center_->GetSignalServerPort(),
-            remote_id}).dump();
+        const std::string effective_gw_host =
+            explicit_gw ? gateway_host : active_gw_host;
+        const int effective_gw_port =
+            explicit_gw ? gateway_port : active_gw_port;
+        const bool effective_gw_self_hosted =
+            explicit_gw ? gateway_self_hosted : config_center_->IsSelfHosted();
+        props->gateway_host_ = effective_gw_host;
+        props->gateway_port_ = effective_gw_port;
+        props->gateway_self_hosted_ = effective_gw_self_hosted;
+        props->device_preference_key_ = nlohmann::json::array(
+            {"signal", effective_gw_host, effective_gw_port, remote_id}).dump();
         props->wall_managed_ = background;
         props->stream_window_open_ = !background;
         props->control_mouse_ = !background;
         props->enable_mouse_control_ = !background;
         props->audio_capture_button_pressed_ = !background;
         memcpy(&props->params_, &params_, sizeof(MiniRtcParams));
+        if (explicit_gw) {
+          strncpy(props->params_.signal_server_ip, effective_gw_host.c_str(),
+                  sizeof(props->params_.signal_server_ip) - 1);
+          props->params_.signal_server_ip[sizeof(props->params_.signal_server_ip) - 1] = '\0';
+          props->params_.signal_server_port = effective_gw_port;
+          LOG_INFO("Connecting to [{}] via stored gateway {}:{}", remote_id,
+                   effective_gw_host, effective_gw_port);
+        }
         props->params_.user_id = props->local_id_.c_str();
         props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
         props->params_.user_data = props->peer_events_.get();

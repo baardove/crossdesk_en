@@ -490,7 +490,7 @@ export component FileBrowserWindow inherits Window {
     min-width: 760px; min-height: 500px;
     background: WorkbenchStyle.canvas;
     default-font-size: ImGuiFontStyle.base;
-    in property <bool> chinese: true;
+    in property <bool> chinese: false;
     in property <string> send-local-text: root.chinese ? "发送到本机" : "Send to local";
     in property <string> send-remote-text: root.chinese ? "发送到远端" : "Send to remote";
     in property <string> clear-completed-text: root.chinese ? "清除已完成" : "Clear completed";

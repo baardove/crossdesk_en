@@ -21,12 +21,11 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
-#if defined(__linux__) && !defined(__OHOS__)
-#include <sys/stat.h>
-#endif
 
+#include "private_file.h"
 #include "localization.h"
 #include "features/gallery/gallery_workspace.h"
 #include "signal_server_settings.h"
@@ -37,7 +36,7 @@
 namespace crossdesk {
 namespace {
 
-#if defined(__linux__) && !defined(__OHOS__)
+#if !defined(_WIN32) && !defined(__OHOS__)
 constexpr const char *kCredentialCacheNames[] = {
     "secure_cache_v3.enc", "secure_cache_v2.enc", "secure_cache.enc"};
 
@@ -69,6 +68,7 @@ bool RestrictCachePermissions(const std::filesystem::path &path,
   return error == 0;
 }
 
+#if defined(__linux__) && !defined(__OHOS__)
 [[noreturn]] void CacheReadError(const std::filesystem::path &path, int error) {
   const std::system_error failure(
       error, std::generic_category(),
@@ -120,6 +120,7 @@ bool HasExistingCredentialCache(const std::filesystem::path &directory) {
   }
   return false;
 }
+#endif
 #endif
 
 template <size_t Size>
@@ -191,12 +192,25 @@ bool WriteFileAtomically(const std::filesystem::path &target,
     if (ec) {
       return false;
     }
-#if defined(__linux__) && !defined(__OHOS__)
+#if !defined(_WIN32) && !defined(__OHOS__)
     if (!RestrictCachePermissions(parent, true)) return false;
 #endif
   }
 
-#if defined(__linux__) && !defined(__OHOS__)
+#if defined(_WIN32)
+  try {
+    if (!parent.empty()) {
+      private_file::EnsureDirectory(parent, true);
+    }
+    private_file::Write(
+        target, std::string(static_cast<const char *>(data), size));
+    return true;
+  } catch (const std::exception &error) {
+    LOG_WARN("Cannot securely write credential cache {}: {}",
+             target.string(), error.what());
+    return false;
+  }
+#elif !defined(__OHOS__)
   // Never adopt another user's file or replace a link while saving credentials.
   struct stat previous {};
   if (lstat(target.c_str(), &previous) == 0) {
@@ -204,12 +218,8 @@ bool WriteFileAtomically(const std::filesystem::path &target,
   } else if (errno != ENOENT) {
     return false;
   }
-#endif
 
   const std::filesystem::path temporary = TemporaryPathFor(target);
-#if defined(_WIN32)
-  FILE *file = _wfopen(temporary.c_str(), L"wb");
-#elif defined(__linux__) && !defined(__OHOS__)
   // Set permissions before writing any secret, including under umask(0000).
   // Exclusive creation also prevents following/reusing a pre-existing temp file.
   const int fd = open(temporary.c_str(),
@@ -226,13 +236,6 @@ bool WriteFileAtomically(const std::filesystem::path &target,
     std::filesystem::remove(temporary, ec);
     return false;
   }
-#else
-  FILE *file = std::fopen(temporary.c_str(), "wb");
-#endif
-  if (!file) {
-    return false;
-  }
-
   const bool written = std::fwrite(data, 1, size, file) == size;
   const bool flushed = written && FlushFileToDisk(file);
   const bool closed = std::fclose(file) == 0;
@@ -242,6 +245,22 @@ bool WriteFileAtomically(const std::filesystem::path &target,
     return false;
   }
   return true;
+#else
+  const std::filesystem::path temporary = TemporaryPathFor(target);
+  FILE *file = std::fopen(temporary.c_str(), "wb");
+  if (!file) {
+    return false;
+  }
+  const bool written = std::fwrite(data, 1, size, file) == size;
+  const bool flushed = written && FlushFileToDisk(file);
+  const bool closed = std::fclose(file) == 0;
+  if (!written || !flushed || !closed ||
+      !ReplaceFileAtomically(temporary, target)) {
+    std::filesystem::remove(temporary, ec);
+    return false;
+  }
+  return true;
+#endif
 }
 
 } // namespace
@@ -374,13 +393,40 @@ std::string SettingsManager::ActiveIdentity() const {
 int SettingsManager::Load() {
   std::unique_lock<std::mutex> lock(cache_mutex_);
 
-#if defined(__linux__) && !defined(__OHOS__)
+#if !defined(_WIN32) && !defined(__OHOS__)
   // Migrate all generations in place, even when only v3 is used. A chmod
   // failure must not turn a readable identity into a missing/invalid cache.
   RestrictCachePermissions(owner_.cache_path_, true);
   for (const char *name : kCredentialCacheNames)
     RestrictCachePermissions(std::filesystem::path(owner_.cache_path_) / name);
 #endif
+
+  auto sync_config_settings = [this] {
+    owner_.language_button_value_ =
+        static_cast<int>(owner_.config_center_->GetLanguage());
+    owner_.video_encode_format_button_value_ =
+        static_cast<int>(owner_.config_center_->GetVideoEncodeFormat());
+    owner_.enable_self_hosted_ = owner_.config_center_->IsSelfHosted();
+    owner_.enable_autostart_ = owner_.config_center_->IsEnableAutostart();
+    owner_.enable_daemon_ = owner_.config_center_->IsEnableDaemon();
+#if _WIN32 && CROSSDESK_PORTABLE
+    owner_.portable_service_prompt_suppressed_ =
+        owner_.config_center_->IsPortableServicePromptSuppressed();
+    owner_.portable_service_do_not_remind_ =
+        owner_.portable_service_prompt_suppressed_;
+#endif
+
+    const std::string saved_path =
+        owner_.config_center_->GetFileTransferSavePath();
+    CopyString(owner_.file_transfer_save_path_buf_, saved_path.c_str());
+    owner_.file_transfer_save_path_last_ = saved_path;
+
+    owner_.language_button_value_last_ = owner_.language_button_value_;
+    owner_.video_encode_format_button_value_last_ =
+        owner_.video_encode_format_button_value_;
+    owner_.enable_self_hosted_last_ = owner_.enable_self_hosted_;
+    owner_.enable_autostart_last_ = owner_.enable_autostart_;
+  };
 
   const bool loaded_v3 = ReadV3Locked();
   if (loaded_v3 || ReadV2Locked()) {
@@ -421,6 +467,7 @@ int SettingsManager::Load() {
           std::make_shared<Thumbnail>(owner_.cache_path_ + "/thumbnails/");
       legacy_history_->GetKeyAndIv(owner_.aes128_key_, owner_.aes128_iv_);
 
+      sync_config_settings();
       Save();
       return -1;
     }
@@ -457,29 +504,7 @@ int SettingsManager::Load() {
       std::make_shared<Thumbnail>(owner_.cache_path_ + "/thumbnails/",
                                   owner_.aes128_key_, owner_.aes128_iv_);
 
-  owner_.language_button_value_ = static_cast<int>(owner_.config_center_->GetLanguage());
-  owner_.video_encode_format_button_value_ =
-      static_cast<int>(owner_.config_center_->GetVideoEncodeFormat());
-  owner_.enable_self_hosted_ = owner_.config_center_->IsSelfHosted();
-  owner_.enable_autostart_ = owner_.config_center_->IsEnableAutostart();
-  owner_.enable_daemon_ = owner_.config_center_->IsEnableDaemon();
-#if _WIN32 && CROSSDESK_PORTABLE
-  owner_.portable_service_prompt_suppressed_ =
-      owner_.config_center_->IsPortableServicePromptSuppressed();
-  owner_.portable_service_do_not_remind_ =
-      owner_.portable_service_prompt_suppressed_;
-#endif
-
-  const std::string saved_path =
-      owner_.config_center_->GetFileTransferSavePath();
-  CopyString(owner_.file_transfer_save_path_buf_, saved_path.c_str());
-  owner_.file_transfer_save_path_last_ = saved_path;
-
-  owner_.language_button_value_last_ = owner_.language_button_value_;
-  owner_.video_encode_format_button_value_last_ =
-      owner_.video_encode_format_button_value_;
-  owner_.enable_self_hosted_last_ = owner_.enable_self_hosted_;
-  owner_.enable_autostart_last_ = owner_.enable_autostart_;
+  sync_config_settings();
 
   LOG_INFO("Load settings from cache file");
   return 0;

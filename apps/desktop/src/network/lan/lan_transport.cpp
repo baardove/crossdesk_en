@@ -395,7 +395,7 @@ struct Transport::Impl {
             // it does not authenticate this certificate's device identity.
             const bool valid = X509_STORE_CTX_get_error_depth(store) == 0 &&
                                VerifyLanCertificate(certificate);
-            if (valid && c->state->logical) {
+            if (valid) {
               c->peer_fingerprint = CertificateFingerprint(certificate);
               if (c->peer_fingerprint.empty()) {
                 c->state->error = "FingerprintMissing";
@@ -935,7 +935,7 @@ Transport::ChannelPtr Transport::Connect(const DialEndpoint& target,
     if (target.kind == DialEndpoint::DnsName)
       impl_->Resolve(c, target, expected_key);
     else
-      impl_->OpenClient(c, target.host, target.port, {});
+      impl_->OpenClient(c, target.host, target.port, expected_key);
   });
   return c;
 }

@@ -14,9 +14,10 @@ export function languageIndex(tag: string): number {
     if (parts.includes('-hans-')) return 0;
     return ['-hant-', '-tw-', '-hk-', '-mo-'].some((part: string) => parts.includes(part)) ? 3 : 0;
   }
-  const codes = ['zh', 'en', 'ru', 'zh-hant', 'ja', 'ko', 'de', 'fr', 'es', 'pt', 'tr', 'he'];
+  const codes = ['zh', 'en', 'ru', 'zh-hant', 'ja', 'ko', 'de', 'fr', 'es', 'pt', 'tr', 'he', 'nb'];
   // iw הוא הקוד הישן לעברית.
-  const index = codes.indexOf(base === 'iw' ? 'he' : base);
+  const normalized = base === 'iw' ? 'he' : (base === 'no' || base === 'nn') ? 'nb' : base;
+  const index = codes.indexOf(normalized);
   return index < 0 ? 1 : index;
 }
 

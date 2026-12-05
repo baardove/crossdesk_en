@@ -10,6 +10,12 @@ function setup_options_and_dependencies(enable_dependencies)
         set_description("Set CROSSDESK_VERSION for build")
     option_end()
 
+    option("CROSSDESK_AUTO_INCREMENT_BRANCH")
+        set_default(true)
+        set_showmenu(true)
+        set_description("Auto-increment minor version in BRANCH_VERSION on desktop builds")
+    option_end()
+
     option("USE_CUDA")
         set_default(false)
         set_showmenu(true)

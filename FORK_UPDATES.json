@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "repository": "baardove/crossdesk_en",
+  "updates": [
+    {
+      "id": "fork-1.7.7-bom-0.4",
+      "version": "1.7.7-BOM-branch-0.4",
+      "title": "1.7.7-BOM-branch-0.4: Multi-Gateway Manager, Fork Updater & Messages Tabs",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Fork Update Checker: Checks GitHub Releases on baardove/crossdesk_en instead of upstream version.crossdesk.cn, with full support for -BOM-branch-X.Y version ordering and platform installer asset links.\n- Multi-Gateway Top-Bar Popup: Added a Gateway button before DeskHub on the top bar with a compact popup to save multiple custom gateways, enable or disable them at will, edit/delete entries, and switch active gateways.\n- Per-Connection Gateway Selection: Stores the gateway used with each connection across gateways and prompts whether to reuse the same gateway (or pick another enabled gateway) when connecting.\n- Messages Tabs: Added Original and English Fork tabs in Messages, pulling fork updates directly from GitHub.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.7-bom-0.3",
+      "version": "1.7.7-BOM-branch-0.3",
+      "title": "1.7.7-BOM-branch-0.3: Per-Connection Gateway Storage, Host Tools & AI Assistant",
+      "date": "2026-11-30",
+      "body": "Highlights in 1.7.7-BOM-branch-0.3:\n\n- Added per-connection gateway metadata in recent connection records and multi-gateway session support.\n- Added built-in Host Tools (SSH terminal session, browser bookmarks, device host overrides) and AI Assistant panel in stream windows.\n- Added macOS stream titlebar toolbar integration and connection export/import with AES-GCM encrypted password records.\n- Upgraded MCP viewer and terminal integration.\n\nRepository: https://github.com/baardove/crossdesk_en"
+    },
+    {
+      "id": "fork-1.7.7-bom-0.2",
+      "version": "1.7.7-BOM-branch-0.2",
+      "title": "1.7.7-BOM-branch-0.2: Norwegian Localization & Branch Versioning",
+      "date": "2026-11-30",
+      "body": "Highlights in 1.7.7-BOM-branch-0.2:\n\n- Added Norwegian Bokmal (nb) localization across desktop, Android, iOS, HarmonyOS, and MCP UI.\n- Added auto-incrementing BRANCH_VERSION build rule (-BOM-branch-X.Y) integrated into About, packaging scripts, and version.py.\n- Added macOS Metal video renderer improvements.\n\nRepository: https://github.com/baardove/crossdesk_en"
+    },
+    {
+      "id": "fork-1.7.7-bom-0.1",
+      "version": "1.7.7-BOM-branch-0.1",
+      "title": "1.7.7-BOM-branch-0.1: Initial English Fork Build",
+      "date": "2026-11-30",
+      "body": "Initial macOS arm64 fork build based on CrossDesk 1.7.7.\n\n- Set up the baardove/crossdesk_en fork with English default experience and local macOS PKG packaging.\n- Established the -BOM-branch release line for custom self-hosted gateway and workflow enhancements.\n\nRepository: https://github.com/baardove/crossdesk_en"
+    }
+  ]
+}

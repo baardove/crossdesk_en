@@ -32,6 +32,7 @@ void GuiRuntime::InitializeLan() {
     LOG_INFO("LAN dial {}", line);
   };
   hooks.error = [this](const std::string& error) {
+    LOG_WARN("LAN session error: {}", error);
     if (!lan_stopping_ && !stopping_) lan_error_ = error;
   };
   hooks.prepare = [this](const std::shared_ptr<lan::Session>& session) {
@@ -94,7 +95,7 @@ void GuiRuntime::InitializeLan() {
       it->second->peer_ = session->peer;
   };
   hooks.connected = [this](const std::shared_ptr<lan::Session>& session) {
-    if (!session->incoming && lan::IsDnsName(session->target.address)) {
+    if (!session->incoming) {
       if (auto props = FindRemoteSession(session->key);
           props && props->history_store_) {
         const auto id = Thumbnail::LanRecordId(session->target.address,

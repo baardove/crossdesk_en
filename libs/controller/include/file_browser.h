@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -44,6 +45,7 @@ class FileBrowser {
   void Disconnect(const std::string& peer);
   uint64_t Generation(const std::string& peer);
   std::vector<Event> TakeEvents(const std::string& peer);
+  std::optional<Event> TakeEvent(const std::string& peer, uint32_t id);
   void Stop();
   static Json Directory(const std::string& path, const std::function<bool()>& cancelled = {});
 

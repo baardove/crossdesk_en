@@ -131,7 +131,11 @@ final class RecentConnections {
             item.put("credentialRef", newRef).put("spki", pin);
         } else {
             item.remove("credentialRef");
-            item.remove("spki");
+            if (id.contains(":") && pin.matches("[0-9a-f]{64}")) {
+                item.put("spki", pin);
+            } else {
+                item.remove("spki");
+            }
         }
         if (!name.isEmpty() && !name.equals(id)) item.put("name", name);
         item.put("platform", platform).put("remember", remember);

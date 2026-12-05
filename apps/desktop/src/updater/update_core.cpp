@@ -18,6 +18,9 @@
 #ifndef CROSSDESK_VERSION
 #define CROSSDESK_VERSION "0.0.0"
 #endif
+#if __has_include("branch_version_generated.h")
+#include "branch_version_generated.h"
+#endif
 
 namespace crossdesk::updater {
 namespace {

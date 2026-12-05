@@ -1,5 +1,5 @@
 export global GalleryStrings {
-    in-out property <int> language: 0;
+    in-out property <int> language: 1;
     in-out property <[string]> texts;
     in-out property <string> retry-prefix;
     in-out property <string> retry-suffix;
@@ -21,6 +21,7 @@ export global GalleryStrings {
         if self.language == 9 { return count + (count == 1 ? " dispositivo" : " dispositivos"); }
         if self.language == 10 { return count + " cihaz"; }
         if self.language == 11 { return count == 1 ? "מכשיר אחד" : count + " מכשירים"; }
+        if self.language == 12 { return count + (count == 1 ? " enhet" : " enheter"); }
         if self.language == 2 {
             let last-two = mod(count, 100);
             let last = mod(count, 10);

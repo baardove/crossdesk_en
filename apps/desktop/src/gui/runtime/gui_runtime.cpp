@@ -444,10 +444,62 @@ void GuiRuntime::ReloadRecentConnections() {
   }
   reload_recent_connections_ = false;
 
+  const bool active_self_hosted = config_center_->IsSelfHosted();
+  const std::string active_gw_host =
+      active_self_hosted ? config_center_->GetSignalServerHost()
+                         : config_center_->GetDefaultServerHost();
+  const int active_gw_port =
+      active_self_hosted ? config_center_->GetSignalServerPort()
+                         : config_center_->GetDefaultSignalServerPort();
+
+  std::unordered_set<std::string> seen_ids;
+  for (auto &conn : recent_connections_) {
+    seen_ids.insert(conn.second.remote_id);
+    if (conn.second.lan.address.empty() && conn.second.gateway.host.empty() &&
+        !active_gw_host.empty() && active_gw_port > 0) {
+      conn.second.gateway.host = active_gw_host;
+      conn.second.gateway.port = active_gw_port;
+      conn.second.gateway.self_hosted = active_self_hosted;
+    }
+  }
+
+  // Merge saved cloud connections from other gateway history directories so
+  // switching gateways keeps connections visible with their stored gateway.
+  std::error_code ec;
+  const auto active_dir = settings_.HistoryDirectory();
+  const auto servers_root = std::filesystem::path(cache_path_) / "recent_servers";
+  if (std::filesystem::exists(servers_root, ec)) {
+    for (const auto &entry :
+         std::filesystem::directory_iterator(servers_root, ec)) {
+      if (ec || !entry.is_directory()) continue;
+      if (entry.path() == active_dir) continue;
+      const auto thumbs_dir = entry.path() / "thumbnails";
+      if (!std::filesystem::exists(thumbs_dir, ec)) continue;
+      Thumbnail sibling(thumbs_dir.string(), aes128_key_, aes128_iv_);
+      std::vector<std::pair<std::string, Thumbnail::RecentConnection>>
+          sibling_conns;
+      if (sibling.LoadThumbnail(sibling_conns) != 0) continue;
+      for (auto &item : sibling_conns) {
+        if (!item.second.lan.address.empty()) continue;
+        if (item.second.gateway.host.empty() || item.second.gateway.port <= 0)
+          continue;
+        if (seen_ids.insert(item.second.remote_id).second) {
+          recent_connections_.push_back(std::move(item));
+        }
+      }
+    }
+  }
+
   recent_connection_ids_.clear();
   for (const auto &conn : recent_connections_) {
-    if (conn.second.lan.address.empty())
+    if (!conn.second.lan.address.empty()) continue;
+    const bool matches_active =
+        conn.second.gateway.host.empty() ||
+        (conn.second.gateway.host == active_gw_host &&
+         conn.second.gateway.port == active_gw_port);
+    if (matches_active) {
       recent_connection_ids_.push_back(conn.first);
+    }
   }
   need_to_send_recent_connections_ = true;
 }
@@ -481,10 +533,15 @@ void GuiRuntime::HandleRecentConnections() {
                  : Thumbnail::LanTarget{};
       const auto record_id =
           direct ? Thumbnail::LanRecordId(target.address, target.port) : props->remote_id_;
+      const Thumbnail::GatewayTarget gw{props->gateway_host_,
+                                        props->gateway_port_,
+                                        props->gateway_self_hosted_};
+      const bool has_gw = !direct && !gw.host.empty() && gw.port > 0;
       if (props->history_store_ && props->history_store_->SaveToThumbnail(
               nullptr, 0, 0, record_id, host_name,
               props->remember_password_ ? props->remote_password_ : "",
-              platform, direct ? &target : nullptr, props->history_generation_) == 0)
+              platform, direct ? &target : nullptr, props->history_generation_,
+              has_gw ? &gw : nullptr) == 0)
         reload_recent_connections_ = true;
       else
         LOG_ERROR("Failed to save recent connection");

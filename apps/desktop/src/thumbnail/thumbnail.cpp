@@ -1,5 +1,6 @@
 #include "thumbnail.h"
 #include "../network/lan/lan_identity.h"
+#include "private_file.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -154,23 +155,45 @@ bool Thumbnail::ImportRecord(const RecentConnection& record,
   return true;
 }
 
+bool Thumbnail::UpsertRecord(const RecentConnection& record) {
+  std::lock_guard lock(mutex_);
+  if (!record.lan.address.empty()) {
+    if (!IsLanRecordId(record.remote_id) ||
+        record.remote_id != LanRecordId(record.lan.address, record.lan.port))
+      return false;
+  } else if (!IsRemoteId(record.remote_id)) {
+    return false;
+  }
+  return WriteRecord(record);
+}
+
 bool Thumbnail::WriteRecord(const RecentConnection& connection) {
   const auto password = connection.remember_password
       ? AES_encrypt(connection.password, aes128_key_, aes128_iv_) : "";
   if (connection.remember_password && password.empty()) return false;
   const auto path =
       std::filesystem::path(save_path_) / (connection.remote_id + ".json");
-  const auto temporary = path.string() + ".tmp";
   const bool domain = lan::IsDnsName(connection.lan.address);
+  nlohmann::json lan_obj = {{"address", connection.lan.address},
+                            {"port", connection.lan.port}};
+  if (!domain && !connection.lan.address.empty() &&
+      lan::ValidFingerprint(connection.lan.fingerprint)) {
+    lan_obj["spki_sha256"] = connection.lan.fingerprint;
+  }
   nlohmann::json record = {
       {"version", 3},
       {"kind", connection.lan.address.empty() ? "cloud_id" : "lan_direct"},
-      {"lan",
-       {{"address", connection.lan.address}, {"port", connection.lan.port}}},
+      {"lan", std::move(lan_obj)},
       {"remote_id", connection.remote_id},
       {"host_name", connection.remote_host_name},
       {"password", domain ? "" : password},
       {"platform", HostPlatformName(connection.platform)}};
+  if (connection.lan.address.empty() && !connection.gateway.host.empty() &&
+      connection.gateway.port > 0) {
+    record["gateway"] = {{"host", connection.gateway.host},
+                         {"port", connection.gateway.port},
+                         {"self_hosted", connection.gateway.self_hosted}};
+  }
   if (domain && connection.remember_password) {
     if (!lan::ValidFingerprint(connection.lan.fingerprint)) return false;
     record["domain_credential"] = {{"version", 1},
@@ -178,26 +201,14 @@ bool Thumbnail::WriteRecord(const RecentConnection& connection) {
                                    {"spki_sha256", connection.lan.fingerprint},
                                    {"password", password}};
   }
-  std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-  output << record.dump();
-  output.close();
-  if (!output) return false;
-  std::error_code error;
-#ifdef _WIN32
-  // Windows rename does not replace an existing destination.
-  if (!MoveFileExW(std::filesystem::path(temporary).c_str(), path.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    std::filesystem::remove(temporary, error);
+  try {
+    private_file::Write(path, record.dump());
+    return true;
+  } catch (const std::exception& error) {
+    LOG_WARN("Failed to write private history record {}: {}", path.string(),
+             error.what());
     return false;
   }
-#else
-  std::filesystem::rename(temporary, path, error);
-  if (error) {
-    std::filesystem::remove(temporary, error);
-    return false;
-  }
-#endif
-  return true;
 }
 
 bool Thumbnail::ReadRecord(const std::filesystem::path& path,
@@ -248,6 +259,13 @@ bool Thumbnail::ReadRecord(const std::filesystem::path& path,
         password = credential->value("password", "");
       }
     } else {
+      if (kind == "lan_direct" && record.contains("lan") &&
+          record["lan"].is_object()) {
+        const auto fp = record["lan"].value("spki_sha256", std::string{});
+        if (lan::ValidFingerprint(fp)) {
+          connection->lan.fingerprint = fp;
+        }
+      }
       password = record.value("password", "");
     }
     connection->password =
@@ -259,6 +277,12 @@ bool Thumbnail::ReadRecord(const std::filesystem::path& path,
     connection->remember_password = !connection->password.empty();
     connection->platform =
         ParseHostPlatform(record.value("platform", "unknown"));
+    if (record.contains("gateway") && record["gateway"].is_object()) {
+      const auto& gw = record["gateway"];
+      connection->gateway.host = gw.value("host", std::string{});
+      connection->gateway.port = gw.value("port", 0);
+      connection->gateway.self_hosted = gw.value("self_hosted", false);
+    }
     const auto image = path.parent_path() / (connection->remote_id + ".png");
     if (save_previews_ && std::filesystem::is_regular_file(image)) {
       connection->image_path = image;
@@ -283,7 +307,9 @@ int Thumbnail::SaveToThumbnail(const char* nv12, int width, int height,
                                const std::string& remote_id,
                                const std::string& host_name,
                                const std::string& password,
-                               HostPlatform platform, const LanTarget* lan, uint64_t generation) {
+                               HostPlatform platform, const LanTarget* lan,
+                               uint64_t generation,
+                               const GatewayTarget* gateway) {
   std::lock_guard lock(mutex_);
   if (generation != generations_[remote_id]) return 0;
   // Successful connections are history even without saved credentials.
@@ -297,6 +323,9 @@ int Thumbnail::SaveToThumbnail(const char* nv12, int width, int height,
   connection.remote_id = remote_id;
   if (!host_name.empty()) connection.remote_host_name = host_name;
   connection.lan = lan ? *lan : LanTarget{};
+  if (!lan && gateway && !gateway->host.empty() && gateway->port > 0) {
+    connection.gateway = *gateway;
+  }
   connection.password = password;
   connection.remember_password = !connection.password.empty();
   if (platform != HostPlatform::Unknown) connection.platform = platform;
@@ -544,64 +573,132 @@ int Thumbnail::DeleteAllFilesInDirectory() {
 }
 
 std::string Thumbnail::AES_encrypt(const std::string& plaintext,
-                                   unsigned char* key, unsigned char* iv) {
-  EVP_CIPHER_CTX* ctx;
-  int len;
-  int ciphertext_len;
-  int ret = 0;
-  std::vector<unsigned char> ciphertext(plaintext.size() + AES_BLOCK_SIZE);
+                                   unsigned char* key, unsigned char* /*iv*/) {
+  // Use authenticated AES-128-GCM with a fresh random 96-bit nonce per record.
+  unsigned char nonce[12]{};
+  if (RAND_bytes(nonce, sizeof(nonce)) != 1) {
+    LOG_ERROR("Error generating random nonce for AES-GCM");
+    return {};
+  }
 
-  ctx = EVP_CIPHER_CTX_new();
+  std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(
+      EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
   if (!ctx) {
     LOG_ERROR("Error in EVP_CIPHER_CTX_new");
     return {};
   }
 
-  ret = EVP_EncryptInit_ex(ctx, EVP_aes_128_cbc(), NULL, key, iv);
-  if (1 != ret) {
-    LOG_ERROR("Error in EVP_EncryptInit_ex");
-    EVP_CIPHER_CTX_free(ctx);
+  std::vector<unsigned char> ciphertext(plaintext.size() + AES_BLOCK_SIZE);
+  unsigned char tag[16]{};
+  int len = 0;
+  int final_len = 0;
+
+  if (EVP_EncryptInit_ex(ctx.get(), EVP_aes_128_gcm(), nullptr, nullptr,
+                         nullptr) != 1 ||
+      EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, sizeof(nonce),
+                          nullptr) != 1 ||
+      EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key, nonce) != 1 ||
+      EVP_EncryptUpdate(
+          ctx.get(), ciphertext.data(), &len,
+          reinterpret_cast<const unsigned char*>(plaintext.data()),
+          static_cast<int>(plaintext.size())) != 1 ||
+      EVP_EncryptFinal_ex(ctx.get(), ciphertext.data() + len, &final_len) !=
+          1 ||
+      EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, sizeof(tag), tag) !=
+          1) {
+    LOG_ERROR("Error in AES-128-GCM encryption");
     return {};
   }
 
-  ret = EVP_EncryptUpdate(
-      ctx, ciphertext.data(), &len,
-      reinterpret_cast<const unsigned char*>(plaintext.data()),
-      (int)plaintext.size());
-  if (1 != ret) {
-    LOG_ERROR("Error in EVP_EncryptUpdate");
-    EVP_CIPHER_CTX_free(ctx);
-    return {};
-  }
+  const auto to_hex = [](const unsigned char* data, size_t size) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(size * 2);
+    for (size_t i = 0; i < size; ++i) {
+      out.push_back(kHex[data[i] >> 4]);
+      out.push_back(kHex[data[i] & 0x0f]);
+    }
+    return out;
+  };
 
-  ciphertext_len = len;
-  ret = EVP_EncryptFinal_ex(ctx, ciphertext.data() + len, &len);
-  if (1 != ret) {
-    LOG_ERROR("Error in EVP_EncryptFinal_ex");
-    EVP_CIPHER_CTX_free(ctx);
-    return {};
-  }
-
-  ciphertext_len += len;
-
-  unsigned char hex_str[256];
-  size_t hex_str_len = 0;
-  ret = OPENSSL_buf2hexstr_ex((char*)hex_str, sizeof(hex_str), &hex_str_len,
-                              ciphertext.data(), ciphertext_len, '\0');
-  if (1 != ret) {
-    LOG_ERROR("Error in OPENSSL_buf2hexstr_ex");
-    EVP_CIPHER_CTX_free(ctx);
-    return {};
-  }
-
-  EVP_CIPHER_CTX_free(ctx);
-
-  std::string str(reinterpret_cast<char*>(hex_str), hex_str_len);
-  return str;
+  return "gcm1:" + to_hex(nonce, sizeof(nonce)) + ":" +
+         to_hex(ciphertext.data(), static_cast<size_t>(len + final_len)) + ":" +
+         to_hex(tag, sizeof(tag));
 }
 
 std::string Thumbnail::AES_decrypt(const std::string& ciphertext,
                                    unsigned char* key, unsigned char* iv) {
+  if (ciphertext.rfind("gcm1:", 0) == 0) {
+    const auto sep1 = ciphertext.find(':', 5);
+    const auto sep2 =
+        sep1 == std::string::npos ? std::string::npos : ciphertext.find(':', sep1 + 1);
+    if (sep1 == std::string::npos || sep2 == std::string::npos ||
+        ciphertext.find(':', sep2 + 1) != std::string::npos) {
+      LOG_ERROR("Malformed AES-GCM ciphertext record");
+      return {};
+    }
+    const auto from_hex = [](std::string_view hex,
+                             std::vector<unsigned char>& out) -> bool {
+      if (hex.size() % 2 != 0) return false;
+      out.resize(hex.size() / 2);
+      auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+      };
+      for (size_t i = 0; i < out.size(); ++i) {
+        const int hi = nibble(hex[2 * i]);
+        const int lo = nibble(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<unsigned char>((hi << 4) | lo);
+      }
+      return true;
+    };
+    std::vector<unsigned char> nonce, data, tag;
+    if (!from_hex(std::string_view(ciphertext).substr(5, sep1 - 5), nonce) ||
+        nonce.size() != 12 ||
+        !from_hex(std::string_view(ciphertext).substr(sep1 + 1, sep2 - sep1 - 1),
+                  data) ||
+        data.size() > 256 ||
+        !from_hex(std::string_view(ciphertext).substr(sep2 + 1), tag) ||
+        tag.size() != 16) {
+      LOG_ERROR("Invalid AES-GCM ciphertext parameters");
+      return {};
+    }
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(
+        EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    if (!ctx) {
+      LOG_ERROR("Error in EVP_CIPHER_CTX_new");
+      return {};
+    }
+    std::vector<unsigned char> plaintext(data.size() + AES_BLOCK_SIZE);
+    int len = 0;
+    int final_len = 0;
+    if (EVP_DecryptInit_ex(ctx.get(), EVP_aes_128_gcm(), nullptr, nullptr,
+                           nullptr) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN,
+                            static_cast<int>(nonce.size()), nullptr) != 1 ||
+        EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, key, nonce.data()) !=
+            1 ||
+        (!data.empty() &&
+         EVP_DecryptUpdate(ctx.get(), plaintext.data(), &len, data.data(),
+                           static_cast<int>(data.size())) != 1) ||
+        EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG,
+                            static_cast<int>(tag.size()), tag.data()) != 1 ||
+        EVP_DecryptFinal_ex(ctx.get(), plaintext.data() + len, &final_len) !=
+            1) {
+      OPENSSL_cleanse(plaintext.data(), plaintext.size());
+      LOG_ERROR("Error in AES-128-GCM decryption/authentication");
+      return {};
+    }
+    std::string out(reinterpret_cast<char*>(plaintext.data()),
+                    static_cast<size_t>(len + final_len));
+    OPENSSL_cleanse(plaintext.data(), plaintext.size());
+    return out;
+  }
+
+  // Legacy AES-128-CBC fallback for pre-existing records.
   unsigned char ciphertext_buf[256];
   size_t ciphertext_buf_len = 0;
   unsigned char plaintext[256];

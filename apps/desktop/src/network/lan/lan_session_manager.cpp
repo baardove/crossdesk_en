@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <thread>
 
+#include "rd_log.h"
+
 namespace crossdesk::lan {
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -333,8 +335,8 @@ SessionManager::SessionPtr SessionManager::Connect(
     throw std::runtime_error(
         "LAN password must contain exactly 6 ASCII letters or digits");
   const auto target = ParseDialEndpoint(address, port);
-  if (target.kind == DialEndpoint::DnsName &&
-      (saved_password || !expected_key.empty()) &&
+  if (((target.kind == DialEndpoint::DnsName && saved_password) ||
+       !expected_key.empty()) &&
       !ValidFingerprint(expected_key)) {
     Wipe(password);
     throw std::runtime_error("FingerprintMissing");
@@ -561,6 +563,12 @@ void SessionManager::Message(const SessionPtr& s, const std::string& text) {
     const auto reason = type == "bye" ? std::string("RemoteClosed")
                                       : j.at("error").get<std::string>();
     Check(!reason.empty() && reason.size() <= 80);
+    if (type == "error") {
+      LOG_WARN("LAN remote peer sent error={} (incoming={}, phase={}, local={}, remote={})",
+               reason, s->incoming, static_cast<int>(s->phase),
+               s->channel ? s->channel->local_address : "",
+               s->channel ? s->channel->remote_address : "");
+    }
     Close(s, reason);
     return;
   }
@@ -575,8 +583,13 @@ void SessionManager::Message(const SessionPtr& s, const std::string& text) {
     Check(type == "candidate" &&
           (s->phase == Session::AwaitAnswer ||
            s->phase == Session::Negotiating || s->phase == Session::Connected));
-  if (MiniRtcReceiveDirectSignal(s->peer, text.data(), text.size()) != 0)
+  if (MiniRtcReceiveDirectSignal(s->peer, text.data(), text.size()) != 0) {
+    LOG_WARN("LAN MiniRtcReceiveDirectSignal rejected type={} (incoming={}, phase={}, local={}, remote={})",
+             type, s->incoming, static_cast<int>(s->phase),
+             s->channel ? s->channel->local_address : "",
+             s->channel ? s->channel->remote_address : "");
     Fail(s, "InvalidSignal");
+  }
 }
 void SessionManager::Dispose(const SessionPtr& s) {
   if (!s->peer) return;
@@ -794,7 +807,13 @@ void SessionManager::Tick() {
     } else
       try {
         Message(s, event.payload);
+      } catch (const std::exception& error) {
+        LOG_WARN("LAN message parse/validation failed (incoming={}, phase={}): {}",
+                 s->incoming, static_cast<int>(s->phase), error.what());
+        Fail(s, "InvalidSignal");
       } catch (...) {
+        LOG_WARN("LAN message parse/validation failed with unknown exception (incoming={}, phase={})",
+                 s->incoming, static_cast<int>(s->phase));
         Fail(s, "InvalidSignal");
       }
     Wipe(event.payload);
