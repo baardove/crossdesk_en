@@ -103,7 +103,10 @@ tag's numeric version. Use the source tag or commit recorded in the app to
 identify its exact source.
 
 Install [Xmake](https://xmake.io/guide/quick-start.html) 3.1.1 or newer,
-CMake, and a current Python 3 with setuptools/wheel. Repository selection follows
+CMake, pkgconf, and Python 3.10 or newer (for example `brew install xmake cmake pkgconf python@3.13`).
+When running from Xcode GUI, `apps/ios/scripts/build_minirtc_ios.sh` automatically
+includes Homebrew tool paths and bootstraps an isolated Python 3.10+ environment
+with `pip`, `setuptools`, and `wheel` under `apps/ios/.xmake/host-python`. Repository selection follows
 the Windows/macOS/Linux desktop build: Xmake uses its default package repository,
 or an explicit `XMAKE_GLOBALDIR` / `XMAKE_MAIN_REPO` supplied by the caller.
 No repository commit is pinned, checked out, or required to have a clean worktree.
@@ -118,8 +121,7 @@ with Xmake precompiled package downloads disabled.
 1. Open `apps/ios/CrossDeskMobile.xcodeproj` and select the `CrossDeskMobile`
    target and scheme.
 2. Under **Signing & Capabilities**, select your own development team and set
-   a bundle identifier available to that team. The checked-in signing team
-   and `com.chunkdash.crossdesk` identifier belong to ChunkDash.
+   a bundle identifier available to that team (the fork defaults to `no.baardove.crossdesk`).
 3. Connect and select a physical iPhone or iPad, configure device trust and
    Developer Mode as prompted by Xcode, then build and run. See Apple's
    [device setup guide](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices).

@@ -96,15 +96,45 @@ XMAKE_TOOLCHAIN_BIN="${XMAKE_DEVELOPER_DIR}/Toolchains/XcodeDefault.xctoolchain/
 # but let host tools resolve from the original non-Xcode PATH entries.
 XMAKE_HOST_PATH="${XMAKE_TOOLCHAIN_BIN}"
 for host_bin in "${(@s/:/)PATH}"; do
-  if [[ "${host_bin}" != "${XMAKE_DEVELOPER_DIR}/"* ]]; then
+  if [[ -n "${host_bin}" && "${host_bin}" != "${XMAKE_DEVELOPER_DIR}/"* ]]; then
     XMAKE_HOST_PATH+=":${host_bin}"
   fi
 done
-# MiniRTC explicitly uses host Python for its build tools. Check its modules
-# before dependency resolution so a missing setup fails with an actionable error.
+# Xcode GUI strips Homebrew paths; append them as fallbacks after caller PATH entries.
+for brew_bin in /opt/homebrew/bin /usr/local/bin; do
+  if [[ -d "${brew_bin}" && ":${XMAKE_HOST_PATH}:" != *":${brew_bin}:"* ]]; then
+    XMAKE_HOST_PATH+=":${brew_bin}"
+  fi
+done
+# MiniRTC and Meson require host Python >= 3.10 with pip, setuptools and wheel.
+# Xcode's /usr/bin/python3 is 3.9.6, and Homebrew Python is externally managed,
+# so bootstrap an isolated venv under .xmake/host-python when needed.
+HOST_PYTHON_DIR="${IOS_DIR}/.xmake/host-python"
 if ! /usr/bin/env -i HOME="${HOME}" PATH="${XMAKE_HOST_PATH}" \
-    python3 -B -c 'import setuptools, wheel, pip'; then
-  print -u2 "Host Python 3 with pip, setuptools and wheel is required. Install them in the Python environment on PATH before building."
+    python3 -B -c 'import sys, setuptools, wheel, pip; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+  if ! "${HOST_PYTHON_DIR}/bin/python3" -B -c 'import sys, setuptools, wheel, pip; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+    HOST_PY_CANDIDATE=""
+    for py_name in python3.13 python3.12 python3.11 python3.10 python3.14 python3; do
+      py_path="$(/usr/bin/env -i HOME="${HOME}" PATH="${XMAKE_HOST_PATH}" command -v "${py_name}" 2>/dev/null || true)"
+      if [[ -n "${py_path}" ]] && "${py_path}" -B -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        HOST_PY_CANDIDATE="${py_path}"
+        break
+      fi
+    done
+    if [[ -z "${HOST_PY_CANDIDATE}" ]]; then
+      print -u2 "Host Python 3.10 or newer is required (e.g. brew install python@3.13)."
+      exit 69
+    fi
+    print "Bootstrapping isolated iOS host Python environment in ${HOST_PYTHON_DIR} using ${HOST_PY_CANDIDATE}"
+    rm -rf "${HOST_PYTHON_DIR}"
+    "${HOST_PY_CANDIDATE}" -m venv "${HOST_PYTHON_DIR}"
+    "${HOST_PYTHON_DIR}/bin/python3" -m pip install --upgrade pip setuptools wheel
+  fi
+  XMAKE_HOST_PATH="${XMAKE_TOOLCHAIN_BIN}:${HOST_PYTHON_DIR}/bin:${XMAKE_HOST_PATH#${XMAKE_TOOLCHAIN_BIN}:}"
+fi
+if ! /usr/bin/env -i HOME="${HOME}" PATH="${XMAKE_HOST_PATH}" \
+    python3 -B -c 'import sys, setuptools, wheel, pip; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+  print -u2 "Host Python 3.10+ with pip, setuptools and wheel is required."
   exit 69
 fi
 run_xmake() {

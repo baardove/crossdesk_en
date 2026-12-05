@@ -43,8 +43,9 @@ jobs:
     name: Build Windows x64 (Installer, Portable, Quick-Support)
     runs-on: windows-2022
     steps:
-      - name: Cache xmake dependencies
-        uses: actions/cache@v5
+      - name: Restore xmake dependencies cache
+        id: cache-xmake
+        uses: actions/cache/restore@v5
         with:
           path: D:\xmake_global\.xmake\packages
           key: "${{ runner.os }}-xmake-deps-intel-${{ github.run_id }}"
@@ -247,6 +248,13 @@ jobs:
           } finally {
             Pop-Location
           }
+
+      - name: Save xmake dependencies cache
+        if: always() && steps.cache-xmake.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: D:\xmake_global\.xmake\packages
+          key: "${{ runner.os }}-xmake-deps-intel-${{ github.run_id }}"
 
       - name: Upload Windows x64 artifacts
         uses: actions/upload-artifact@v6

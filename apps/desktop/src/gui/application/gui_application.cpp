@@ -1,3 +1,10 @@
+#if _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 #include "application/gui_application.h"
 #include "application/login_launch_policy.h"
 
@@ -72,11 +79,6 @@
 #include "branch_version_generated.h"
 #endif
 #if _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-#include <shellapi.h>
-
 #include "platform/windows/executable_path.h"
 #include "platform/windows/gui/folder_dialog.h"
 #include "platform/windows/gui/slint_backend.h"

@@ -5,7 +5,17 @@
 #include <algorithm>
 #include <thread>
 
+#if !defined(CROSSDESK_MOBILE_CONTROLLER) && __has_include("rd_log.h")
 #include "rd_log.h"
+#else
+#ifndef LOG_WARN
+namespace crossdesk::lan::detail {
+template <class... Args>
+inline void DiscardLog(const Args&...) {}
+}  // namespace crossdesk::lan::detail
+#define LOG_WARN(...) ::crossdesk::lan::detail::DiscardLog(__VA_ARGS__)
+#endif
+#endif
 
 namespace crossdesk::lan {
 namespace {

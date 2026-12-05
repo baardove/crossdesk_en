@@ -3,6 +3,20 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.8-bom-0.14",
+      "version": "1.7.8-BOM-branch-0.14",
+      "title": "1.7.8-BOM-branch-0.14: Fix Windows MSVC Winsock2 Include Order & Preserve CI Cache",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Windows MSVC Build Fix: Moved Windows Winsock2/Windows SDK includes ahead of transitive headers in gui_application.cpp to prevent winsock.h/winsock2.h redefinition errors under MSVC /WX.\n- Windows CI Reliability: Updated build-windows.yml to restore/save xmake package caches even on early failures so multi-edition Windows builds complete reliably.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.13",
+      "version": "1.7.8-BOM-branch-0.13",
+      "title": "1.7.8-BOM-branch-0.13: Fix Xcode iOS Build Python Environment & Signing Config",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Xcode GUI iOS Build Fix: Updated apps/ios/scripts/build_minirtc_ios.sh to preserve Homebrew tool paths and automatically bootstrap an isolated Python 3.10+ host venv (with pip, setuptools, and wheel) under apps/ios/.xmake/host-python so Meson/Xmake native builds succeed from Xcode.\n- iOS Project Signing Alignment: Aligned project-level DEVELOPMENT_TEAM and target PRODUCT_BUNDLE_IDENTIFIER (no.baardove.crossdesk) in CrossDeskMobile.xcodeproj.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.8-bom-0.12",
       "version": "1.7.8-BOM-branch-0.12",
       "title": "1.7.8-BOM-branch-0.12: iOS Fork Parity, Multi-Gateway, Handshake-First & English README",
