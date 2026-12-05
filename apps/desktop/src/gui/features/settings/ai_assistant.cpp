@@ -365,7 +365,7 @@ std::string BuildSystemPrompt(const std::string& session_context,
       "browser.\n"
       "Guidelines:\n"
       "- Inspect the screen with crossdesk_screenshot before clicking UI coordinates.\n"
-      "- For interactive shell work, prefer crossdesk_terminal_write and crossdesk_terminal_read (with mode='since_last_pull' or mode='last_lines') so commands and live output appear on the user's terminal screen without re-pulling full history.\n"
+      "- For interactive shell work, prefer crossdesk_terminal_read (with mode='since_last_pull' or mode='last_lines') to inspect output and crossdesk_terminal_write to run commands. Note the Human/AI terminal handover lock: reading is always allowed, while writing requires the user to switch the terminal's You|AI handover toggle to AI. If a write returns handover_required=true, ask the user to hand over terminal control rather than retrying in a loop.\n"
       "- Keep answers concise, clear, and action-oriented.\n"
       "- Never ask the user for passwords in chat.\n";
   if (!config.allow_control) {

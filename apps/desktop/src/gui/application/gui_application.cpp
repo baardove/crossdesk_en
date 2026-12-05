@@ -1181,6 +1181,7 @@ struct GuiApplication::StreamView {
       std::make_shared<slint::VectorModel<ui::TerminalSpanItem>>();
   uint64_t terminal_last_revision = 0;
   bool terminal_last_running = false;
+  bool terminal_ai_control = false;
   std::shared_ptr<slint::VectorModel<ui::AiChatItem>> terminal_ai_messages_model =
       std::make_shared<slint::VectorModel<ui::AiChatItem>>();
   std::vector<AiChatMessage> terminal_ai_history;
@@ -5422,9 +5423,21 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     RegisterFontAwesome(tw->window());
     ConfigurePlatformUiFont(tw);
     tw->set_terminal_spans(view.terminal_spans_model);
+    tw->set_ai_control_active(view.terminal_ai_control);
     tw->set_ai_messages(view.terminal_ai_messages_model);
+    tw->on_set_ai_control([this, remote_id](bool ai_active) {
+      if (auto* v = FindStreamView(remote_id)) {
+        v->terminal_ai_control = ai_active;
+        if (v->terminal_window) {
+          (*v->terminal_window)->set_ai_control_active(ai_active);
+          (*v->terminal_window)->set_ai_handover_requested(false);
+          (*v->terminal_window)->set_ai_handover_reason("");
+        }
+      }
+    });
     tw->on_send_command([this, remote_id](slint::SharedString cmd) {
       if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_ai_control) return;
         if (v->terminal_session && v->terminal_session->IsRunning()) {
           v->terminal_session->ScrollToBottom();
           v->terminal_session->WriteInput(std::string(cmd), true);
@@ -5433,6 +5446,7 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     });
     tw->on_send_raw_input([this, remote_id](slint::SharedString raw) {
       if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_ai_control) return;
         if (v->terminal_session && v->terminal_session->IsRunning()) {
           v->terminal_session->ScrollToBottom();
           v->terminal_session->WriteInput(std::string(raw), false);
@@ -5442,6 +5456,7 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     tw->on_send_terminal_key([this, remote_id](slint::SharedString text,
                                                bool ctrl, bool alt) {
       if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_ai_control) return;
         if (!v->terminal_session || !v->terminal_session->IsRunning()) return;
         const std::string s(text);
         if (s.empty()) return;
@@ -5479,6 +5494,7 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     });
     tw->on_paste_clipboard([this, remote_id] {
       if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_ai_control) return;
         if (!v->terminal_session || !v->terminal_session->IsRunning()) return;
         if (char* clip = SDL_GetClipboardText()) {
           std::string text(clip);
@@ -5734,8 +5750,12 @@ void GuiApplication::StartTerminalAiChatTurn(StreamView& view,
       "- You are attached directly to the live interactive SSH terminal window for this remote host.\n"
       "- Target: " + (terminal_target.empty() ? "(not started yet)" : terminal_target) +
       "\n- Terminal Running: " + (terminal_running ? "yes" : "no") +
+      "\n- Terminal Input Owner (Handover State): " +
+      (view.terminal_ai_control
+           ? "AI (write access GRANTED; human inline input is locked)"
+           : "HUMAN (READ-ONLY for AI — human is in control; crossdesk_terminal_write is blocked until the user switches the You|AI handover toggle to AI)") +
       "\n- Total History Lines: " + std::to_string(total_lines) +
-      "\n- Focus on this attached terminal: use crossdesk_terminal_write to enter commands so the user sees them and their output live on screen, and use crossdesk_terminal_read with mode='since_last_pull' (or mode='last_lines' with last_lines=N) to read new output incrementally without pulling full history every time."
+      "\n- Focus on this attached terminal: use crossdesk_terminal_read with mode='since_last_pull' (or mode='last_lines' with last_lines=N) to read output incrementally. Only call crossdesk_terminal_write when Terminal Input Owner is AI; if you need to run a command while Human owns the terminal, ask the user to hand over control with the You|AI toggle."
       "\n- You ALSO have full access to all CrossDesk MCP tools (screenshots, remote desktop click/type, files, clipboard, browser, display switch, system commands) whenever helpful.\n"
       "\nRemote Session:\n"
       "- Remote ID: " + remote_id +
@@ -6029,35 +6049,70 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
     const bool is_write = (tool_name == "crossdesk_terminal_write");
     const bool open_win = safe_args.value("open_window", is_write);
     const std::string cursor_id = safe_args.value("cursor_id", "default");
+    const std::string req_cmd = safe_args.value("command", "");
+    const std::string req_ctrl = safe_args.value("control", "none");
     struct TermHandle {
       bool valid = false;
+      bool ai_control = false;
+      bool handover_blocked = false;
       std::shared_ptr<SshTerminalSession> session;
       std::string error;
     };
-    const TermHandle handle = on_ui([this, &remote_id, is_write, open_win]() {
-      TermHandle out;
-      auto* v = FindStreamView(remote_id);
-      if (!v) {
-        out.error = "Remote session is no longer active.";
-        return out;
-      }
-      if (is_write || open_win) {
-        std::string err;
-        if (!EnsureStreamTerminalStarted(*v, open_win, "", 0, &err) &&
-            !err.empty()) {
-          out.error = err;
-        }
-      }
-      out.valid = true;
-      out.session = v->terminal_session;
-      return out;
-    });
+    const TermHandle handle = on_ui(
+        [this, &remote_id, is_write, open_win, &req_cmd, &req_ctrl]() {
+          TermHandle out;
+          auto* v = FindStreamView(remote_id);
+          if (!v) {
+            out.error = "Remote session is no longer active.";
+            return out;
+          }
+          out.ai_control = v->terminal_ai_control;
+          if (is_write && !v->terminal_ai_control) {
+            std::string err;
+            EnsureStreamTerminalStarted(*v, true, "", 0, &err);
+            if (v->terminal_window) {
+              std::string reason = (req_ctrl != "none" && !req_ctrl.empty())
+                                       ? req_ctrl
+                                       : req_cmd.substr(0, 48);
+              (*v->terminal_window)->set_ai_handover_reason(UiText(reason));
+              (*v->terminal_window)->set_ai_handover_requested(true);
+            }
+            out.valid = true;
+            out.handover_blocked = true;
+            out.session = v->terminal_session;
+            return out;
+          }
+          if (is_write || open_win) {
+            std::string err;
+            if (!EnsureStreamTerminalStarted(*v, open_win, "", 0, &err) &&
+                !err.empty()) {
+              out.error = err;
+            }
+          }
+          out.valid = true;
+          out.session = v->terminal_session;
+          return out;
+        });
 
     AiToolResult res;
     if (!handle.valid) {
       res.ok = false;
       res.data = {{"error", handle.error}};
       res.summary = "Session closed";
+      return res;
+    }
+    if (handle.handover_blocked) {
+      res.ok = false;
+      res.data = {
+          {"handover_required", true},
+          {"terminal_owner", "human"},
+          {"ai_write_allowed", false},
+          {"error",
+           "Terminal handover required: Human currently owns terminal input "
+           "(inline mode). Ask the user to switch the terminal toolbar's "
+           "You|AI handover toggle to AI (or click 'Hand Over to AI' in the "
+           "terminal banner), then retry."}};
+      res.summary = "Handover required (Human owns terminal)";
       return res;
     }
     if (!handle.session) {
@@ -6077,6 +6132,8 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
       res.ok = true;
       res.data = {
           {"running", r.running},
+          {"terminal_owner", handle.ai_control ? "ai" : "human"},
+          {"ai_write_allowed", handle.ai_control},
           {"target", r.target},
           {"mode", r.mode},
           {"total_lines", r.total_lines},
@@ -6209,9 +6266,11 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
         safe_args.value("open_window", false);
     if (open_win) {
       if (p.terminal_id.empty() || p.terminal_id == "auto" ||
-          p.terminal_id == "builtin") {
+          p.terminal_id == "builtin" || p.terminal_id == "ghostty_vt") {
         std::string err;
-        const bool started = on_ui([this, &remote_id, &p, &cmd, &err]() {
+        bool handover_blocked = false;
+        const bool started = on_ui([this, &remote_id, &p, &cmd, &err,
+                                    &handover_blocked]() {
           auto* v = FindStreamView(remote_id);
           if (!v) {
             err = "Remote session is no longer active.";
@@ -6220,10 +6279,34 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
           const bool ok =
               EnsureStreamTerminalStarted(*v, true, p.user, p.port, &err);
           if (ok && !cmd.empty() && v->terminal_session) {
-            v->terminal_session->WriteInput(cmd, true);
+            if (!v->terminal_ai_control) {
+              handover_blocked = true;
+              if (v->terminal_window) {
+                (*v->terminal_window)
+                    ->set_ai_handover_reason(UiText(cmd.substr(0, 48)));
+                (*v->terminal_window)->set_ai_handover_requested(true);
+              }
+            } else {
+              v->terminal_session->WriteInput(cmd, true);
+            }
           }
           return ok;
         });
+        if (started && handover_blocked) {
+          res.ok = false;
+          res.data = {
+              {"launched", true},
+              {"builtin_terminal", true},
+              {"handover_required", true},
+              {"terminal_owner", "human"},
+              {"host", p.host},
+              {"error",
+               "Opened built-in terminal, but Human currently owns terminal "
+               "input. Ask the user to hand over control to AI before running "
+               "commands."}};
+          res.summary = "Opened terminal (handover needed to run command)";
+          return res;
+        }
         res.ok = started;
         res.data = started
                        ? json{{"launched", true},

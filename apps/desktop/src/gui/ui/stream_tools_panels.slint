@@ -869,6 +869,9 @@ export component StreamTerminalWindow inherits Window {
     in-out property <string> command-text: "";
     in-out property <bool> chat-open: false;
     in-out property <bool> direct-input-mode: true;
+    in-out property <bool> ai-control-active: false;
+    in-out property <bool> ai-handover-requested: false;
+    in property <string> ai-handover-reason: "";
 
     // Attached Terminal-Aware AI Chat properties
     in property <string> ai-provider-label: "OpenAI";
@@ -888,6 +891,7 @@ export component StreamTerminalWindow inherits Window {
     callback copy-selection(int, int, int, int);
     callback resize-terminal(int, int);
     callback scroll-terminal(int);
+    callback set-ai-control(bool);
     callback send-control(string);
     callback reconnect-terminal;
     callback clear-terminal;
@@ -912,6 +916,8 @@ export component StreamTerminalWindow inherits Window {
 
     // Ghostty-style cursor blink state (stays solid while actively typing/receiving)
     private property <bool> cursor-blink-on: true;
+    private property <bool> human-blocked-flash: false;
+    private property <int> handover-tip-seq: 0;
 
     // Mouse cell-selection state
     private property <bool> sel-dragging: false;
@@ -949,13 +955,31 @@ export component StreamTerminalWindow inherits Window {
         }
     }
     changed direct-input-mode => {
-        if root.direct-input-mode {
+        if root.direct-input-mode && !root.ai-control-active {
+            term-focus.focus();
+        }
+        root.sync-terminal-size();
+    }
+    changed ai-control-active => {
+        root.human-blocked-flash = false;
+        if root.ai-control-active {
+            root.ai-handover-requested = false;
+        } else if root.direct-input-mode {
             term-focus.focus();
         }
         root.sync-terminal-size();
     }
     changed output-revision => {
         root.cursor-blink-on = true;
+    }
+
+    // Auto-dismiss brief hint when human tries to type while AI owns terminal
+    human-blocked-timer := Timer {
+        interval: 1800ms;
+        running: root.human-blocked-flash;
+        triggered => {
+            root.human-blocked-flash = false;
+        }
     }
 
     // Hidden 10-char monospace metric probe
@@ -971,8 +995,8 @@ export component StreamTerminalWindow inherits Window {
     // Ghostty-style 530ms cursor blink timer
     cursor-blink-timer := Timer {
         interval: 530ms;
-        running: root.running && root.direct-input-mode && root.cursor-visible
-            && root.cursor-blinking && term-focus.has-focus;
+        running: root.running && root.cursor-visible && root.cursor-blinking
+            && (root.ai-control-active || (root.direct-input-mode && term-focus.has-focus));
         triggered => {
             root.cursor-blink-on = !root.cursor-blink-on;
         }
@@ -1037,17 +1061,142 @@ export component StreamTerminalWindow inherits Window {
                                     width: 6.5px;
                                     height: 6.5px;
                                     border-radius: 3.25px;
-                                    background: root.running ? #22c55e : #94a3b8;
+                                    background: !root.running ? #94a3b8
+                                        : root.ai-control-active ? #a78bfa : #22c55e;
                                 }
                                 Text {
-                                    text: root.running
-                                        ? (root.using-ghostty-vt
-                                            ? "Connected · libghostty-vt · " + root.grid-cols + "×" + root.grid-rows
-                                            : "Connected · Live MCP · " + root.grid-cols + "×" + root.grid-rows)
-                                        : "Disconnected";
-                                    color: #94a3b8;
+                                    text: !root.running ? "Disconnected"
+                                        : root.ai-control-active
+                                            ? "AI Control · Human locked · " + root.grid-cols + "×" + root.grid-rows
+                                            : (root.using-ghostty-vt
+                                                ? "You Control · libghostty-vt · " + root.grid-cols + "×" + root.grid-rows
+                                                : "You Control · Live MCP · " + root.grid-cols + "×" + root.grid-rows);
+                                    color: root.running && root.ai-control-active ? #c4b5fd : #94a3b8;
                                     font-size: 10px;
                                     overflow: elide;
+                                }
+                            }
+                        }
+
+                        // Human <-> AI Terminal Handover Toggle (strict mutual exclusion)
+                        handover-pill := Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 106px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: #0b1120;
+                            border-width: 1px;
+                            border-color: root.ai-control-active ? #7c3aed : #334155;
+
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+
+                                // Human control segment
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 4px;
+                                    background: !root.ai-control-active
+                                        ? (you-touch.pressed ? #0284c7 : #0369a1)
+                                        : (you-touch.has-hover ? #1e293b : transparent);
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        Text {
+                                            text: FontAwesomeIcons.keyboard;
+                                            font-family: "Font Awesome 6 Free";
+                                            font-weight: 900;
+                                            font-size: 9.5px;
+                                            color: !root.ai-control-active ? white : #64748b;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: "You";
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            color: !root.ai-control-active ? white : #94a3b8;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    you-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.ai-control-active = false;
+                                            root.ai-handover-requested = false;
+                                            root.set-ai-control(false);
+                                            if root.direct-input-mode {
+                                                term-focus.focus();
+                                            }
+                                        }
+                                        changed has-hover => {
+                                            if self.has-hover {
+                                                GlobalTooltipState.owner-seq += 1;
+                                                root.handover-tip-seq = GlobalTooltipState.owner-seq;
+                                                GlobalTooltipState.text = "Human control: you type directly; AI terminal writes are blocked";
+                                                GlobalTooltipState.anchor-x = handover-pill.absolute-position.x;
+                                                GlobalTooltipState.anchor-y = handover-pill.absolute-position.y;
+                                                GlobalTooltipState.anchor-width = handover-pill.width;
+                                                GlobalTooltipState.anchor-height = handover-pill.height;
+                                                GlobalTooltipState.above = false;
+                                                GlobalTooltipState.align-left = false;
+                                                GlobalTooltipState.active = true;
+                                            } else if GlobalTooltipState.owner-seq == root.handover-tip-seq {
+                                                GlobalTooltipState.active = false;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // AI control segment
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 4px;
+                                    background: root.ai-control-active
+                                        ? (ai-ctl-touch.pressed ? #6d28d9 : #7c3aed)
+                                        : (ai-ctl-touch.has-hover ? #1e293b : transparent);
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        Text {
+                                            text: FontAwesomeIcons.robot;
+                                            font-family: "Font Awesome 6 Free";
+                                            font-weight: 900;
+                                            font-size: 9.5px;
+                                            color: root.ai-control-active ? white : (root.ai-handover-requested ? #c4b5fd : #64748b);
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: "AI";
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            color: root.ai-control-active ? white : (root.ai-handover-requested ? #e9d5ff : #94a3b8);
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    ai-ctl-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.ai-control-active = true;
+                                            root.ai-handover-requested = false;
+                                            root.set-ai-control(true);
+                                        }
+                                        changed has-hover => {
+                                            if self.has-hover {
+                                                GlobalTooltipState.owner-seq += 1;
+                                                root.handover-tip-seq = GlobalTooltipState.owner-seq;
+                                                GlobalTooltipState.text = "AI control: hand over terminal to AI (locks human inline typing)";
+                                                GlobalTooltipState.anchor-x = handover-pill.absolute-position.x;
+                                                GlobalTooltipState.anchor-y = handover-pill.absolute-position.y;
+                                                GlobalTooltipState.anchor-width = handover-pill.width;
+                                                GlobalTooltipState.anchor-height = handover-pill.height;
+                                                GlobalTooltipState.above = false;
+                                                GlobalTooltipState.align-left = false;
+                                                GlobalTooltipState.active = true;
+                                            } else if GlobalTooltipState.owner-seq == root.handover-tip-seq {
+                                                GlobalTooltipState.active = false;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1058,15 +1207,24 @@ export component StreamTerminalWindow inherits Window {
                             width: 28px;
                             label: "$";
                             monospace-label: true;
-                            active: !root.direct-input-mode;
+                            active: !root.direct-input-mode && !root.ai-control-active;
                             text-color: #38bdf8;
-                            tooltip: root.direct-input-mode
-                                ? "Show command box (currently inline Ghostty mode)"
-                                : "Hide command box & return to inline terminal";
+                            tooltip: root.ai-control-active
+                                ? "Take back control & toggle command box"
+                                : (root.direct-input-mode
+                                    ? "Show command box (currently inline Ghostty mode)"
+                                    : "Hide command box & return to inline terminal");
                             clicked => {
-                                root.direct-input-mode = !root.direct-input-mode;
-                                if root.direct-input-mode {
-                                    term-focus.focus();
+                                if root.ai-control-active {
+                                    root.ai-control-active = false;
+                                    root.ai-handover-requested = false;
+                                    root.set-ai-control(false);
+                                    root.direct-input-mode = false;
+                                } else {
+                                    root.direct-input-mode = !root.direct-input-mode;
+                                    if root.direct-input-mode {
+                                        term-focus.focus();
+                                    }
                                 }
                             }
                         }
@@ -1165,6 +1323,86 @@ export component StreamTerminalWindow inherits Window {
                     }
                 }
 
+                if root.ai-handover-requested && !root.ai-control-active: Rectangle {
+                    height: 32px;
+                    background: #1e1b4b;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        Text {
+                            width: 16px;
+                            text: FontAwesomeIcons.robot;
+                            font-family: "Font Awesome 6 Free";
+                            font-weight: 900;
+                            font-size: 11px;
+                            color: #c4b5fd;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.ai-handover-reason != ""
+                                ? "AI wants terminal control (" + root.ai-handover-reason + ")"
+                                : "AI requested write control of this terminal";
+                            color: #e9d5ff;
+                            font-size: 11px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 106px;
+                            height: 22px;
+                            border-radius: 5px;
+                            background: grant-touch.pressed ? #6d28d9 : grant-touch.has-hover ? #7c3aed : #8b5cf6;
+                            Text {
+                                text: "Hand Over to AI";
+                                color: white;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            grant-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.ai-control-active = true;
+                                    root.ai-handover-requested = false;
+                                    root.set-ai-control(true);
+                                }
+                            }
+                        }
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 5px;
+                            background: dismiss-ho-touch.has-hover ? #312e81 : transparent;
+                            Text {
+                                text: FontAwesomeIcons.xmark;
+                                font-family: "Font Awesome 6 Free";
+                                font-weight: 900;
+                                font-size: 10px;
+                                color: #c4b5fd;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            dismiss-ho-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.ai-handover-requested = false; }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: parent.width;
+                        height: 1px;
+                        background: #4c1d95;
+                    }
+                }
+
                 if root.status-banner != "": Rectangle {
                     height: 24px;
                     background: #1e293b;
@@ -1203,10 +1441,11 @@ export component StreamTerminalWindow inherits Window {
                             }
                         }
                         capture-key-pressed(event) => {
-                            if !root.direct-input-mode || !root.running {
+                            if !root.running {
                                 return reject;
                             }
-                            root.cursor-blink-on = true;
+                            // Always allow copy, select-all, close, and Shift+PgUp/PgDn scrollback
+                            // even while AI holds terminal input control.
                             if event.modifiers.meta {
                                 if event.text == "c" || event.text == "C" {
                                     if root.sel-active {
@@ -1225,6 +1464,17 @@ export component StreamTerminalWindow inherits Window {
                                     root.sel-active = true;
                                     return accept;
                                 }
+                                if event.text == "w" || event.text == "W" {
+                                    root.close-terminal();
+                                    return accept;
+                                }
+                                if root.ai-control-active {
+                                    if event.text == "v" || event.text == "V" || event.text == "k" || event.text == "K" {
+                                        root.human-blocked-flash = true;
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
                                 if event.text == "v" || event.text == "V" {
                                     root.sel-active = false;
                                     root.paste-clipboard();
@@ -1233,10 +1483,6 @@ export component StreamTerminalWindow inherits Window {
                                 if event.text == "k" || event.text == "K" {
                                     root.sel-active = false;
                                     root.clear-terminal();
-                                    return accept;
-                                }
-                                if event.text == "w" || event.text == "W" {
-                                    root.close-terminal();
                                     return accept;
                                 }
                                 return reject;
@@ -1252,11 +1498,35 @@ export component StreamTerminalWindow inherits Window {
                                     return accept;
                                 }
                                 if event.text == "v" || event.text == "V" {
+                                    if root.ai-control-active {
+                                        root.human-blocked-flash = true;
+                                        return accept;
+                                    }
                                     root.sel-active = false;
                                     root.paste-clipboard();
                                     return accept;
                                 }
                             }
+                            if event.modifiers.shift && event.text == Key.PageUp {
+                                root.scroll-terminal(-max(5, root.grid-rows / 2));
+                                return accept;
+                            }
+                            if event.modifiers.shift && event.text == Key.PageDown {
+                                root.scroll-terminal(max(5, root.grid-rows / 2));
+                                return accept;
+                            }
+                            if root.ai-control-active {
+                                // Block human typing while AI owns the terminal so both never collide.
+                                if event.text != "" {
+                                    root.human-blocked-flash = true;
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                            if !root.direct-input-mode {
+                                return reject;
+                            }
+                            root.cursor-blink-on = true;
 
                             root.sel-active = false;
 
@@ -1453,9 +1723,9 @@ export component StreamTerminalWindow inherits Window {
                             background: sp.fg;
                         }
 
-                        // Ghostty-style Cursor (Bar / Block / Underline / Hollow unfocused)
+                        // Ghostty-style Cursor (Bar / Block / Underline / Hollow unfocused; purple tint when AI owns control)
                         if root.running && root.cursor-visible && root.cursor-row >= 0 && root.cursor-row < root.grid-rows: Rectangle {
-                            private property <bool> focused: root.direct-input-mode && term-focus.has-focus;
+                            private property <bool> focused: root.ai-control-active || (root.direct-input-mode && term-focus.has-focus);
                             private property <bool> show-solid: self.focused && (!root.cursor-blinking || root.cursor-blink-on);
                             private property <int> eff-style: self.focused ? root.cursor-style : 3;
 
@@ -1468,16 +1738,71 @@ export component StreamTerminalWindow inherits Window {
                             height: self.eff-style == 2 ? 2px : root.cell-h - 1px;
                             border-radius: self.eff-style == 0 ? 1px : 1.5px;
                             background: self.eff-style == 3 ? transparent
-                                : self.eff-style == 1 ? #e2e8f078
-                                : #f8fafc;
+                                : root.ai-control-active
+                                    ? (self.eff-style == 1 ? #a78bfa78 : #c4b5fd)
+                                    : (self.eff-style == 1 ? #e2e8f078 : #f8fafc);
                             border-width: (self.eff-style == 1 || self.eff-style == 3) ? 1px : 0px;
-                            border-color: self.eff-style == 3 ? #64748b : #f8fafce6;
+                            border-color: self.eff-style == 3 ? #64748b
+                                : (root.ai-control-active ? #c4b5fde6 : #f8fafce6);
+                        }
+
+                        // Subtle top accent line while AI owns terminal control
+                        if root.ai-control-active: Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: 2px;
+                            background: #8b5cf6;
+                        }
+
+                        // Floating hint pill if human presses keys while AI owns terminal
+                        if root.ai-control-active && root.human-blocked-flash: Rectangle {
+                            x: max(12px, parent.width - self.width - 12px);
+                            y: 10px;
+                            width: 264px;
+                            height: 28px;
+                            border-radius: 7px;
+                            background: #2e1065e8;
+                            border-width: 1px;
+                            border-color: #8b5cf6;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 6px;
+                                alignment: center;
+                                Text {
+                                    text: FontAwesomeIcons.robot;
+                                    font-family: "Font Awesome 6 Free";
+                                    font-weight: 900;
+                                    font-size: 10.5px;
+                                    color: #c4b5fd;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "AI controls terminal — click to take back";
+                                    color: #f5f3ff;
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.ai-control-active = false;
+                                    root.human-blocked-flash = false;
+                                    root.set-ai-control(false);
+                                    if root.direct-input-mode {
+                                        term-focus.focus();
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
-                // Command box bar — ONLY visible when user toggles "$" off inline mode!
-                if !root.direct-input-mode: Rectangle {
+                // Command box bar — ONLY visible when user toggles "$" off inline mode AND Human owns control!
+                if !root.direct-input-mode && !root.ai-control-active: Rectangle {
                     height: 46px;
                     background: #131b2e;
                     Rectangle {
