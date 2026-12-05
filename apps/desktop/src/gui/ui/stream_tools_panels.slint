@@ -4,7 +4,7 @@ import { UiRadius } from "ui_radius.slint";
 import { SettingsDialog, SettingsButton, SettingsSelect, SettingsGroup, SettingsRow, SettingsToggleRow } from "settings_controls.slint";
 import { RoundedLineEdit } from "rounded_line_edit.slint";
 import { WorkbenchStyle } from "workbench_controls.slint";
-import { FontAwesomeIcons, IconButton, PrimaryButton, SecondaryButton, ImGuiFontStyle, ControlStyle, ButtonStyle, GlobalTooltipLayer } from "common.slint";
+import { FontAwesomeIcons, IconButton, PrimaryButton, SecondaryButton, ImGuiFontStyle, ControlStyle, ButtonStyle, GlobalTooltipLayer, GlobalTooltipState } from "common.slint";
 
 export struct BrowserBookmarkItem {
     id: string,
@@ -20,6 +20,85 @@ export struct AiChatItem {
     role: string,
     content: string,
     tool-name: string,
+}
+
+export struct TerminalSpanItem {
+    row: int,
+    col: int,
+    cells: int,
+    text: string,
+    fg: color,
+    bg: color,
+    has-bg: bool,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+component TerminalHeaderButton inherits Rectangle {
+    in property <string> label: "";
+    in property <string> icon: "";
+    in property <bool> monospace-label: false;
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <string> tooltip: "";
+    in property <color> text-color: #e2e8f0;
+    callback clicked;
+
+    private property <int> tip-seq: 0;
+    height: 26px;
+    border-radius: 6px;
+    background: !root.enabled ? #162032
+        : root.danger ? (touch.pressed ? #b91c1c : touch.has-hover ? #dc2626 : #1e293b)
+        : root.active ? (touch.pressed ? #1d4ed8 : touch.has-hover ? #2563eb : #0369a1)
+        : (touch.pressed ? #334155 : touch.has-hover ? #283548 : #1e293b);
+    border-width: 1px;
+    border-color: root.danger && touch.has-hover ? #ef4444
+        : root.active ? #38bdf8
+        : #334155;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    if root.icon != "": Text {
+        text: root.icon;
+        font-family: "Font Awesome 6 Free";
+        font-weight: 900;
+        font-size: 11px;
+        color: root.danger && touch.has-hover ? white : (root.active ? white : root.text-color);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.icon == "" && root.label != "": Text {
+        text: root.label;
+        font-family: root.monospace-label ? "Menlo" : ImGuiFontStyle.family;
+        font-size: root.monospace-label ? 12.5px : 10.5px;
+        font-weight: root.monospace-label ? 700 : 600;
+        color: root.active ? white : root.text-color;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            if self.has-hover && root.tooltip != "" {
+                GlobalTooltipState.owner-seq += 1;
+                root.tip-seq = GlobalTooltipState.owner-seq;
+                GlobalTooltipState.text = root.tooltip;
+                GlobalTooltipState.anchor-x = root.absolute-position.x;
+                GlobalTooltipState.anchor-y = root.absolute-position.y;
+                GlobalTooltipState.anchor-width = root.width;
+                GlobalTooltipState.anchor-height = root.height;
+                GlobalTooltipState.above = false;
+                GlobalTooltipState.align-left = false;
+                GlobalTooltipState.active = true;
+            } else if GlobalTooltipState.owner-seq == root.tip-seq {
+                GlobalTooltipState.active = false;
+            }
+        }
+    }
 }
 
 export component StreamAiSidebar inherits Rectangle {
@@ -766,16 +845,25 @@ export component StreamTerminalWindow inherits Window {
     title: root.target-label != "" ? "CrossDesk Terminal — " + root.target-label : "CrossDesk SSH Terminal";
     default-font-family: ImGuiFontStyle.family;
     icon: @image-url("../../../resources/linux/crossdesk_256x256.png");
-    preferred-width: root.chat-open ? 1060px : 740px;
-    preferred-height: 520px;
+    preferred-width: root.chat-open ? 1080px : 780px;
+    preferred-height: 540px;
     min-width: 520px;
-    min-height: 320px;
-    background: #0f172a;
+    max-width: 16384px;
+    min-height: 280px;
+    max-height: 16384px;
+    background: #0b1120;
 
     in property <string> target-label: "";
     in property <bool> running: false;
     in property <bool> using-ghostty-vt: false;
-    in property <string> terminal-text: "";
+    in property <[TerminalSpanItem]> terminal-spans;
+    in property <int> grid-cols: 100;
+    in property <int> grid-rows: 30;
+    in property <int> cursor-col: 0;
+    in property <int> cursor-row: 0;
+    in property <int> cursor-style: 1; // 0=bar, 1=block, 2=underline, 3=hollow
+    in property <bool> cursor-visible: true;
+    in property <bool> cursor-blinking: true;
     in property <int> output-revision: 0;
     in property <string> status-banner: "";
     in-out property <string> command-text: "";
@@ -797,6 +885,9 @@ export component StreamTerminalWindow inherits Window {
     callback send-raw-input(string);
     callback send-terminal-key(string, bool, bool);
     callback paste-clipboard;
+    callback copy-selection(int, int, int, int);
+    callback resize-terminal(int, int);
+    callback scroll-terminal(int);
     callback send-control(string);
     callback reconnect-terminal;
     callback clear-terminal;
@@ -808,523 +899,678 @@ export component StreamTerminalWindow inherits Window {
     callback ai-clear-chat;
     callback open-ai-settings;
 
+    // Exact monospace cell metrics
+    private property <length> pad-x: 10px;
+    private property <length> pad-y: 8px;
+    private property <length> cell-w: max(6px, cell-probe.preferred-width / 10);
+    private property <length> cell-h: max(15px, ceil(cell-probe.preferred-height / 1px) * 1px + 2px);
+
+    private property <int> computed-cols: clamp(floor((term-viewport.width - root.pad-x * 2) / root.cell-w), 40, 240);
+    private property <int> computed-rows: clamp(floor((term-viewport.height - root.pad-y * 2) / root.cell-h), 8, 120);
+    private property <int> sent-cols: 0;
+    private property <int> sent-rows: 0;
+
+    // Ghostty-style cursor blink state (stays solid while actively typing/receiving)
+    private property <bool> cursor-blink-on: true;
+
+    // Mouse cell-selection state
+    private property <bool> sel-dragging: false;
+    private property <bool> sel-active: false;
+    private property <int> sel-anchor-row: 0;
+    private property <int> sel-anchor-col: 0;
+    private property <int> sel-end-row: 0;
+    private property <int> sel-end-col: 0;
+    private property <bool> sel-forward: root.sel-anchor-row < root.sel-end-row
+        || (root.sel-anchor-row == root.sel-end-row && root.sel-anchor-col <= root.sel-end-col);
+    private property <int> norm-start-row: root.sel-forward ? root.sel-anchor-row : root.sel-end-row;
+    private property <int> norm-start-col: root.sel-forward ? root.sel-anchor-col : root.sel-end-col;
+    private property <int> norm-end-row: root.sel-forward ? root.sel-end-row : root.sel-anchor-row;
+    private property <int> norm-end-col: root.sel-forward ? root.sel-end-col : root.sel-anchor-col;
+
+    function sync-terminal-size() {
+        if term-viewport.width > 80px && term-viewport.height > 40px {
+            let c = root.computed-cols;
+            let r = root.computed-rows;
+            if c != root.sent-cols || r != root.sent-rows {
+                root.sent-cols = c;
+                root.sent-rows = r;
+                root.resize-terminal(c, r);
+            }
+        }
+    }
+
+    changed computed-cols => { root.sync-terminal-size(); }
+    changed computed-rows => { root.sync-terminal-size(); }
+    changed running => {
+        if root.running {
+            root.sent-cols = 0;
+            root.sent-rows = 0;
+            root.sync-terminal-size();
+        }
+    }
     changed direct-input-mode => {
         if root.direct-input-mode {
             term-focus.focus();
         }
+        root.sync-terminal-size();
+    }
+    changed output-revision => {
+        root.cursor-blink-on = true;
     }
 
-    changed output-revision => {
-        if term-scroll.viewport-height > term-scroll.visible-height {
-            term-scroll.viewport-y = term-scroll.visible-height - term-scroll.viewport-height;
+    // Hidden 10-char monospace metric probe
+    cell-probe := Text {
+        visible: false;
+        x: -1000px;
+        y: -1000px;
+        text: "MMMMMMMMMM";
+        font-family: "Menlo";
+        font-size: 12.5px;
+    }
+
+    // Ghostty-style 530ms cursor blink timer
+    cursor-blink-timer := Timer {
+        interval: 530ms;
+        running: root.running && root.direct-input-mode && root.cursor-visible
+            && root.cursor-blinking && term-focus.has-focus;
+        triggered => {
+            root.cursor-blink-on = !root.cursor-blink-on;
         }
     }
 
-    HorizontalLayout {
-        width: parent.width;
-        height: parent.height;
-        spacing: 0px;
+    // Keep Window sizing decoupled from dynamic child layout constraints so macOS/Linux/Win
+    // allow smooth resizing in both horizontal AND vertical directions.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #0b1120;
 
-        // Left: Interactive SSH Terminal
-        VerticalLayout {
-            horizontal-stretch: 1;
+        HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
             spacing: 0px;
 
-            // Terminal Header Toolbar
-            Rectangle {
-                height: 44px;
-                background: #162032;
-                HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 10px;
-                    spacing: 8px;
+            // Left: Interactive Ghostty-backed SSH Terminal
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 0px;
 
-                    Text {
-                        width: 18px;
-                        text: FontAwesomeIcons.terminal;
-                        font-family: "Font Awesome 6 Free";
-                        font-weight: 900;
-                        font-size: 13px;
-                        color: #60a5fa;
-                        vertical-alignment: center;
-                        horizontal-alignment: center;
-                    }
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        alignment: center;
-                        spacing: 1px;
+                // Terminal Header Toolbar
+                Rectangle {
+                    height: 40px;
+                    background: #131b2e;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 6px;
+
                         Text {
-                            text: root.target-label != "" ? root.target-label : "SSH Terminal";
-                            color: #f1f5f9;
-                            font-size: 12.5px;
-                            font-weight: 600;
-                            overflow: elide;
+                            width: 18px;
+                            text: FontAwesomeIcons.terminal;
+                            font-family: "Font Awesome 6 Free";
+                            font-weight: 900;
+                            font-size: 13px;
+                            color: #60a5fa;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
                         }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            alignment: start;
-                            Rectangle {
-                                y: 3px;
-                                width: 7px;
-                                height: 7px;
-                                border-radius: 3.5px;
-                                background: root.running ? #22c55e : #94a3b8;
-                            }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 1px;
                             Text {
-                                text: root.running
-                                    ? (root.using-ghostty-vt ? "Connected · Live MCP · libghostty-vt" : "Connected · Live MCP Terminal")
-                                    : "Disconnected";
-                                color: #94a3b8;
-                                font-size: 10.5px;
+                                text: root.target-label != "" ? root.target-label : "SSH Terminal";
+                                color: #f1f5f9;
+                                font-size: 12px;
+                                font-weight: 600;
                                 overflow: elide;
                             }
-                        }
-                    }
-
-                    // Ctrl+C button
-                    Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        width: 52px;
-                        height: 26px;
-                        border-radius: 6px;
-                        background: ctrlc-touch.pressed ? #334155 : ctrlc-touch.has-hover ? #283548 : #1e293b;
-                        border-width: 1px;
-                        border-color: #334155;
-                        Text {
-                            text: "Ctrl+C";
-                            color: #e2e8f0;
-                            font-size: 10.5px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        ctrlc-touch := TouchArea {
-                            enabled: root.running;
-                            mouse-cursor: pointer;
-                            clicked => { root.send-control("ctrl_c"); }
-                        }
-                    }
-
-                    // Reconnect button
-                    Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        width: 28px;
-                        height: 26px;
-                        border-radius: 6px;
-                        background: rec-touch.pressed ? #334155 : rec-touch.has-hover ? #283548 : #1e293b;
-                        border-width: 1px;
-                        border-color: #334155;
-                        Text {
-                            text: FontAwesomeIcons.rotate;
-                            font-family: "Font Awesome 6 Free";
-                            font-weight: 900;
-                            font-size: 11px;
-                            color: #e2e8f0;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        rec-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.reconnect-terminal(); }
-                        }
-                    }
-
-                    // Clear button
-                    Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        width: 28px;
-                        height: 26px;
-                        border-radius: 6px;
-                        background: clr-touch.pressed ? #334155 : clr-touch.has-hover ? #283548 : #1e293b;
-                        border-width: 1px;
-                        border-color: #334155;
-                        Text {
-                            text: FontAwesomeIcons.trash-can;
-                            font-family: "Font Awesome 6 Free";
-                            font-weight: 900;
-                            font-size: 11px;
-                            color: #e2e8f0;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        clr-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.clear-terminal(); }
-                        }
-                    }
-
-                    // External terminal launch button
-                    Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        width: 28px;
-                        height: 26px;
-                        border-radius: 6px;
-                        background: ext-touch.pressed ? #334155 : ext-touch.has-hover ? #283548 : #1e293b;
-                        border-width: 1px;
-                        border-color: #334155;
-                        Text {
-                            text: FontAwesomeIcons.arrow-up-right-from-square;
-                            font-family: "Font Awesome 6 Free";
-                            font-weight: 900;
-                            font-size: 11px;
-                            color: #e2e8f0;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        ext-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.open-external-terminal(); }
-                        }
-                    }
-
-                    // AI Chat toggle button (terminal-aware chat with full MCP)
-                    Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        width: 78px;
-                        height: 28px;
-                        border-radius: 6px;
-                        background: root.chat-open
-                            ? (chat-touch.pressed ? #1d4ed8 : chat-touch.has-hover ? #2563eb : #3b82f6)
-                            : (chat-touch.pressed ? #334155 : chat-touch.has-hover ? #283548 : #1e293b);
-                        border-width: 1px;
-                        border-color: root.chat-open ? #60a5fa : #475569;
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            spacing: 5px;
-                            alignment: center;
-                            Text {
-                                text: FontAwesomeIcons.wand-magic-sparkles;
-                                font-family: "Font Awesome 6 Free";
-                                font-weight: 900;
-                                font-size: 11.5px;
-                                color: root.chat-open ? white : #93c5fd;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: "AI Chat";
-                                color: white;
-                                font-size: 11.5px;
-                                font-weight: 600;
-                                vertical-alignment: center;
+                            HorizontalLayout {
+                                spacing: 5px;
+                                alignment: start;
+                                Rectangle {
+                                    y: 3px;
+                                    width: 6.5px;
+                                    height: 6.5px;
+                                    border-radius: 3.25px;
+                                    background: root.running ? #22c55e : #94a3b8;
+                                }
+                                Text {
+                                    text: root.running
+                                        ? (root.using-ghostty-vt
+                                            ? "Connected · libghostty-vt · " + root.grid-cols + "×" + root.grid-rows
+                                            : "Connected · Live MCP · " + root.grid-cols + "×" + root.grid-rows)
+                                        : "Disconnected";
+                                    color: #94a3b8;
+                                    font-size: 10px;
+                                    overflow: elide;
+                                }
                             }
                         }
-                        chat-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.chat-open = !root.chat-open; }
-                        }
-                    }
 
-                    // Close (X) button
-                    Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        width: 28px;
-                        height: 26px;
-                        border-radius: 6px;
-                        background: close-term-touch.pressed ? #b91c1c : close-term-touch.has-hover ? #dc2626 : #1e293b;
-                        border-width: 1px;
-                        border-color: close-term-touch.has-hover ? #ef4444 : #334155;
-                        Text {
-                            text: FontAwesomeIcons.xmark;
-                            font-family: "Font Awesome 6 Free";
-                            font-weight: 900;
-                            font-size: 12px;
-                            color: close-term-touch.has-hover ? white : #cbd5e1;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        close-term-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.close-terminal(); }
-                        }
-                    }
-                }
-                Rectangle {
-                    y: parent.height - 1px;
-                    width: parent.width;
-                    height: 1px;
-                    background: #1e293b;
-                }
-            }
-
-            if root.status-banner != "": Rectangle {
-                height: 26px;
-                background: #1e293b;
-                Text {
-                    x: 12px;
-                    width: parent.width - 24px;
-                    height: parent.height;
-                    text: root.status-banner;
-                    color: #fbbf24;
-                    font-size: 11px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-            }
-
-            // Live Terminal Output Screen (interactive direct TTY keyboard when direct-input-mode is true)
-            Rectangle {
-                vertical-stretch: 1;
-                background: #0b1120;
-                border-width: root.direct-input-mode && (term-focus.has-focus || term-output.has-focus) ? 1px : 0px;
-                border-color: #2563eb;
-                clip: true;
-
-                term-focus := FocusScope {
-                    width: parent.width;
-                    height: parent.height;
-                    init => {
-                        if root.direct-input-mode {
-                            term-output.focus();
-                        }
-                    }
-                    capture-key-pressed(event) => {
-                        if !root.direct-input-mode || !root.running {
-                            return reject;
-                        }
-                        if event.modifiers.meta {
-                            if event.text == "c" || event.text == "C" {
-                                term-output.copy();
-                                return accept;
-                            }
-                            if event.text == "a" || event.text == "A" {
-                                term-output.select-all();
-                                return accept;
-                            }
-                            if event.text == "v" || event.text == "V" {
-                                root.paste-clipboard();
-                                return accept;
-                            }
-                            if event.text == "k" || event.text == "K" {
-                                root.clear-terminal();
-                                return accept;
-                            }
-                            if event.text == "w" || event.text == "W" {
-                                root.close-terminal();
-                                return accept;
-                            }
-                            return reject;
-                        }
-                        if event.modifiers.control && event.modifiers.shift {
-                            if event.text == "c" || event.text == "C" {
-                                term-output.copy();
-                                return accept;
-                            }
-                            if event.text == "v" || event.text == "V" {
-                                root.paste-clipboard();
-                                return accept;
-                            }
-                        }
-                        if event.text == Key.Return {
-                            root.send-raw-input("\u{000d}");
-                            return accept;
-                        }
-                        if event.text == Key.Backspace {
-                            root.send-raw-input("\u{007f}");
-                            return accept;
-                        }
-                        if event.text == Key.Delete {
-                            root.send-raw-input("\u{001b}[3~");
-                            return accept;
-                        }
-                        if event.text == Key.Tab {
-                            root.send-raw-input("\u{0009}");
-                            return accept;
-                        }
-                        if event.text == Key.Escape {
-                            root.send-raw-input("\u{001b}");
-                            return accept;
-                        }
-                        if event.text == Key.UpArrow {
-                            root.send-raw-input("\u{001b}[A");
-                            return accept;
-                        }
-                        if event.text == Key.DownArrow {
-                            root.send-raw-input("\u{001b}[B");
-                            return accept;
-                        }
-                        if event.text == Key.RightArrow {
-                            root.send-raw-input("\u{001b}[C");
-                            return accept;
-                        }
-                        if event.text == Key.LeftArrow {
-                            root.send-raw-input("\u{001b}[D");
-                            return accept;
-                        }
-                        if event.text == Key.Home {
-                            root.send-raw-input("\u{001b}[H");
-                            return accept;
-                        }
-                        if event.text == Key.End {
-                            root.send-raw-input("\u{001b}[F");
-                            return accept;
-                        }
-                        if event.text == Key.PageUp {
-                            root.send-raw-input("\u{001b}[5~");
-                            return accept;
-                        }
-                        if event.text == Key.PageDown {
-                            root.send-raw-input("\u{001b}[6~");
-                            return accept;
-                        }
-                        if event.text != "" {
-                            root.send-terminal-key(event.text, event.modifiers.control, event.modifiers.alt);
-                            return accept;
-                        }
-                        return reject;
-                    }
-
-                    term-scroll := ScrollView {
-                        width: parent.width;
-                        height: parent.height;
-                        viewport-width: self.visible-width;
-                        horizontal-scrollbar-policy: always-off;
-                        term-content := VerticalLayout {
-                            width: term-scroll.visible-width;
-                            min-height: term-scroll.visible-height;
-                            padding: 12px;
-                            padding-right: 18px;
-                            alignment: start;
-                            term-output := TextInput {
-                                width: parent.width - 30px;
-                                read-only: true;
-                                single-line: false;
-                                wrap: word-wrap;
-                                text: root.terminal-text + (root.direct-input-mode && root.running && (term-focus.has-focus || self.has-focus) ? "▋" : "");
-                                color: #e2e8f0;
-                                selection-background-color: #2563eb;
-                                selection-foreground-color: white;
-                                font-family: "Menlo";
-                                font-size: 12px;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Bottom bar: clickable "$" toggles between inline direct terminal input and command textbox
-            Rectangle {
-                height: root.direct-input-mode ? 34px : 48px;
-                background: #162032;
-                Rectangle {
-                    y: 0px;
-                    width: parent.width;
-                    height: 1px;
-                    background: #1e293b;
-                }
-                HorizontalLayout {
-                    padding: root.direct-input-mode ? 5px : 8px;
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    spacing: 8px;
-                    Rectangle {
-                        width: 28px;
-                        height: root.direct-input-mode ? 24px : 32px;
-                        border-radius: UiRadius.control;
-                        background: root.direct-input-mode
-                            ? (dollar-toggle.pressed ? #0284c7 : dollar-toggle.has-hover ? #0ea5e9 : #0369a1)
-                            : (dollar-toggle.pressed ? #334155 : dollar-toggle.has-hover ? #1e293b : #0f172a);
-                        border-width: 1px;
-                        border-color: root.direct-input-mode ? #38bdf8 : #334155;
-                        Text {
-                            text: "$";
-                            color: root.direct-input-mode ? white : #38bdf8;
-                            font-family: "Menlo";
-                            font-size: 13px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        dollar-toggle := TouchArea {
-                            mouse-cursor: pointer;
+                        // "$" Toggle button (moved into top toolbar so inline mode has no bottom statusbar)
+                        TerminalHeaderButton {
+                            y: (parent.height - self.height) / 2;
+                            width: 28px;
+                            label: "$";
+                            monospace-label: true;
+                            active: !root.direct-input-mode;
+                            text-color: #38bdf8;
+                            tooltip: root.direct-input-mode
+                                ? "Show command box (currently inline Ghostty mode)"
+                                : "Hide command box & return to inline terminal";
                             clicked => {
                                 root.direct-input-mode = !root.direct-input-mode;
                                 if root.direct-input-mode {
-                                    term-output.focus();
+                                    term-focus.focus();
+                                }
+                            }
+                        }
+
+                        // Ctrl+C button
+                        TerminalHeaderButton {
+                            y: (parent.height - self.height) / 2;
+                            width: 50px;
+                            label: "Ctrl+C";
+                            enabled: root.running;
+                            tooltip: "Send Ctrl+C (SIGINT)";
+                            clicked => { root.send-control("ctrl_c"); }
+                        }
+
+                        // Reconnect button
+                        TerminalHeaderButton {
+                            y: (parent.height - self.height) / 2;
+                            width: 28px;
+                            icon: FontAwesomeIcons.rotate;
+                            tooltip: "Reconnect SSH session";
+                            clicked => { root.reconnect-terminal(); }
+                        }
+
+                        // Clear button
+                        TerminalHeaderButton {
+                            y: (parent.height - self.height) / 2;
+                            width: 28px;
+                            icon: FontAwesomeIcons.trash-can;
+                            tooltip: "Clear terminal";
+                            clicked => { root.clear-terminal(); }
+                        }
+
+                        // External terminal launch button
+                        TerminalHeaderButton {
+                            y: (parent.height - self.height) / 2;
+                            width: 28px;
+                            icon: FontAwesomeIcons.arrow-up-right-from-square;
+                            tooltip: "Open in external terminal";
+                            clicked => { root.open-external-terminal(); }
+                        }
+
+                        // AI Chat toggle button (terminal-aware chat with full MCP)
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 76px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: root.chat-open
+                                ? (chat-touch.pressed ? #1d4ed8 : chat-touch.has-hover ? #2563eb : #3b82f6)
+                                : (chat-touch.pressed ? #334155 : chat-touch.has-hover ? #283548 : #1e293b);
+                            border-width: 1px;
+                            border-color: root.chat-open ? #60a5fa : #475569;
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                spacing: 5px;
+                                alignment: center;
+                                Text {
+                                    text: FontAwesomeIcons.wand-magic-sparkles;
+                                    font-family: "Font Awesome 6 Free";
+                                    font-weight: 900;
+                                    font-size: 11px;
+                                    color: root.chat-open ? white : #93c5fd;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "AI Chat";
+                                    color: white;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            chat-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.chat-open = !root.chat-open; }
+                            }
+                        }
+
+                        // Close (X) button
+                        TerminalHeaderButton {
+                            y: (parent.height - self.height) / 2;
+                            width: 28px;
+                            icon: FontAwesomeIcons.xmark;
+                            danger: true;
+                            text-color: #cbd5e1;
+                            tooltip: "Close terminal";
+                            clicked => { root.close-terminal(); }
+                        }
+                    }
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: parent.width;
+                        height: 1px;
+                        background: #1e293b;
+                    }
+                }
+
+                if root.status-banner != "": Rectangle {
+                    height: 24px;
+                    background: #1e293b;
+                    Text {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        text: root.status-banner;
+                        color: #fbbf24;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                // True-Color libghostty-vt RenderState Viewport (full-bleed in inline mode)
+                term-viewport := Rectangle {
+                    vertical-stretch: 1;
+                    background: #0b1120;
+                    clip: true;
+
+                    term-focus := FocusScope {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        init => {
+                            if root.direct-input-mode {
+                                self.focus();
+                            }
+                            root.sync-terminal-size();
+                        }
+                        changed has-focus => {
+                            if self.has-focus {
+                                root.cursor-blink-on = true;
+                            }
+                        }
+                        capture-key-pressed(event) => {
+                            if !root.direct-input-mode || !root.running {
+                                return reject;
+                            }
+                            root.cursor-blink-on = true;
+                            if event.modifiers.meta {
+                                if event.text == "c" || event.text == "C" {
+                                    if root.sel-active {
+                                        root.copy-selection(
+                                            root.norm-start-row, root.norm-start-col,
+                                            root.norm-end-row, root.norm-end-col);
+                                        root.sel-active = false;
+                                    }
+                                    return accept;
+                                }
+                                if event.text == "a" || event.text == "A" {
+                                    root.sel-anchor-row = 0;
+                                    root.sel-anchor-col = 0;
+                                    root.sel-end-row = max(0, root.grid-rows - 1);
+                                    root.sel-end-col = max(0, root.grid-cols - 1);
+                                    root.sel-active = true;
+                                    return accept;
+                                }
+                                if event.text == "v" || event.text == "V" {
+                                    root.sel-active = false;
+                                    root.paste-clipboard();
+                                    return accept;
+                                }
+                                if event.text == "k" || event.text == "K" {
+                                    root.sel-active = false;
+                                    root.clear-terminal();
+                                    return accept;
+                                }
+                                if event.text == "w" || event.text == "W" {
+                                    root.close-terminal();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                            if event.modifiers.control && event.modifiers.shift {
+                                if event.text == "c" || event.text == "C" {
+                                    if root.sel-active {
+                                        root.copy-selection(
+                                            root.norm-start-row, root.norm-start-col,
+                                            root.norm-end-row, root.norm-end-col);
+                                        root.sel-active = false;
+                                    }
+                                    return accept;
+                                }
+                                if event.text == "v" || event.text == "V" {
+                                    root.sel-active = false;
+                                    root.paste-clipboard();
+                                    return accept;
+                                }
+                            }
+
+                            root.sel-active = false;
+
+                            if event.text == Key.Return {
+                                root.send-raw-input("\u{000d}");
+                                return accept;
+                            }
+                            if event.text == Key.Backspace {
+                                root.send-raw-input(event.modifiers.alt ? "\u{001b}\u{007f}" : "\u{007f}");
+                                return accept;
+                            }
+                            if event.text == Key.Delete {
+                                root.send-raw-input("\u{001b}[3~");
+                                return accept;
+                            }
+                            if event.text == Key.Insert {
+                                root.send-raw-input("\u{001b}[2~");
+                                return accept;
+                            }
+                            if event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift) {
+                                root.send-raw-input("\u{001b}[Z");
+                                return accept;
+                            }
+                            if event.text == Key.Tab {
+                                root.send-raw-input("\u{0009}");
+                                return accept;
+                            }
+                            if event.text == Key.Escape {
+                                root.send-raw-input("\u{001b}");
+                                return accept;
+                            }
+                            if event.text == Key.UpArrow {
+                                root.send-raw-input(event.modifiers.control ? "\u{001b}[1;5A"
+                                    : event.modifiers.alt ? "\u{001b}[1;3A"
+                                    : event.modifiers.shift ? "\u{001b}[1;2A" : "\u{001b}[A");
+                                return accept;
+                            }
+                            if event.text == Key.DownArrow {
+                                root.send-raw-input(event.modifiers.control ? "\u{001b}[1;5B"
+                                    : event.modifiers.alt ? "\u{001b}[1;3B"
+                                    : event.modifiers.shift ? "\u{001b}[1;2B" : "\u{001b}[B");
+                                return accept;
+                            }
+                            if event.text == Key.RightArrow {
+                                root.send-raw-input(event.modifiers.control ? "\u{001b}[1;5C"
+                                    : event.modifiers.alt ? "\u{001b}[1;3C"
+                                    : event.modifiers.shift ? "\u{001b}[1;2C" : "\u{001b}[C");
+                                return accept;
+                            }
+                            if event.text == Key.LeftArrow {
+                                root.send-raw-input(event.modifiers.control ? "\u{001b}[1;5D"
+                                    : event.modifiers.alt ? "\u{001b}[1;3D"
+                                    : event.modifiers.shift ? "\u{001b}[1;2D" : "\u{001b}[D");
+                                return accept;
+                            }
+                            if event.text == Key.Home {
+                                root.send-raw-input("\u{001b}[H");
+                                return accept;
+                            }
+                            if event.text == Key.End {
+                                root.send-raw-input("\u{001b}[F");
+                                return accept;
+                            }
+                            if event.text == Key.PageUp {
+                                if event.modifiers.shift {
+                                    root.scroll-terminal(-max(5, root.grid-rows / 2));
+                                } else {
+                                    root.send-raw-input("\u{001b}[5~");
+                                }
+                                return accept;
+                            }
+                            if event.text == Key.PageDown {
+                                if event.modifiers.shift {
+                                    root.scroll-terminal(max(5, root.grid-rows / 2));
+                                } else {
+                                    root.send-raw-input("\u{001b}[6~");
+                                }
+                                return accept;
+                            }
+                            if event.text == Key.F1 { root.send-raw-input("\u{001b}OP"); return accept; }
+                            if event.text == Key.F2 { root.send-raw-input("\u{001b}OQ"); return accept; }
+                            if event.text == Key.F3 { root.send-raw-input("\u{001b}OR"); return accept; }
+                            if event.text == Key.F4 { root.send-raw-input("\u{001b}OS"); return accept; }
+                            if event.text == Key.F5 { root.send-raw-input("\u{001b}[15~"); return accept; }
+                            if event.text == Key.F6 { root.send-raw-input("\u{001b}[17~"); return accept; }
+                            if event.text == Key.F7 { root.send-raw-input("\u{001b}[18~"); return accept; }
+                            if event.text == Key.F8 { root.send-raw-input("\u{001b}[19~"); return accept; }
+                            if event.text == Key.F9 { root.send-raw-input("\u{001b}[20~"); return accept; }
+                            if event.text == Key.F10 { root.send-raw-input("\u{001b}[21~"); return accept; }
+                            if event.text == Key.F11 { root.send-raw-input("\u{001b}[23~"); return accept; }
+                            if event.text == Key.F12 { root.send-raw-input("\u{001b}[24~"); return accept; }
+                            if event.text != "" {
+                                root.send-terminal-key(event.text, event.modifiers.control, event.modifiers.alt);
+                                return accept;
+                            }
+                            return reject;
+                        }
+
+                        // Mouse click focus, drag cell selection & wheel scrollback
+                        term-touch := TouchArea {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            mouse-cursor: text;
+                            pointer-event(event) => {
+                                if event.button == PointerEventButton.left {
+                                    if event.kind == PointerEventKind.down {
+                                        if root.direct-input-mode {
+                                            term-focus.focus();
+                                        }
+                                        let col = clamp(floor((self.mouse-x - root.pad-x) / root.cell-w), 0, max(0, root.grid-cols - 1));
+                                        let row = clamp(floor((self.mouse-y - root.pad-y) / root.cell-h), 0, max(0, root.grid-rows - 1));
+                                        root.sel-anchor-row = row;
+                                        root.sel-anchor-col = col;
+                                        root.sel-end-row = row;
+                                        root.sel-end-col = col;
+                                        root.sel-dragging = true;
+                                        root.sel-active = false;
+                                    } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                                        root.sel-dragging = false;
+                                    }
+                                }
+                            }
+                            moved => {
+                                if root.sel-dragging {
+                                    let col = clamp(floor((self.mouse-x - root.pad-x) / root.cell-w), 0, max(0, root.grid-cols - 1));
+                                    let row = clamp(floor((self.mouse-y - root.pad-y) / root.cell-h), 0, max(0, root.grid-rows - 1));
+                                    root.sel-end-row = row;
+                                    root.sel-end-col = col;
+                                    root.sel-active = (row != root.sel-anchor-row || col != root.sel-anchor-col);
+                                }
+                            }
+                            scroll-event(event) => {
+                                if event.delta-y != 0px {
+                                    let lines = event.delta-y > 0px ? -3 : 3;
+                                    root.scroll-terminal(lines);
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+
+                        // Background highlights for styled spans
+                        for sp in root.terminal-spans: Rectangle {
+                            visible: sp.has-bg;
+                            x: root.pad-x + sp.col * root.cell-w;
+                            y: root.pad-y + sp.row * root.cell-h;
+                            width: sp.cells * root.cell-w + 0.5px;
+                            height: root.cell-h;
+                            background: sp.bg;
+                        }
+
+                        // Mouse drag selection highlight rows
+                        if root.sel-active: Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            for r in root.grid-rows: Rectangle {
+                                visible: r >= root.norm-start-row && r <= root.norm-end-row;
+                                private property <int> c0: r == root.norm-start-row ? root.norm-start-col : 0;
+                                private property <int> c1: r == root.norm-end-row ? root.norm-end-col : max(0, root.grid-cols - 1);
+                                x: root.pad-x + self.c0 * root.cell-w;
+                                y: root.pad-y + r * root.cell-h;
+                                width: max(1, self.c1 - self.c0 + 1) * root.cell-w;
+                                height: root.cell-h;
+                                background: #2563eb66;
+                            }
+                        }
+
+                        // True-color styled terminal text spans
+                        for sp in root.terminal-spans: Text {
+                            x: root.pad-x + sp.col * root.cell-w;
+                            y: root.pad-y + sp.row * root.cell-h;
+                            height: root.cell-h;
+                            text: sp.text;
+                            color: sp.fg;
+                            font-family: "Menlo";
+                            font-size: 12.5px;
+                            font-weight: sp.bold ? 700 : 400;
+                            font-italic: sp.italic;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                        }
+
+                        // Underline decorations
+                        for sp in root.terminal-spans: Rectangle {
+                            visible: sp.underline;
+                            x: root.pad-x + sp.col * root.cell-w;
+                            y: root.pad-y + (sp.row + 1) * root.cell-h - 2px;
+                            width: sp.cells * root.cell-w;
+                            height: 1px;
+                            background: sp.fg;
+                        }
+
+                        // Ghostty-style Cursor (Bar / Block / Underline / Hollow unfocused)
+                        if root.running && root.cursor-visible && root.cursor-row >= 0 && root.cursor-row < root.grid-rows: Rectangle {
+                            private property <bool> focused: root.direct-input-mode && term-focus.has-focus;
+                            private property <bool> show-solid: self.focused && (!root.cursor-blinking || root.cursor-blink-on);
+                            private property <int> eff-style: self.focused ? root.cursor-style : 3;
+
+                            visible: !self.focused || self.show-solid;
+                            x: root.pad-x + clamp(root.cursor-col, 0, max(0, root.grid-cols - 1)) * root.cell-w;
+                            y: self.eff-style == 2
+                                ? root.pad-y + (root.cursor-row + 1) * root.cell-h - 2.5px
+                                : root.pad-y + root.cursor-row * root.cell-h + 0.5px;
+                            width: self.eff-style == 0 ? 2px : root.cell-w;
+                            height: self.eff-style == 2 ? 2px : root.cell-h - 1px;
+                            border-radius: self.eff-style == 0 ? 1px : 1.5px;
+                            background: self.eff-style == 3 ? transparent
+                                : self.eff-style == 1 ? #e2e8f078
+                                : #f8fafc;
+                            border-width: (self.eff-style == 1 || self.eff-style == 3) ? 1px : 0px;
+                            border-color: self.eff-style == 3 ? #64748b : #f8fafce6;
+                        }
+                    }
+                }
+
+                // Command box bar — ONLY visible when user toggles "$" off inline mode!
+                if !root.direct-input-mode: Rectangle {
+                    height: 46px;
+                    background: #131b2e;
+                    Rectangle {
+                        y: 0px;
+                        width: parent.width;
+                        height: 1px;
+                        background: #1e293b;
+                    }
+                    HorizontalLayout {
+                        padding: 7px;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        Text {
+                            width: 14px;
+                            text: "$";
+                            color: #38bdf8;
+                            font-family: "Menlo";
+                            font-size: 13px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                        RoundedLineEdit {
+                            horizontal-stretch: 1;
+                            height: 32px;
+                            text <=> root.command-text;
+                            placeholder-text: root.running ? "Enter command and press Enter… (click $ in toolbar for inline mode)" : "Session disconnected — click Reconnect";
+                            enabled: root.running;
+                            accepted => {
+                                if root.running {
+                                    let cmd = root.command-text;
+                                    root.command-text = "";
+                                    root.send-command(cmd);
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width: 60px;
+                            height: 32px;
+                            border-radius: UiRadius.control;
+                            background: !root.running ? #1e293b
+                                : run-touch.pressed ? #1d4ed8
+                                : run-touch.has-hover ? #2563eb : #3275dc;
+                            Text {
+                                text: "Run";
+                                color: root.running ? white : #64748b;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            run-touch := TouchArea {
+                                enabled: root.running;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    let cmd = root.command-text;
+                                    root.command-text = "";
+                                    root.send-command(cmd);
                                 }
                             }
                         }
                     }
-                    if root.direct-input-mode: Text {
-                        horizontal-stretch: 1;
-                        text: (term-focus.has-focus || term-output.has-focus)
-                            ? "Inline terminal input active (arrows, Tab, Ctrl+C, Cmd+C/Ctrl+Shift+C copy) — click $ for command box"
-                            : "Click terminal to type inline — or click $ for command box";
-                        color: (term-focus.has-focus || term-output.has-focus) ? #93c5fd : #94a3b8;
-                        font-size: 10.5px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    if !root.direct-input-mode: RoundedLineEdit {
-                        horizontal-stretch: 1;
-                        height: 32px;
-                        text <=> root.command-text;
-                        placeholder-text: root.running ? "Enter command and press Enter… (or click $ for inline input)" : "Session disconnected — click Reconnect";
-                        enabled: root.running;
-                        accepted => {
-                            if root.running {
-                                let cmd = root.command-text;
-                                root.command-text = "";
-                                root.send-command(cmd);
-                            }
-                        }
-                    }
-                    if !root.direct-input-mode: Rectangle {
-                        width: 60px;
-                        height: 32px;
-                        border-radius: UiRadius.control;
-                        background: !root.running ? #1e293b
-                            : run-touch.pressed ? #1d4ed8
-                            : run-touch.has-hover ? #2563eb : #3275dc;
-                        Text {
-                            text: "Run";
-                            color: root.running ? white : #64748b;
-                            font-size: 12px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        run-touch := TouchArea {
-                            enabled: root.running;
-                            mouse-cursor: pointer;
-                            clicked => {
-                                let cmd = root.command-text;
-                                root.command-text = "";
-                                root.send-command(cmd);
-                            }
-                        }
-                    }
                 }
             }
-        }
 
-        // Right: Attached Terminal-Aware AI Chat Sidebar (with full MCP access)
-        if root.chat-open: StreamAiSidebar {
-            width: 340px;
-            height: parent.height;
-            header-title: "Terminal AI";
-            empty-hint: "Focused on this live terminal with full CrossDesk MCP access. AI reads incremental terminal output and runs commands directly here.";
-            quick-prompts: [
-                "Summarize the latest output in this terminal",
-                "Check disk, memory & load in this terminal",
-                "Diagnose the last error shown in this terminal",
-                "Take a screenshot of the remote desktop",
-            ];
-            provider-label: root.ai-provider-label;
-            model-label: root.ai-model-label;
-            has-api-key: root.ai-has-api-key;
-            busy: root.ai-busy;
-            status-text: root.ai-status-text;
-            continue-prompt-open: root.ai-continue-prompt-open;
-            continue-prompt-text: root.ai-continue-prompt-text;
-            messages: root.ai-messages;
-            draft-text <=> root.ai-draft-text;
-            send-message(text) => { root.ai-send-message(text); }
-            stop-generation => { root.ai-stop-generation(); }
-            respond-continue-prompt(ok) => { root.ai-respond-continue(ok); }
-            clear-chat => { root.ai-clear-chat(); }
-            open-ai-settings => { root.open-ai-settings(); }
-            close-sidebar => { root.chat-open = false; }
+            // Right: Attached Terminal-Aware AI Chat Sidebar (with full MCP access)
+            if root.chat-open: StreamAiSidebar {
+                width: 340px;
+                header-title: "Terminal AI";
+                empty-hint: "Focused on this live terminal with full CrossDesk MCP access. AI reads incremental terminal output and runs commands directly here.";
+                quick-prompts: [
+                    "Summarize the latest output in this terminal",
+                    "Check disk, memory & load in this terminal",
+                    "Diagnose the last error shown in this terminal",
+                    "Take a screenshot of the remote desktop",
+                ];
+                provider-label: root.ai-provider-label;
+                model-label: root.ai-model-label;
+                has-api-key: root.ai-has-api-key;
+                busy: root.ai-busy;
+                status-text: root.ai-status-text;
+                continue-prompt-open: root.ai-continue-prompt-open;
+                continue-prompt-text: root.ai-continue-prompt-text;
+                messages: root.ai-messages;
+                draft-text <=> root.ai-draft-text;
+                send-message(text) => { root.ai-send-message(text); }
+                stop-generation => { root.ai-stop-generation(); }
+                respond-continue-prompt(ok) => { root.ai-respond-continue(ok); }
+                clear-chat => { root.ai-clear-chat(); }
+                open-ai-settings => { root.open-ai-settings(); }
+                close-sidebar => { root.chat-open = false; }
+            }
         }
     }
 

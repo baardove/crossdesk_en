@@ -1177,6 +1177,8 @@ struct GuiApplication::StreamView {
   bool last_ai_sidebar_open = false;
   std::shared_ptr<SshTerminalSession> terminal_session;
   std::optional<slint::ComponentHandle<ui::StreamTerminalWindow>> terminal_window;
+  std::shared_ptr<slint::VectorModel<ui::TerminalSpanItem>> terminal_spans_model =
+      std::make_shared<slint::VectorModel<ui::TerminalSpanItem>>();
   uint64_t terminal_last_revision = 0;
   bool terminal_last_running = false;
   std::shared_ptr<slint::VectorModel<ui::AiChatItem>> terminal_ai_messages_model =
@@ -1253,7 +1255,10 @@ struct GuiApplication::StreamView {
       terminal_ai_continue_waiter->cv.notify_all();
     }
     if (terminal_ai_worker.joinable()) terminal_ai_worker.join();
-    if (terminal_session) terminal_session->Stop();
+    if (terminal_session) {
+      terminal_session->SetOnOutputCallback(nullptr);
+      terminal_session->Stop();
+    }
     if (terminal_window) (*terminal_window)->hide();
 #if defined(__APPLE__)
     if (titlebar_toolbar_attached) {
@@ -5395,8 +5400,18 @@ bool GuiApplication::EnsureStreamTerminalStarted(
           ? port_override
           : (ov.ssh_port > 0 ? ov.ssh_port : config_center_->GetSshDefaultPort());
 
+  const std::string remote_id = view.session->remote_id_;
   if (!view.terminal_session) {
     view.terminal_session = std::make_shared<SshTerminalSession>();
+    auto alive = ui_->alive;
+    view.terminal_session->SetOnOutputCallback([this, alive, remote_id] {
+      slint::invoke_from_event_loop([this, alive, remote_id] {
+        if (!alive || !alive->load() || !ui_) return;
+        if (auto* v = FindStreamView(remote_id)) {
+          SyncStreamTerminalWindow(*v);
+        }
+      });
+    });
   }
   const bool use_ghostty_vt =
       config_center_->GetDefaultTerminal() == "ghostty_vt";
@@ -5406,11 +5421,12 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     auto tw = ui::StreamTerminalWindow::create();
     RegisterFontAwesome(tw->window());
     ConfigurePlatformUiFont(tw);
-    const std::string remote_id = view.session->remote_id_;
+    tw->set_terminal_spans(view.terminal_spans_model);
     tw->set_ai_messages(view.terminal_ai_messages_model);
     tw->on_send_command([this, remote_id](slint::SharedString cmd) {
       if (auto* v = FindStreamView(remote_id)) {
         if (v->terminal_session && v->terminal_session->IsRunning()) {
+          v->terminal_session->ScrollToBottom();
           v->terminal_session->WriteInput(std::string(cmd), true);
         }
       }
@@ -5418,6 +5434,7 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     tw->on_send_raw_input([this, remote_id](slint::SharedString raw) {
       if (auto* v = FindStreamView(remote_id)) {
         if (v->terminal_session && v->terminal_session->IsRunning()) {
+          v->terminal_session->ScrollToBottom();
           v->terminal_session->WriteInput(std::string(raw), false);
         }
       }
@@ -5456,6 +5473,7 @@ bool GuiApplication::EnsureStreamTerminalStarted(
         } else {
           payload = s;
         }
+        v->terminal_session->ScrollToBottom();
         v->terminal_session->WriteInput(payload, false);
       }
     });
@@ -5466,14 +5484,40 @@ bool GuiApplication::EnsureStreamTerminalStarted(
           std::string text(clip);
           SDL_free(clip);
           if (!text.empty()) {
+            v->terminal_session->ScrollToBottom();
             v->terminal_session->WriteInput(text, false);
           }
         }
       }
     });
+    tw->on_copy_selection([this, remote_id](int r1, int c1, int r2, int c2) {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (!v->terminal_session) return;
+        const std::string text =
+            v->terminal_session->ExtractSelection(r1, c1, r2, c2);
+        if (!text.empty()) {
+          SDL_SetClipboardText(text.c_str());
+        }
+      }
+    });
+    tw->on_resize_terminal([this, remote_id](int cols, int rows) {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (!v->terminal_session) return;
+        v->terminal_session->Resize(cols, rows);
+        SyncStreamTerminalWindow(*v);
+      }
+    });
+    tw->on_scroll_terminal([this, remote_id](int delta_rows) {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (!v->terminal_session) return;
+        v->terminal_session->ScrollViewport(delta_rows);
+        SyncStreamTerminalWindow(*v);
+      }
+    });
     tw->on_send_control([this, remote_id](slint::SharedString ctrl) {
       if (auto* v = FindStreamView(remote_id)) {
         if (v->terminal_session && v->terminal_session->IsRunning()) {
+          v->terminal_session->ScrollToBottom();
           v->terminal_session->SendControl(std::string(ctrl));
         }
       }
@@ -5495,7 +5539,10 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     });
     tw->on_clear_terminal([this, remote_id] {
       if (auto* v = FindStreamView(remote_id)) {
-        if (v->terminal_session) v->terminal_session->Clear();
+        if (v->terminal_session) {
+          v->terminal_session->Clear();
+          SyncStreamTerminalWindow(*v);
+        }
       }
     });
     tw->on_open_external_terminal([this, remote_id] {
@@ -5604,7 +5651,31 @@ void GuiApplication::SyncStreamTerminalWindow(StreamView& view) {
   tw->set_target_label(UiText(view.terminal_session->Target()));
   tw->set_running(running);
   tw->set_using_ghostty_vt(view.terminal_session->IsUsingGhosttyVt());
-  tw->set_terminal_text(UiText(view.terminal_session->ScreenText(400)));
+  const auto snap = view.terminal_session->SnapshotViewport();
+  std::vector<ui::TerminalSpanItem> ui_spans;
+  ui_spans.reserve(snap.spans.size());
+  for (const auto& sp : snap.spans) {
+    ui::TerminalSpanItem item;
+    item.row = sp.row;
+    item.col = sp.col;
+    item.cells = sp.cell_count;
+    item.text = UiText(sp.text);
+    item.fg = slint::Color::from_argb_encoded(sp.fg_argb);
+    item.bg = slint::Color::from_argb_encoded(sp.bg_argb);
+    item.has_bg = sp.has_bg;
+    item.bold = sp.bold;
+    item.italic = sp.italic;
+    item.underline = sp.underline;
+    ui_spans.push_back(std::move(item));
+  }
+  ui::UpdateModelRows(*view.terminal_spans_model, std::move(ui_spans));
+  tw->set_grid_cols(snap.cols);
+  tw->set_grid_rows(snap.rows);
+  tw->set_cursor_col(snap.cursor_col);
+  tw->set_cursor_row(snap.cursor_row);
+  tw->set_cursor_style(snap.cursor_style);
+  tw->set_cursor_visible(snap.cursor_visible);
+  tw->set_cursor_blinking(snap.cursor_blinking);
   tw->set_output_revision(static_cast<int>(rev & 0x7fffffff));
 }
 

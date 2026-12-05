@@ -399,7 +399,9 @@ bool ConfigureDarkWindowChrome(void *opaque_slint_view) {
     // Give dark tool windows (such as CrossDesk Terminal) an opaque dark slate
     // backing and DarkAqua appearance so the header background, border/shadow,
     // title text, and traffic lights render cleanly.
-    window.styleMask &= ~NSWindowStyleMaskFullSizeContentView;
+    window.styleMask =
+        (window.styleMask & ~NSWindowStyleMaskFullSizeContentView) |
+        NSWindowStyleMaskResizable;
     window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     window.titlebarAppearsTransparent = YES;
     window.opaque = YES;

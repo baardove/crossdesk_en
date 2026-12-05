@@ -8,16 +8,43 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace crossdesk {
 
 struct TerminalLine {
   uint64_t number = 0;  // 1-based monotonic line number
   std::string text;
+};
+
+struct TerminalCellSpan {
+  int row = 0;
+  int col = 0;
+  int cell_count = 0;
+  std::string text;
+  uint32_t fg_argb = 0xffe2e8f0u;
+  uint32_t bg_argb = 0x00000000u;
+  bool has_bg = false;
+  bool bold = false;
+  bool italic = false;
+  bool underline = false;
+};
+
+struct TerminalViewportSnapshot {
+  int cols = 100;
+  int rows = 30;
+  int cursor_col = 0;
+  int cursor_row = 0;
+  int cursor_style = 1;  // 0=bar, 1=block, 2=underline, 3=hollow
+  bool cursor_visible = true;
+  bool cursor_blinking = true;
+  std::vector<TerminalCellSpan> spans;
+  std::vector<std::string> plain_rows;
 };
 
 struct TerminalReadResult {
@@ -58,7 +85,18 @@ class SshTerminalSession {
   bool WriteInput(const std::string& text, bool press_enter = true);
   bool SendControl(const std::string& control);
   void Resize(int cols, int rows);
+  void ScrollViewport(int delta_rows);
+  void ScrollToBottom();
   void Clear();
+  void SetOnOutputCallback(std::function<void()> callback);
+
+  // Captures the current styled viewport (colors, bold/italic/underline, exact
+  // cursor position & visual style) from libghostty-vt RenderState (or fallback).
+  TerminalViewportSnapshot SnapshotViewport() const;
+
+  // Extracts plain text between two 0-based (row, col) viewport coordinates.
+  std::string ExtractSelection(int start_row, int start_col,
+                               int end_row, int end_col) const;
 
   // Reads terminal output:
   // - mode == "since_last_pull": only lines after the cursor for |cursor_id|
@@ -96,8 +134,13 @@ class SshTerminalSession {
   bool use_ghostty_vt_ = false;
   void* ghostty_terminal_ = nullptr;
   void* ghostty_formatter_ = nullptr;
+  mutable void* ghostty_render_state_ = nullptr;
+  mutable void* ghostty_row_iter_ = nullptr;
+  mutable void* ghostty_row_cells_ = nullptr;
   int last_cols_ = 100;
   int last_rows_ = 30;
+  std::function<void()> on_output_callback_;
+  std::atomic<bool> output_notify_pending_{false};
 
   // ANSI escape parser state (protected by mutex_)
   enum class AnsiState { Normal, Esc, Csi, Osc, OscEsc };
