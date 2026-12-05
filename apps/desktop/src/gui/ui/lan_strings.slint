@@ -38,7 +38,7 @@ export global LanStrings {
         if code == "AuthenticationRateLimited" { return GalleryStrings.texts[12]; }
         if code == "CredentialsChanged" { return GalleryStrings.texts[13]; }
         if code == "Busy" { return GalleryStrings.texts[14]; }
-        if code == "LAN password must contain exactly 6 ASCII letters or digits" { return GalleryStrings.texts[15]; }
+        if code == "LAN password must contain 6 to 10 ASCII letters or digits" || code == "LAN password must contain exactly 6 ASCII letters or digits" { return "Access password must be 6–10 ASCII letters or digits (case-sensitive)."; }
         if code == "ConnectionFailed" || code == "ConnectionTimeout" || code == "Timeout" || code == "ConnectionClosed" || code == "HeartbeatTimeout" || code == "SignalSendFailed" { return GalleryStrings.texts[16]; }
         if code == "HostKeyChanged" { return GalleryStrings.texts[222]; }
         if code == "LocalNameFailed" { return GalleryStrings.texts[225] + "\n" + GalleryStrings.texts[237]; }

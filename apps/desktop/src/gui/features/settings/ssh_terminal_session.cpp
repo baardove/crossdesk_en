@@ -11,6 +11,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(CROSSDESK_HAS_LIBGHOSTTY_VT) && CROSSDESK_HAS_LIBGHOSTTY_VT
+#include <ghostty/vt.h>
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -56,6 +60,72 @@ bool IsSafeHostOrUser(const std::string& value) {
 
 SshTerminalSession::~SshTerminalSession() { Stop(); }
 
+bool SshTerminalSession::HasGhosttyVtSupport() {
+#if defined(CROSSDESK_HAS_LIBGHOSTTY_VT) && CROSSDESK_HAS_LIBGHOSTTY_VT
+  return true;
+#else
+  return false;
+#endif
+}
+
+void SshTerminalSession::SetUseGhosttyVt(bool enabled) {
+  std::lock_guard lock(mutex_);
+  const bool next = enabled && HasGhosttyVtSupport();
+  if (use_ghostty_vt_ == next) return;
+  use_ghostty_vt_ = next;
+  if (use_ghostty_vt_ && running_.load() && !ghostty_terminal_) {
+    InitGhosttyVtLocked(last_cols_, last_rows_);
+  }
+  revision_.fetch_add(1);
+}
+
+bool SshTerminalSession::IsUsingGhosttyVt() const {
+  std::lock_guard lock(mutex_);
+  return use_ghostty_vt_ && HasGhosttyVtSupport();
+}
+
+void SshTerminalSession::InitGhosttyVtLocked(int cols, int rows) {
+  FreeGhosttyVtLocked();
+#if defined(CROSSDESK_HAS_LIBGHOSTTY_VT) && CROSSDESK_HAS_LIBGHOSTTY_VT
+  const uint16_t safe_cols = static_cast<uint16_t>(std::clamp(cols, 40, 240));
+  const uint16_t safe_rows = static_cast<uint16_t>(std::clamp(rows, 10, 100));
+  GhosttyTerminal term = nullptr;
+  if (ghostty_terminal_new(nullptr, &term, safe_cols, safe_rows) ==
+          GHOSTTY_SUCCESS &&
+      term != nullptr) {
+    GhosttyFormatter fmt = nullptr;
+    if (ghostty_formatter_terminal_new(nullptr, &fmt, term) ==
+            GHOSTTY_SUCCESS &&
+        fmt != nullptr) {
+      bool trim = true;
+      bool unwrap = false;
+      ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_TRIM, &trim);
+      ghostty_formatter_set(fmt, GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap);
+      ghostty_terminal_ = term;
+      ghostty_formatter_ = fmt;
+    } else {
+      ghostty_terminal_free(term);
+    }
+  }
+#else
+  (void)cols;
+  (void)rows;
+#endif
+}
+
+void SshTerminalSession::FreeGhosttyVtLocked() {
+#if defined(CROSSDESK_HAS_LIBGHOSTTY_VT) && CROSSDESK_HAS_LIBGHOSTTY_VT
+  if (ghostty_formatter_) {
+    ghostty_formatter_free(static_cast<GhosttyFormatter>(ghostty_formatter_));
+    ghostty_formatter_ = nullptr;
+  }
+  if (ghostty_terminal_) {
+    ghostty_terminal_free(static_cast<GhosttyTerminal>(ghostty_terminal_));
+    ghostty_terminal_ = nullptr;
+  }
+#endif
+}
+
 std::string SshTerminalSession::Target() const {
   std::lock_guard lock(mutex_);
   return target_;
@@ -97,8 +167,15 @@ bool SshTerminalSession::Start(const std::string& host, const std::string& user,
   {
     std::lock_guard lock(mutex_);
     target_ = display_target;
+    last_cols_ = std::clamp(cols, 40, 240);
+    last_rows_ = std::clamp(rows, 10, 100);
     ansi_state_ = AnsiState::Normal;
     current_line_.clear();
+    if (use_ghostty_vt_) {
+      InitGhosttyVtLocked(last_cols_, last_rows_);
+    } else {
+      FreeGhosttyVtLocked();
+    }
     PushLineLocked("[CrossDesk SSH] Connecting to " + display_target + " …");
   }
   stop_requested_.store(false);
@@ -232,6 +309,10 @@ void SshTerminalSession::Stop() {
   }
 #endif
   running_.store(false);
+  {
+    std::lock_guard lock(mutex_);
+    FreeGhosttyVtLocked();
+  }
 }
 
 bool SshTerminalSession::WriteInput(const std::string& text, bool press_enter) {
@@ -272,15 +353,24 @@ bool SshTerminalSession::SendControl(const std::string& control) {
 }
 
 void SshTerminalSession::Resize(int cols, int rows) {
+  {
+    std::lock_guard lock(mutex_);
+    last_cols_ = std::clamp(cols, 40, 240);
+    last_rows_ = std::clamp(rows, 10, 100);
+#if defined(CROSSDESK_HAS_LIBGHOSTTY_VT) && CROSSDESK_HAS_LIBGHOSTTY_VT
+    if (ghostty_terminal_) {
+      ghostty_terminal_resize(static_cast<GhosttyTerminal>(ghostty_terminal_),
+                              static_cast<uint16_t>(last_cols_),
+                              static_cast<uint16_t>(last_rows_), 8, 16);
+    }
+#endif
+  }
 #ifndef _WIN32
   if (master_fd_ < 0) return;
   struct winsize ws{};
   ws.ws_col = static_cast<unsigned short>(std::clamp(cols, 40, 240));
   ws.ws_row = static_cast<unsigned short>(std::clamp(rows, 10, 100));
   ioctl(master_fd_, TIOCSWINSZ, &ws);
-#else
-  (void)cols;
-  (void)rows;
 #endif
 }
 
@@ -288,6 +378,11 @@ void SshTerminalSession::Clear() {
   std::lock_guard lock(mutex_);
   history_.clear();
   current_line_.clear();
+#if defined(CROSSDESK_HAS_LIBGHOSTTY_VT) && CROSSDESK_HAS_LIBGHOSTTY_VT
+  if (ghostty_terminal_) {
+    ghostty_terminal_reset(static_cast<GhosttyTerminal>(ghostty_terminal_));
+  }
+#endif
   revision_.fetch_add(1);
 }
 
@@ -299,6 +394,12 @@ void SshTerminalSession::PushLineLocked(std::string line) {
 }
 
 void SshTerminalSession::AppendBytesLocked(const char* data, size_t len) {
+#if defined(CROSSDESK_HAS_LIBGHOSTTY_VT) && CROSSDESK_HAS_LIBGHOSTTY_VT
+  if (ghostty_terminal_ && data && len > 0) {
+    ghostty_terminal_vt_write(static_cast<GhosttyTerminal>(ghostty_terminal_),
+                              reinterpret_cast<const uint8_t*>(data), len);
+  }
+#endif
   for (size_t i = 0; i < len; ++i) {
     const unsigned char uc = static_cast<unsigned char>(data[i]);
     const char c = static_cast<char>(uc);
@@ -500,6 +601,36 @@ TerminalReadResult SshTerminalSession::Read(const std::string& mode,
 
 std::string SshTerminalSession::ScreenText(int max_lines) const {
   std::lock_guard lock(mutex_);
+#if defined(CROSSDESK_HAS_LIBGHOSTTY_VT) && CROSSDESK_HAS_LIBGHOSTTY_VT
+  if (use_ghostty_vt_ && ghostty_formatter_) {
+    uint8_t* buf = nullptr;
+    size_t len = 0;
+    if (ghostty_formatter_format_alloc(
+            static_cast<GhosttyFormatter>(ghostty_formatter_), nullptr, &buf,
+            &len) == GHOSTTY_SUCCESS) {
+      std::string rendered;
+      if (buf && len > 0) {
+        rendered.assign(reinterpret_cast<const char*>(buf), len);
+      }
+      ghostty_free(nullptr, buf, len);
+      if (!rendered.empty()) {
+        // Cap to the last max_lines lines if scrollback is large.
+        const int limit = std::clamp(max_lines, 50, 2000);
+        int lines = 0;
+        size_t pos = rendered.size();
+        while (pos > 0) {
+          --pos;
+          if (rendered[pos] == '\n') {
+            if (++lines >= limit) {
+              return rendered.substr(pos + 1);
+            }
+          }
+        }
+        return rendered;
+      }
+    }
+  }
+#endif
   const size_t limit = static_cast<size_t>(std::clamp(max_lines, 50, 2000));
   const size_t start = history_.size() > limit ? history_.size() - limit : 0;
   std::string out;

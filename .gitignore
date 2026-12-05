@@ -16,3 +16,6 @@ xcuserdata/
 
 # CLI npm dependencies
 node_modules/
+
+# Prebuilt libghostty-vt binary xcframework / archives
+deps/thirdparty/libghostty-vt/

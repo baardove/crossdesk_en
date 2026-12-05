@@ -781,6 +781,13 @@ function setup_targets()
             add_frameworks("Security", "CoreFoundation", "UniformTypeIdentifiers", {public = true})
             add_includedirs("apps/desktop/src/platform/macos/gui",
                 "apps/desktop/src/platform/macos/gui/tray")
+            local ghostty_mac_dir = path.join(os.projectdir(), "deps/thirdparty/libghostty-vt/ghostty-vt.xcframework/macos-arm64_x86_64")
+            if os.isfile(path.join(ghostty_mac_dir, "libghostty-vt.a")) then
+                add_defines("CROSSDESK_HAS_LIBGHOSTTY_VT=1", {public = true})
+                add_includedirs(path.join(ghostty_mac_dir, "Headers"), {public = true})
+                add_linkdirs(ghostty_mac_dir, {public = true})
+                add_links("ghostty-vt", {public = true})
+            end
         elseif is_os("linux") then
             add_links("GL")
             add_syslinks("fribidi", "util", {public = true})
@@ -795,6 +802,18 @@ function setup_targets()
             add_includedirs("apps/desktop/src/platform/common/gui",
                 "apps/desktop/src/platform/linux/gui/tray",
                 "apps/desktop/src/platform/linux/common")
+            local ghostty_linux_dir = path.join(os.projectdir(), "deps/thirdparty/libghostty-vt/linux-x86_64")
+            if os.isfile(path.join(ghostty_linux_dir, "libghostty-vt.a")) then
+                add_defines("CROSSDESK_HAS_LIBGHOSTTY_VT=1", {public = true})
+                add_includedirs(path.join(ghostty_linux_dir, "include"), {public = true})
+                add_linkdirs(ghostty_linux_dir, {public = true})
+                add_links("ghostty-vt", {public = true})
+            elseif os.isfile("/usr/local/lib/libghostty-vt.a") or os.isfile("/usr/local/lib/libghostty-vt.so") then
+                add_defines("CROSSDESK_HAS_LIBGHOSTTY_VT=1", {public = true})
+                add_includedirs("/usr/local/include", {public = true})
+                add_linkdirs("/usr/local/lib", {public = true})
+                add_links("ghostty-vt", {public = true})
+            end
         end
 
     if is_os("windows") then

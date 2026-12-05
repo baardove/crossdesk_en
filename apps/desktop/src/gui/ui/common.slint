@@ -50,6 +50,63 @@ export component HoverTooltip inherits Rectangle {
     }
 }
 
+export global GlobalTooltipState {
+    in-out property <bool> active: false;
+    in-out property <string> text: "";
+    in-out property <length> anchor-x: 0px;
+    in-out property <length> anchor-y: 0px;
+    in-out property <length> anchor-width: 0px;
+    in-out property <length> anchor-height: 0px;
+    in-out property <bool> above: false;
+    in-out property <bool> align-left: false;
+    in-out property <int> owner-seq: 0;
+}
+
+export component GlobalTooltipLayer inherits Rectangle {
+    in property <length> viewport-width;
+    in property <length> viewport-height;
+    x: 0px; y: 0px;
+    width: root.viewport-width;
+    height: root.viewport-height;
+    z: 9999;
+
+    if GlobalTooltipState.active && GlobalTooltipState.text != "": Rectangle {
+        private property <length> tip-width: min(260px, tip.preferred-width + 20px);
+        private property <length> tip-height: max(28px, tip.preferred-height + 12px);
+        private property <length> raw-x: GlobalTooltipState.align-left
+            ? GlobalTooltipState.anchor-x
+            : GlobalTooltipState.anchor-x + GlobalTooltipState.anchor-width - self.tip-width;
+        private property <length> raw-y: GlobalTooltipState.above
+            ? GlobalTooltipState.anchor-y - self.tip-height - 6px
+            : GlobalTooltipState.anchor-y + GlobalTooltipState.anchor-height + 6px;
+        x: clamp(self.raw-x, 8px, max(8px, root.viewport-width - self.tip-width - 8px));
+        y: self.raw-y < 8px
+            ? GlobalTooltipState.anchor-y + GlobalTooltipState.anchor-height + 6px
+            : (self.raw-y + self.tip-height > root.viewport-height - 8px
+                ? max(8px, GlobalTooltipState.anchor-y - self.tip-height - 6px)
+                : self.raw-y);
+        width: self.tip-width;
+        height: self.tip-height;
+        background: #24324a;
+        border-radius: UiRadius.control;
+        drop-shadow-blur: 10px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: #00000033;
+        tip := Text {
+            x: 10px; y: 6px;
+            width: parent.width - 20px;
+            height: parent.height - 12px;
+            text: GlobalTooltipState.text;
+            font-size: 12px;
+            color: white;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
 export global FloatingBarStyle {
     out property <length> corner-radius: UiRadius.menu;
 }
@@ -192,26 +249,33 @@ export component IconButton inherits Rectangle {
         vertical-alignment: center;
     }
 
+    private property <bool> tooltip-active: root.enabled && touch.has-hover && !touch.pressed && root.tooltip != "";
+    private property <int> my-tooltip-seq: 0;
+    changed tooltip-active => {
+        if self.tooltip-active {
+            GlobalTooltipState.owner-seq += 1;
+            root.my-tooltip-seq = GlobalTooltipState.owner-seq;
+            GlobalTooltipState.text = root.tooltip;
+            GlobalTooltipState.anchor-x = root.absolute-position.x;
+            GlobalTooltipState.anchor-y = root.absolute-position.y;
+            GlobalTooltipState.anchor-width = root.width;
+            GlobalTooltipState.anchor-height = root.height;
+            GlobalTooltipState.above = root.tooltip-above;
+            GlobalTooltipState.align-left = false;
+            GlobalTooltipState.active = true;
+        } else if GlobalTooltipState.owner-seq == root.my-tooltip-seq {
+            GlobalTooltipState.active = false;
+        }
+    }
+    changed tooltip => {
+        if root.tooltip-active && GlobalTooltipState.owner-seq == root.my-tooltip-seq {
+            GlobalTooltipState.text = root.tooltip;
+        }
+    }
+
     touch := TouchArea {
         enabled: root.enabled;
         clicked => { root.clicked(); }
-    }
-
-    if touch.has-hover && root.tooltip != "": Rectangle {
-        x: min(root.width - self.width, 0px);
-        y: root.tooltip-above ? -self.height - 3px : root.height + 3px;
-        width: tip.preferred-width + 12px;
-        height: 24px;
-        background: #22252be8;
-        border-radius: UiRadius.control;
-        z: 20;
-        tip := Text {
-            text: root.tooltip;
-            color: white;
-            font-size: ImGuiFontStyle.small;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
     }
 }
 
@@ -241,25 +305,32 @@ export component ImageButton inherits Rectangle {
         image-fit: contain;
     }
 
-    touch := TouchArea {
-        clicked => { root.clicked(); }
+    private property <bool> tooltip-active: touch.has-hover && !touch.pressed && root.tooltip != "";
+    private property <int> my-tooltip-seq: 0;
+    changed tooltip-active => {
+        if self.tooltip-active {
+            GlobalTooltipState.owner-seq += 1;
+            root.my-tooltip-seq = GlobalTooltipState.owner-seq;
+            GlobalTooltipState.text = root.tooltip;
+            GlobalTooltipState.anchor-x = root.absolute-position.x;
+            GlobalTooltipState.anchor-y = root.absolute-position.y;
+            GlobalTooltipState.anchor-width = root.width;
+            GlobalTooltipState.anchor-height = root.height;
+            GlobalTooltipState.above = false;
+            GlobalTooltipState.align-left = false;
+            GlobalTooltipState.active = true;
+        } else if GlobalTooltipState.owner-seq == root.my-tooltip-seq {
+            GlobalTooltipState.active = false;
+        }
+    }
+    changed tooltip => {
+        if root.tooltip-active && GlobalTooltipState.owner-seq == root.my-tooltip-seq {
+            GlobalTooltipState.text = root.tooltip;
+        }
     }
 
-    if touch.has-hover && root.tooltip != "": Rectangle {
-        x: min(root.width - self.width, 0px);
-        y: root.height + 3px;
-        width: tip.preferred-width + 12px;
-        height: 24px;
-        background: #22252be8;
-        border-radius: UiRadius.control;
-        z: 20;
-        tip := Text {
-            text: root.tooltip;
-            color: white;
-            font-size: ImGuiFontStyle.small;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
     }
 }
 

@@ -3407,7 +3407,7 @@
     },
     "密码必须为 6 位英文字母或数字。": {
       "zh-Hans": "密码必须为 6 位英文字母或数字。",
-      "en": "Use exactly 6 letters (A–Z, a–z) or digits (0–9).",
+      "en": "Use 6–10 letters (A–Z, a–z) or digits (0–9).",
       "ru": "Пароль должен содержать ровно 6 латинских букв или цифр.",
       "zh-Hant": "密碼必須為 6 位英文字母或數字。",
       "ja": "正確に 6 つの文字 (A ～ Z、a ～ z) または数字 (0 ～ 9) を使用します。",
@@ -3418,7 +3418,7 @@
       "pt-BR": "Use exatamente 6 letras (A–Z, a–z) ou dígitos (0–9).",
       "tr": "Parola tam 6 karakter olmalı ve yalnızca A–Z, a–z veya 0–9 içermelidir.",
       "he": "הסיסמה צריכה לכלול בדיוק 6 אותיות (A–Z, a–z) או ספרות (0–9).",
-      "nb": "Bruk nøyaktig 6 bokstaver (A–Z, a–z) eller sifre (0–9)."
+      "nb": "Bruk 6–10 bokstaver (A–Z, a–z) eller sifre (0–9)."
     },
     "密码必须是6位英文字母或数字，未提交修改。": {
       "zh-Hans": "密码必须是6位英文字母或数字，未提交修改。",
@@ -9992,7 +9992,7 @@
     },
     "访问密码必须为 6 位英文字母或数字，区分大小写。": {
       "zh-Hans": "访问密码必须为 6 位英文字母或数字，区分大小写。",
-      "en": "Use exactly 6 letters (A–Z, a–z) or digits (0–9). Case-sensitive.",
+      "en": "Use 6–10 letters (A–Z, a–z) or digits (0–9). Case-sensitive.",
       "ru": "Пароль: ровно 6 латинских букв или цифр. Регистр учитывается.",
       "zh-Hant": "訪問密碼必須為 6 位英文字母或數字，區分大小寫。",
       "ja": "正確に 6 つの文字 (A ～ Z、a ～ z) または数字 (0 ～ 9) を使用してください。大文字と小文字を区別。",
@@ -10003,7 +10003,7 @@
       "pt-BR": "Use exatamente 6 letras (A–Z, a–z) ou dígitos (0–9). Maiúsculas e minúsculas.",
       "tr": "Erişim parolası tam 6 karakter olmalı ve yalnızca A–Z, a–z veya 0–9 içermelidir. Büyük ve küçük harfler farklıdır.",
       "he": "בדיוק 6 אותיות באנגלית (A–Z, a–z) או ספרות (0–9). יש הבחנה בין אותיות גדולות לקטנות.",
-      "nb": "Bruk nøyaktig 6 bokstaver (A–Z, a–z) eller sifre (0–9). Skiller mellom store og små bokstaver."
+      "nb": "Bruk 6–10 bokstaver (A–Z, a–z) eller sifre (0–9). Skiller mellom store og små bokstaver."
     },
     "访问密码错误": {
       "zh-Hans": "访问密码错误",
@@ -10397,7 +10397,7 @@
     },
     "请输入六位密码:": {
       "zh-Hans": "请输入六位密码:",
-      "en": "Enter a six-character password:",
+      "en": "Enter a 6–10 character password:",
       "ru": "Введите пароль из 6 символов:",
       "zh-Hant": "請輸入六位密碼:",
       "ja": "6 文字のパスワードを入力します。",
@@ -10408,7 +10408,7 @@
       "pt-BR": "Digite uma senha de seis caracteres:",
       "tr": "6 karakterlik parolayı girin:",
       "he": "צריך להזין סיסמה בת 6 תווים:",
-      "nb": "Skriv inn et passord på 6 tegn:"
+      "nb": "Skriv inn et passord på 6–10 tegn:"
     },
     "请输入密码:": {
       "zh-Hans": "请输入密码:",

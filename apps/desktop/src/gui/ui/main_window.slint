@@ -20,7 +20,7 @@ import { GroupFilter } from "group_filter.slint";
 import { ScrollView } from "std-widgets.slint";
 import { RoundedLineEdit } from "rounded_line_edit.slint";
 import { AnnouncementItem, MessagePanel, MessageStrings } from "message_panel.slint";
-import { FontAwesomeIcons, IconButton, CompactComboBox, ImGuiCheckBox, CompactButton, PrimaryButton, SecondaryButton, ToggleSwitch, SectionTitle, DialogSurface, ImGuiFontStyle, ControlStyle, ButtonStyle } from "common.slint";
+import { FontAwesomeIcons, IconButton, CompactComboBox, ImGuiCheckBox, CompactButton, PrimaryButton, SecondaryButton, ToggleSwitch, SectionTitle, DialogSurface, ImGuiFontStyle, ControlStyle, ButtonStyle, GlobalTooltipLayer, GlobalTooltipState } from "common.slint";
 import "../assets/fonts/message_spacing.ttf";
 
 export struct RecentConnection {
@@ -117,8 +117,8 @@ export global UiStrings {
     in-out property <string> ok: "OK";
     in-out property <string> cancel: "Cancel";
     in-out property <string> save: "Save";
-    in-out property <string> new-password: "New password (6 characters)";
-    in-out property <string> invalid-password: "Use exactly 6 letters (A–Z, a–z) or digits (0–9).";
+    in-out property <string> new-password: "New password (6–10 characters)";
+    in-out property <string> invalid-password: "Use 6–10 letters (A–Z, a–z) or digits (0–9).";
     in-out property <string> edit-alias: "Connection alias";
     in-out property <string> delete-connection: "Delete connection";
     in-out property <string> confirm-delete: "Delete this recent connection?";
@@ -534,6 +534,9 @@ export component MainWindow inherits Window {
     in property <bool> custom-titlebar: false;
     in property <bool> wayland-titlebar: false;
     in property <bool> window-active: true;
+    changed window-active => {
+        if !root.window-active { GlobalTooltipState.active = false; }
+    }
     private property <length> titlebar-height:
         root.custom-titlebar && !root.gallery-fullscreen ? (root.wayland-titlebar ? 32px : 31px) : 0px;
     out property <length> minimum-window-width: 640px;
@@ -543,6 +546,7 @@ export component MainWindow inherits Window {
     in property <[ControllerEntry]> controllers;
     in-out property <int> selected-controller: 0;
     in-out property <bool> controlled-mode: false;
+    changed controlled-mode => { GlobalTooltipState.active = false; }
     private property <bool> controlled-active: root.controlled-mode && root.controllers.length > 0;
     in-out property <bool> controller-panel-open: false;
     in-out property <bool> confirming-disconnect: false;
@@ -589,6 +593,7 @@ export component MainWindow inherits Window {
     in-out property <bool> lan-mode;
     callback connection-mode-changed(bool);
     changed lan-mode => {
+        GlobalTooltipState.active = false;
         root.recent-tooltip-visible = false;
         recent-scroll.viewport-x = 0px;
         if !root.lan-mode {
@@ -749,7 +754,7 @@ export component MainWindow inherits Window {
     in-out property <string> lan-prompt-endpoint;
     function submit-connection-password() {
         if root.lan-open {
-            if root.lan-connecting || root.lan-retry-after > 0 || root.lan-access-password.character-count != 6 { return; }
+            if root.lan-connecting || root.lan-retry-after > 0 || root.lan-access-password.character-count < 6 || root.lan-access-password.character-count > 10 { return; }
             root.lan-connect(root.lan-remote-address, root.lan-remote-port, root.lan-access-password, root.lan-remember-password);
             root.lan-access-password = "";
         } else { root.connection-submit-password(root.connection-password, root.connection-remember-password); }
@@ -892,6 +897,8 @@ export component MainWindow inherits Window {
 
     in-out property <int> language-index: 1;
     in property <[string]> language-options;
+    in-out property <[string]> terminal-engine-options: ["Internal (Built-in)", "Ghostty (libghostty-vt)", "Ghostty (External App)"];
+    in-out property <int> terminal-engine-index: 0;
     in-out property <int> codec-index: 0;
     in-out property <bool> ip-direct-enabled-draft: true;
     in-out property <bool> lan-listen-all-draft: true;
@@ -2159,59 +2166,43 @@ export component MainWindow inherits Window {
                     text: root.connection-input-error;
                     font-size: 10.5px; color: #be3d42; overflow: elide; vertical-alignment: center;
                 }
-                // Connection type selector: Desktop / File Transfer / Terminal
-                FlatSurface {
-                    x: 16px; y: 131px; width: parent.width - 32px; height: 26px;
-                    background: #f1f5f9; border-radius: UiRadius.control; outline-color: UiSurface.edge;
-                    HorizontalLayout {
-                        padding: 2px; spacing: 2px;
-                        Rectangle {
-                            horizontal-stretch: 1; border-radius: UiRadius.control - 1px;
-                            background: root.connect-mode == 0 ? white : (cm0-touch.has-hover ? #e2e8f0 : transparent);
-                            border-width: root.connect-mode == 0 ? 1px : 0px;
-                            border-color: UiSurface.edge;
-                            HorizontalLayout {
-                                alignment: center; spacing: 4px;
-                                Text { text: FontAwesomeIcons.display; font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 10.5px; color: root.connect-mode == 0 ? WorkbenchStyle.accent : WorkbenchStyle.muted; vertical-alignment: center; }
-                                Text { text: "Desktop"; font-size: 11px; font-weight: root.connect-mode == 0 ? 600 : 500; color: root.connect-mode == 0 ? WorkbenchStyle.text : WorkbenchStyle.muted; vertical-alignment: center; }
-                            }
-                            cm0-touch := TouchArea { mouse-cursor: pointer; clicked => { root.connect-mode = 0; } }
-                        }
-                        Rectangle {
-                            horizontal-stretch: 1; border-radius: UiRadius.control - 1px;
-                            background: root.connect-mode == 1 ? white : (cm1-touch.has-hover ? #e2e8f0 : transparent);
-                            border-width: root.connect-mode == 1 ? 1px : 0px;
-                            border-color: UiSurface.edge;
-                            HorizontalLayout {
-                                alignment: center; spacing: 4px;
-                                Text { text: FontAwesomeIcons.folder-open; font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 10.5px; color: root.connect-mode == 1 ? WorkbenchStyle.accent : WorkbenchStyle.muted; vertical-alignment: center; }
-                                Text { text: "Files"; font-size: 11px; font-weight: root.connect-mode == 1 ? 600 : 500; color: root.connect-mode == 1 ? WorkbenchStyle.text : WorkbenchStyle.muted; vertical-alignment: center; }
-                            }
-                            cm1-touch := TouchArea { mouse-cursor: pointer; clicked => { root.connect-mode = 1; } }
-                        }
-                        Rectangle {
-                            horizontal-stretch: 1; border-radius: UiRadius.control - 1px;
-                            background: root.connect-mode == 2 ? white : (cm2-touch.has-hover ? #e2e8f0 : transparent);
-                            border-width: root.connect-mode == 2 ? 1px : 0px;
-                            border-color: UiSurface.edge;
-                            HorizontalLayout {
-                                alignment: center; spacing: 4px;
-                                Text { text: FontAwesomeIcons.terminal; font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 10.5px; color: root.connect-mode == 2 ? WorkbenchStyle.accent : WorkbenchStyle.muted; vertical-alignment: center; }
-                                Text { text: "Terminal"; font-size: 11px; font-weight: root.connect-mode == 2 ? 600 : 500; color: root.connect-mode == 2 ? WorkbenchStyle.text : WorkbenchStyle.muted; vertical-alignment: center; }
-                            }
-                            cm2-touch := TouchArea { mouse-cursor: pointer; clicked => { root.connect-mode = 2; } }
-                        }
+                // One-click direct actions: wide primary Desktop connect + two 50% Files / Terminal buttons
+                WorkbenchButton {
+                    x: 16px; y: 131px; width: parent.width - 32px; height: 31px;
+                    primary: true;
+                    icon: FontAwesomeIcons.display;
+                    text: root.connection-pending || root.lan-connecting ? GalleryStrings.texts[56] : "Connect Desktop";
+                    enabled: !root.connection-pending && !root.lan-connecting;
+                    clicked => {
+                        root.connect-mode = 0;
+                        root.submit-connection();
                     }
                 }
-                WorkbenchButton {
-                    x: 16px; y: 163px; width: parent.width - 32px; height: 32px;
-                    primary: true;
-                    text: root.connection-pending || root.lan-connecting ? GalleryStrings.texts[56]
-                        : root.connect-mode == 1 ? UiStrings.connect + " · File Transfer"
-                        : root.connect-mode == 2 ? UiStrings.connect + " · Terminal"
-                        : UiStrings.connect;
-                    enabled: !root.connection-pending && !root.lan-connecting;
-                    clicked => { root.submit-connection(); }
+                HorizontalLayout {
+                    x: 16px; y: 168px; width: parent.width - 32px; height: 28px;
+                    spacing: 8px;
+                    WorkbenchButton {
+                        horizontal-stretch: 1; height: 28px;
+                        icon: FontAwesomeIcons.folder-open;
+                        text: "Files";
+                        text-size: 12px;
+                        enabled: !root.connection-pending && !root.lan-connecting;
+                        clicked => {
+                            root.connect-mode = 1;
+                            root.submit-connection();
+                        }
+                    }
+                    WorkbenchButton {
+                        horizontal-stretch: 1; height: 28px;
+                        icon: FontAwesomeIcons.terminal;
+                        text: "Terminal";
+                        text-size: 12px;
+                        enabled: !root.connection-pending && !root.lan-connecting;
+                        clicked => {
+                            root.connect-mode = 2;
+                            root.submit-connection();
+                        }
+                    }
                 }
             }
         }
@@ -3143,7 +3134,7 @@ export component MainWindow inherits Window {
                 PasswordInput {
                     width: parent.width - 48px; height: 38px; text-size: 16px;
                     text <=> root.new-password-input;
-                    max-length: 6;
+                    max-length: 10;
                     error: root.reset-password-invalid;
                 }
                 if root.reset-password-invalid: Text {
@@ -3522,7 +3513,7 @@ export component MainWindow inherits Window {
             }
             if root.lan-open && !root.lan-connecting: PasswordInput {
                 x: (parent.width - self.width) / 2; y: connection-prompt-text.y + connection-prompt-text.height + 16px;
-                width: 164px; height: 36px; text-size: 16px; max-length: 6;
+                width: 164px; height: 36px; text-size: 16px; max-length: 10;
                 border-radius: UiRadius.control;
                 text <=> root.lan-access-password;
                 accepted => { root.submit-connection-password(); }
@@ -3558,7 +3549,7 @@ export component MainWindow inherits Window {
                 }
                 if root.prompt-password-required && !root.prompt-validating: WorkbenchButton {
                     primary: true; text: root.lan-open && root.lan-key-change != "" ? GalleryStrings.texts[223] : UiStrings.ok;
-                    enabled: !root.lan-open || (root.lan-retry-after == 0 && root.lan-access-password.character-count == 6);
+                    enabled: !root.lan-open || (root.lan-retry-after == 0 && root.lan-access-password.character-count >= 6 && root.lan-access-password.character-count <= 10);
                     clicked => { root.submit-connection-password(); }
                 }
                 if !root.prompt-password-required && !root.prompt-pending: WorkbenchButton {
@@ -3767,10 +3758,14 @@ export component MainWindow inherits Window {
                         padding-right: settings-dialog.scrollbar-gutter; padding-bottom: 4px;
                         spacing: 14px;
                         SettingsGroup {
-                            title: GalleryStrings.texts[114]; rows: 1;
+                            title: GalleryStrings.texts[114]; rows: 2;
                             SettingsRow {
-                                label: UiStrings.language; divider: false;
+                                label: UiStrings.language;
                                 SettingsSelect { x: parent.width - 192px; y: 4px; width: 180px; model: root.language-options; current-index <=> root.language-index; }
+                            }
+                            SettingsRow {
+                                label: "Terminal"; divider: false;
+                                SettingsSelect { x: parent.width - 224px; y: 4px; width: 212px; model: root.terminal-engine-options; current-index <=> root.terminal-engine-index; }
                             }
                         }
                         SettingsGroup {
@@ -5173,4 +5168,8 @@ export component MainWindow inherits Window {
         }
     }
 
+    GlobalTooltipLayer {
+        viewport-width: root.width;
+        viewport-height: root.height;
+    }
 }

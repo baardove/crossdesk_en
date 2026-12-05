@@ -503,10 +503,50 @@ export component GalleryView inherits Rectangle {
                     horizontal-alignment: center; vertical-alignment: center;
                     wrap: word-wrap;
                 }
+                // Live host alive/connection state badge
+                Rectangle {
+                    x: 6px; y: 6px;
+                    width: badge-row.preferred-width + 12px;
+                    height: 19px;
+                    border-radius: 9.5px;
+                    background: #0f172ad8;
+                    border-width: 1px;
+                    border-color: tile.connected ? #22c55e88
+                        : tile.online ? #22c55e66
+                        : tile.presence-known ? #ef444466 : #94a3b855;
+                    badge-row := HorizontalLayout {
+                        padding-left: 6px; padding-right: 6px; spacing: 5px; alignment: center;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 6.5px; height: 6.5px; border-radius: 3.25px;
+                            background: tile.connected ? #22c55e
+                                : tile.online ? #4ade80
+                                : tile.presence-known ? #ef4444 : #94a3b8;
+                        }
+                        Text {
+                            text: tile.connected ? "Live"
+                                : tile.online ? "Online"
+                                : tile.presence-known ? "Offline" : "...";
+                            font-size: 10px; font-weight: 600;
+                            color: tile.connected ? #ffffff
+                                : tile.online ? #dcfce7
+                                : tile.presence-known ? #fecaca : #e2e8f0;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+            if !root.simplified: Rectangle {
+                x: 9px; y: parent.height - 21px;
+                width: 7px; height: 7px; border-radius: 3.5px;
+                background: tile.connected ? #16a34a
+                    : tile.online ? #22c55e
+                    : tile.presence-known ? #dc2626 : #94a3b8;
             }
             Text {
-                visible: !root.simplified; x: 9px; y: parent.height - 30px;
-                width: parent.width - self.x - (tile-touch.has-hover && !root.batch ? DeviceCardStyle.toolbar-width + 12px : root.batch ? 35px : 9px);
+                visible: !root.simplified; x: 21px; y: parent.height - 30px;
+                width: max(0px, parent.width - self.x - (tile-touch.has-hover && !root.batch ? DeviceCardStyle.toolbar-width + 12px : root.batch ? 35px : 58px));
                 height: 24px; text: tile.name; color: tile.online ? #24272d : DeviceCardStyle.offline-text; font-size: 12px; overflow: elide; vertical-alignment: center;
             }
             if root.batch && !root.simplified: FlatSurface {
@@ -537,6 +577,32 @@ export component GalleryView inherits Rectangle {
                 }
                 private property <bool> over-actions: grid.mouse-y - tile-card.y >= tile-card.height - 30px;
                 changed over-actions => { if self.has-hover { self.show-details(); } }
+                // Always-visible direct File Transfer & Terminal buttons aligned identically
+                // with the rightmost buttons in DeviceCardActions so hovering causes zero shift.
+                if !tile-touch.has-hover && !root.dragging && !root.resizing && !root.batch && !root.simplified: HorizontalLayout {
+                    x: parent.width - 48px; y: parent.height - 23px;
+                    width: 48px; height: 23px; spacing: 0px;
+                    IconButton {
+                        width: 24px; height: 23px;
+                        icon: FontAwesomeIcons.folder-open; icon-size: 11.5px;
+                        icon-color: tile.online ? #475569 : DeviceCardStyle.offline-text;
+                        normal-background: transparent;
+                        hover-background: ControlStyle.hover;
+                        pressed-background: ControlStyle.pressed;
+                        tooltip: "File Transfer"; tooltip-above: true;
+                        clicked => { root.action("open-file-transfer", tile.id); }
+                    }
+                    IconButton {
+                        width: 24px; height: 23px;
+                        icon: FontAwesomeIcons.terminal; icon-size: 11.5px;
+                        icon-color: tile.online ? #475569 : DeviceCardStyle.offline-text;
+                        normal-background: transparent;
+                        hover-background: ControlStyle.hover;
+                        pressed-background: ControlStyle.pressed;
+                        tooltip: "Terminal (SSH)"; tooltip-above: true;
+                        clicked => { root.action("open-terminal", tile.id); }
+                    }
+                }
                 if tile-touch.has-hover && !root.dragging && !root.resizing && !root.batch && !root.simplified: DeviceCardActions {
                     x: parent.width - self.width; y: parent.height - 23px;
                     remove-label: GalleryStrings.texts[168];
@@ -546,6 +612,8 @@ export component GalleryView inherits Rectangle {
                     remove-device => { root.action("release", ""); root.remove-device(tile.id); }
                     connect-device => { root.action("connect", tile.id); }
                     disconnect-device => { root.action("disconnect", tile.id); }
+                    open-file-transfer => { root.action("open-file-transfer", tile.id); }
+                    open-terminal => { root.action("open-terminal", tile.id); }
                 }
             }
         }
@@ -602,6 +670,26 @@ export component GalleryView inherits Rectangle {
                             ? GalleryStrings.texts[173] : root.focused.status;
                     font-size: 10px; color: root.controlling ? #3e77b3 : #6b7480; vertical-alignment: center; overflow: elide;
                 }
+            }
+            IconButton {
+                width: 26px; height: 24px;
+                icon: FontAwesomeIcons.folder-open; icon-size: 12px;
+                icon-color: #334155;
+                normal-background: #f1f5f9;
+                hover-background: ControlStyle.hover;
+                pressed-background: ControlStyle.pressed;
+                tooltip: "File Transfer";
+                clicked => { root.action("open-file-transfer", root.focused.id); }
+            }
+            IconButton {
+                width: 26px; height: 24px;
+                icon: FontAwesomeIcons.terminal; icon-size: 12px;
+                icon-color: #334155;
+                normal-background: #f1f5f9;
+                hover-background: ControlStyle.hover;
+                pressed-background: ControlStyle.pressed;
+                tooltip: "Terminal (SSH)";
+                clicked => { root.action("open-terminal", root.focused.id); }
             }
             GalleryToolbarButton {
                 horizontal-padding: root.toolbar-button-padding;

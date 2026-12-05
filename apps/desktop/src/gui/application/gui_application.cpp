@@ -71,6 +71,8 @@
 #include "branch_version_generated.h"
 #endif
 #if _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 
 #include "platform/windows/gui/folder_dialog.h"
@@ -84,6 +86,11 @@
 #include "platform/windows/service/interactive_desktop.h"
 #include "platform/windows/service/unattended_config.h"
 #elif defined(__APPLE__)
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include "platform/macos/gui/stream_titlebar_toolbar.h"
 #include "platform/macos/gui/tray/mac_tray.h"
 #include "platform/macos/gui/video_frame_scheduler.h"
@@ -98,6 +105,10 @@
 #include <X11/Xatom.h>
 #include <X11/Xcursor/Xcursor.h>
 #include <X11/Xlib.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "platform/linux/gui/cuda_graphics.h"
@@ -438,6 +449,74 @@ void ConfigurePlatformUiFont(const slint::ComponentHandle<Component>& component)
       UiText(ConfigureLinuxSansSerifFont(component->window())));
 #else
   (void)component;
+#endif
+}
+
+bool ProbeTcpPortAlive(const std::string& host, unsigned port,
+                       int timeout_ms = 800) {
+  if (host.empty() || port == 0 || port > 65535) return false;
+#if defined(__OHOS__)
+  (void)timeout_ms;
+  return false;
+#else
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  const std::string port_str = std::to_string(port);
+  if (getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+    return false;
+  }
+  bool alive = false;
+  for (addrinfo* p = res; p != nullptr && !alive; p = p->ai_next) {
+#if _WIN32
+    SOCKET fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+    if (fd == INVALID_SOCKET) continue;
+    u_long nb = 1;
+    ioctlsocket(fd, FIONBIO, &nb);
+    int rc = connect(fd, p->ai_addr, static_cast<int>(p->ai_addrlen));
+    if (rc == 0) {
+      alive = true;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+      WSAPOLLFD pfd{};
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      if (WSAPoll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLOUT)) {
+        int err = 0;
+        int len = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR,
+                       reinterpret_cast<char*>(&err), &len) == 0 &&
+            err == 0) {
+          alive = true;
+        }
+      }
+    }
+    closesocket(fd);
+#else
+    int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+    if (fd < 0) continue;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(fd, p->ai_addr, p->ai_addrlen);
+    if (rc == 0) {
+      alive = true;
+    } else if (errno == EINPROGRESS) {
+      pollfd pfd{};
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLOUT)) {
+        int err = 0;
+        socklen_t len = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+          alive = true;
+        }
+      }
+    }
+    close(fd);
+#endif
+  }
+  freeaddrinfo(res);
+  return alive;
 #endif
 }
 
@@ -1291,6 +1370,20 @@ struct GuiApplication::SlintUi {
   std::string recent_model_signature;
   std::unordered_map<std::string, int> pending_connect_modes;
   int pending_lan_connect_mode = 0;
+  struct LanProbeEntry {
+    bool alive = false;
+    std::chrono::steady_clock::time_point updated_at{};
+  };
+  struct LanProbeState {
+    std::mutex mutex;
+    std::unordered_map<std::string, LanProbeEntry> cache;
+    std::atomic<bool> running{false};
+    std::atomic<uint64_t> revision{0};
+  };
+  std::shared_ptr<LanProbeState> lan_probe_state =
+      std::make_shared<LanProbeState>();
+  uint64_t lan_probe_synced_revision = 0;
+  std::chrono::steady_clock::time_point lan_probe_last_kick{};
   std::chrono::steady_clock::time_point connections_io_notice_until{};
   gallery::PreviewResolutionDebouncer recent_preview_resolution;
   gallery::PreviewResolution recent_preview_size;
@@ -1862,6 +1955,27 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
 #endif
   auto& main = ui_->Window(gallery_window);
   main->set_language_index(language_button_value_);
+  {
+    bool ghostty_installed = false;
+    for (const auto& opt : DetectTerminalClients()) {
+      if (opt.id == "ghostty" && opt.installed) {
+        ghostty_installed = true;
+        break;
+      }
+    }
+    auto term_opts = std::make_shared<slint::VectorModel<slint::SharedString>>();
+    term_opts->push_back("Internal (Built-in)");
+    term_opts->push_back(SshTerminalSession::HasGhosttyVtSupport()
+                             ? "Ghostty (libghostty-vt)"
+                             : "Ghostty VT (Unavailable)");
+    term_opts->push_back(ghostty_installed ? "Ghostty (External App)"
+                                           : "Ghostty App (Not installed)");
+    main->set_terminal_engine_options(term_opts);
+    const std::string cur_term =
+        config_center_ ? config_center_->GetDefaultTerminal() : "builtin";
+    main->set_terminal_engine_index(
+        cur_term == "ghostty_vt" ? 1 : (cur_term == "ghostty" ? 2 : 0));
+  }
   main->set_codec_index(video_encode_format_button_value_);
   main->set_ip_direct_enabled_draft(config_center_->IsIpDirectEnabled());
   main->set_settings_save_error("");
@@ -2548,7 +2662,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
                                              bool remember) {
     const auto props = FindRemoteSession(ui_->connection_dialog_remote_id);
     const std::string password(value);
-    if (!props || password.empty() || password.size() > 6) {
+    if (!props || password.size() < 6 || password.size() > 10) {
       return;
     }
     if (!props->connection_auth_.Begin(password)) return;
@@ -3587,7 +3701,7 @@ void GuiApplication::ShareLocalCursorState() {
 bool GuiApplication::RequestPasswordChange(const std::string &password) {
 #ifdef _WIN32
   if (managed_host_frontend_) {
-    if (password.size() != 6 || password.find_first_not_of(
+    if (password.size() < 6 || password.size() > 10 || password.find_first_not_of(
         "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") != std::string::npos)
       return false;
     if (!SendLocalHostCommand({{"op", "password"}, {"password", password}})) {
@@ -3606,7 +3720,7 @@ bool GuiApplication::RequestPasswordChange(const std::string &password) {
     (void)message;
 #endif
   };
-  if (password.size() != 6 ||
+  if (password.size() < 6 || password.size() > 10 ||
       password.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") !=
           std::string::npos) {
     notify("console_password_invalid");
@@ -5241,6 +5355,9 @@ bool GuiApplication::EnsureStreamTerminalStarted(
   if (!view.terminal_session) {
     view.terminal_session = std::make_shared<SshTerminalSession>();
   }
+  const bool use_ghostty_vt =
+      config_center_->GetDefaultTerminal() == "ghostty_vt";
+  view.terminal_session->SetUseGhosttyVt(use_ghostty_vt);
 
   if (!view.terminal_window) {
     auto tw = ui::StreamTerminalWindow::create();
@@ -5429,6 +5546,7 @@ void GuiApplication::SyncStreamTerminalWindow(StreamView& view) {
   auto& tw = *view.terminal_window;
   tw->set_target_label(UiText(view.terminal_session->Target()));
   tw->set_running(running);
+  tw->set_using_ghostty_vt(view.terminal_session->IsUsingGhosttyVt());
   tw->set_terminal_text(UiText(view.terminal_session->ScreenText(400)));
   tw->set_output_revision(static_cast<int>(rev & 0x7fffffff));
 }
@@ -5543,7 +5661,8 @@ void GuiApplication::StartTerminalAiChatTurn(StreamView& view,
 void GuiApplication::OpenStreamSshTerminal(StreamView& view) {
   if (!config_center_) return;
   const std::string term = config_center_->GetDefaultTerminal();
-  if (term.empty() || term == "auto" || term == "builtin") {
+  if (term.empty() || term == "auto" || term == "builtin" ||
+      term == "ghostty_vt") {
     std::string err;
     if (!EnsureStreamTerminalStarted(view, true, "", 0, &err) && !err.empty()) {
       view.window->set_service_warning(UiText(err));
@@ -5561,6 +5680,10 @@ void GuiApplication::OpenStreamSshTerminal(StreamView& view) {
   if (!LaunchSshTerminal(term, config_center_->GetCustomTerminalCommand(), host,
                          user, port, "", &err)) {
     view.window->set_service_warning(UiText(err));
+    if (ui_) {
+      ui_->main->set_offline_warning(UiText(err));
+      ui_->wall->set_gallery_notice(UiText(err));
+    }
   }
 }
 
@@ -7333,6 +7456,17 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
   localization_language_ =
       static_cast<ConfigCenter::LANGUAGE>(language_button_value_);
   localization_language_index_ = localization::detail::ClampLanguageIndex(language_button_value_);
+  const int term_choice = main->get_terminal_engine_index();
+  const std::string chosen_terminal =
+      term_choice == 1 ? "ghostty_vt"
+                       : (term_choice == 2 ? "ghostty" : "builtin");
+  config_center_->SetDefaultTerminal(chosen_terminal);
+  for (auto& [_, view] : ui_->streams) {
+    if (view.terminal_session) {
+      view.terminal_session->SetUseGhosttyVt(chosen_terminal == "ghostty_vt");
+    }
+    SyncStreamToolsState(view);
+  }
   config_center_->SetLanguage(localization_language_);
   SyncPrivacyScreenSettings();
   if (config_center_->SetVideoEncodeFormat(static_cast<ConfigCenter::VIDEO_ENCODE_FORMAT>(
@@ -8140,7 +8274,7 @@ void GuiApplication::ImportConnectionsWithPasswords() {
 
 void GuiApplication::ConnectFromUi(const std::string& input, int mode) {
   ui_->gallery_auth_id.clear();
-  if (input.rfind("lan-", 0) == 0) {
+  if (Thumbnail::IsLanRecordId(input)) {
     if (!LanAvailable()) return;
     if (auto existing = FindRemoteSession(input);
         existing && existing->connection_established_) {
@@ -8161,7 +8295,9 @@ void GuiApplication::ConnectFromUi(const std::string& input, int mode) {
       return;
     }
     for (const auto& [_, recent] : recent_connections_)
-      if (recent.remote_id == input && !recent.lan.address.empty()) {
+      if (!recent.lan.address.empty() &&
+          (recent.remote_id == input ||
+           Thumbnail::LanRecordId(recent.lan.address, recent.lan.port) == input)) {
         ui_->pending_lan_connect_mode = mode;
         ui_->main->invoke_request_lan_connection(
             UiText(lan::FormatEndpoint(recent.lan.address, recent.lan.port)), "", false);
@@ -8981,7 +9117,7 @@ bool GuiApplication::AddGalleryDevice(const std::string& input,
     id = gallery::Workspace::NormalizeId(input);
     if (!gallery::Workspace::ValidId(id))
       return error("请输入有效的 9 位设备 ID");
-    if (password.empty() || password.size() > 6 ||
+    if (password.size() < 6 || password.size() > 10 ||
         password.find_first_not_of(
             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") !=
             std::string::npos)
@@ -9418,6 +9554,52 @@ void GuiApplication::GalleryAction(const std::string& action,
     }
   } else if (action == "release") {
     ReleaseControl();
+  } else if (action == "open-file-transfer" || action == "open-terminal") {
+    const int mode = (action == "open-file-transfer") ? 1 : 2;
+    if (value.empty()) return;
+    ReleaseControl();
+    if (auto existing = FindRemoteSession(value);
+        existing && !existing->closing_ && existing->connection_established_) {
+      if (mode == 1) {
+        OpenFileManager(existing->remote_id_);
+      } else {
+        existing->stream_window_open_ = true;
+        auto [view_it, created] =
+            ui_->streams.try_emplace(existing->remote_id_, existing);
+        if (created) {
+          view_it->second.suppress_desktop_show = true;
+          InitializeStreamWindow(view_it->second);
+        }
+        OpenStreamSshTerminal(view_it->second);
+      }
+      return;
+    }
+    if (Thumbnail::IsLanRecordId(value)) {
+      if (!LanAvailable()) {
+        ui_->wall->set_offline_warning(UiText(tr("IP 连接未就绪")));
+        return;
+      }
+      std::string endpoint;
+      if (const auto found = ui_->gallery.lan_endpoints.find(value);
+          found != ui_->gallery.lan_endpoints.end()) {
+        endpoint = found->second;
+      } else {
+        for (const auto& [_, recent] : recent_connections_) {
+          if (!recent.lan.address.empty() &&
+              Thumbnail::LanRecordId(recent.lan.address, recent.lan.port) == value) {
+            endpoint = lan::FormatEndpoint(recent.lan.address, recent.lan.port);
+            break;
+          }
+        }
+      }
+      if (!endpoint.empty()) {
+        ui_->pending_lan_connect_mode = mode;
+        ui_->wall->invoke_request_lan_connection(UiText(endpoint), "", false);
+      }
+      return;
+    }
+    ConnectFromUi(value, mode);
+    return;
   } else if (action == "connect" || action == "disconnect" || action == "mute" ||
              action == "unmute" || action == "file") {
     std::vector<std::string> ids;
@@ -10124,6 +10306,59 @@ void GuiApplication::SyncGallery() {
   std::set<std::string> preview_ids;
   std::vector<ui::GalleryTile> tiles;
   std::vector<VideoLatencyFrame> submitted_previews;
+  // Periodically probe unconnected LAN DeskHub tiles in the background so
+  // their alive/offline badge stays accurate.
+  if (visible && ui_->lan_probe_state) {
+    const uint64_t rev = ui_->lan_probe_state->revision.load(std::memory_order_relaxed);
+    if (rev != ui_->lan_probe_synced_revision) {
+      ui_->lan_probe_synced_revision = rev;
+    }
+    std::vector<std::pair<std::string, std::string>> to_probe;
+    bool has_unknown = false;
+    {
+      std::lock_guard lock(ui_->lan_probe_state->mutex);
+      for (const auto& id : ids) {
+        if (!Thumbnail::IsLanRecordId(id)) continue;
+        auto props = FindRemoteSession(id);
+        const bool is_connected =
+            props && !props->closing_ &&
+            props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected;
+        if (is_connected) continue;
+        const std::string ep = endpoint(id, props);
+        if (ep.empty()) continue;
+        const auto it = ui_->lan_probe_state->cache.find(id);
+        if (it == ui_->lan_probe_state->cache.end()) has_unknown = true;
+        if (it == ui_->lan_probe_state->cache.end() ||
+            now - it->second.updated_at >= 12s) {
+          to_probe.emplace_back(id, ep);
+        }
+      }
+    }
+    if (!to_probe.empty() &&
+        (has_unknown || now - ui_->lan_probe_last_kick >= 10s) &&
+        !ui_->lan_probe_state->running.exchange(true)) {
+      ui_->lan_probe_last_kick = now;
+      auto probe_state = ui_->lan_probe_state;
+      std::thread([probe_state = std::move(probe_state),
+                   targets = std::move(to_probe)]() {
+        for (const auto& [id, ep] : targets) {
+          bool alive = false;
+          try {
+            const auto [host, port] = lan::ParseEndpoint(ep, 52888);
+            alive = ProbeTcpPortAlive(host, port, 700);
+          } catch (...) {
+            alive = false;
+          }
+          {
+            std::lock_guard lock(probe_state->mutex);
+            probe_state->cache[id] = {alive, std::chrono::steady_clock::now()};
+          }
+          probe_state->revision.fetch_add(1, std::memory_order_relaxed);
+        }
+        probe_state->running.store(false, std::memory_order_relaxed);
+      }).detach();
+    }
+  }
   const auto make_tile = [&](const std::string& id, bool preview) {
     ui::GalleryTile tile{};
     tile.id = UiText(id);
@@ -10144,9 +10379,26 @@ void GuiApplication::SyncGallery() {
     tile.connected = props &&
                      props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
                      !props->closing_;
-    const auto online = device_presence_cache_.GetOnline(id);
-    tile.online = tile.connected || online.value_or(false);
-    tile.presence_known = tile.connected || online.has_value();
+    if (Thumbnail::IsLanRecordId(id)) {
+      if (tile.connected) {
+        tile.online = true;
+        tile.presence_known = true;
+      } else if (ui_->lan_probe_state) {
+        std::lock_guard lock(ui_->lan_probe_state->mutex);
+        if (const auto it = ui_->lan_probe_state->cache.find(id);
+            it != ui_->lan_probe_state->cache.end()) {
+          tile.online = it->second.alive;
+          tile.presence_known = true;
+        } else {
+          tile.online = false;
+          tile.presence_known = false;
+        }
+      }
+    } else {
+      const auto online = device_presence_cache_.GetOnline(id);
+      tile.online = tile.connected || online.value_or(false);
+      tile.presence_known = tile.connected || online.has_value();
+    }
     tile.status = UiText(
         tile.connected ? tr("等待画面")
                        : tr("未连接"));

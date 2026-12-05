@@ -239,7 +239,7 @@ void SessionManager::SetPassword(std::string password) {
   if (!ValidPassword(password)) {
     Wipe(password);
     throw std::runtime_error(
-        "LAN password must contain exactly 6 ASCII letters or digits");
+        "LAN password must contain 6 to 10 ASCII letters or digits");
   }
   if (stopping_ || reset_job_.valid() ||
       (password == access_password_ &&
@@ -333,7 +333,7 @@ SessionManager::SessionPtr SessionManager::Connect(
     throw std::runtime_error("LAN connection limit reached");
   if (!ValidPassword(password))
     throw std::runtime_error(
-        "LAN password must contain exactly 6 ASCII letters or digits");
+        "LAN password must contain 6 to 10 ASCII letters or digits");
   const auto target = ParseDialEndpoint(address, port);
   if (((target.kind == DialEndpoint::DnsName && saved_password) ||
        !expected_key.empty()) &&

@@ -5,7 +5,7 @@ import { SettingsSelect } from "settings_controls.slint";
 import { RemoteCursor, AdjustedPointer } from "remote_cursor.slint";
 import { EndpointPopup } from "detail_popup.slint";
 import { BrowserBookmarkItem, AiChatItem, StreamAiSidebar, StreamToolsSettingsDialog } from "stream_tools_panels.slint";
-import { FontAwesomeIcons, IconButton, PrimaryButton, SecondaryButton, DialogSurface, ImGuiFontStyle, ControlStyle, ButtonStyle, ScrollingText, HoverTooltip } from "common.slint";
+import { FontAwesomeIcons, IconButton, PrimaryButton, SecondaryButton, DialogSurface, ImGuiFontStyle, ControlStyle, ButtonStyle, ScrollingText, HoverTooltip, GlobalTooltipLayer } from "common.slint";
 
 export struct FileTransferEntry {
     name: string,
@@ -2627,5 +2627,10 @@ export component StreamWindow inherits Window {
                 root.window-maximized ? 0px : root.window-corner-radius;
             z: 200;
         }
+    }
+
+    GlobalTooltipLayer {
+        viewport-width: root.width;
+        viewport-height: root.height;
     }
 }

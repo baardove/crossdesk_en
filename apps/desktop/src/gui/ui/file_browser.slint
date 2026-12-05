@@ -3,7 +3,7 @@ import { WorkbenchStyle, WorkbenchButton, WorkbenchCard } from "workbench_contro
 import { FlatSurface, UiSurface, SurfaceSeparator } from "ui_surface.slint";
 import { UiRadius } from "ui_radius.slint";
 import { RoundedLineEdit } from "rounded_line_edit.slint";
-import { FontAwesomeIcons, ControlStyle, ImGuiFontStyle } from "common.slint";
+import { FontAwesomeIcons, ControlStyle, ImGuiFontStyle, GlobalTooltipLayer } from "common.slint";
 
 export struct BrowserEntry {
     name: string, path: string, directory: bool, selected: bool,
@@ -836,5 +836,10 @@ export component FileBrowserWindow inherits Window {
                 horizontal-alignment: center; vertical-alignment: center;
             }
         }
+    }
+
+    GlobalTooltipLayer {
+        viewport-width: root.width;
+        viewport-height: root.height;
     }
 }

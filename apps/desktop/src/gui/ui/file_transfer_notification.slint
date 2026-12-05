@@ -1,6 +1,6 @@
 import { SurfaceSeparator, UiSurface } from "ui_surface.slint";
 import { FileTransferEntry } from "stream_window.slint";
-import { DialogSurface, FontAwesomeIcons, IconButton, ImGuiFontStyle } from "common.slint";
+import { DialogSurface, FontAwesomeIcons, IconButton, ImGuiFontStyle, GlobalTooltipLayer } from "common.slint";
 import { WorkbenchStyle, WorkbenchButton } from "workbench_controls.slint";
 
 export component FileTransferNotification inherits Window {
@@ -102,5 +102,10 @@ export component FileTransferNotification inherits Window {
                 clicked => { root.cancel-requested(); }
             }
         }
+    }
+
+    GlobalTooltipLayer {
+        viewport-width: root.width;
+        viewport-height: root.height;
     }
 }

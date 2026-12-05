@@ -51,6 +51,10 @@ class SshTerminalSession {
   uint64_t Revision() const { return revision_.load(); }
   std::string Target() const;
 
+  static bool HasGhosttyVtSupport();
+  void SetUseGhosttyVt(bool enabled);
+  bool IsUsingGhosttyVt() const;
+
   bool WriteInput(const std::string& text, bool press_enter = true);
   bool SendControl(const std::string& control);
   void Resize(int cols, int rows);
@@ -77,6 +81,8 @@ class SshTerminalSession {
   void ReaderLoop();
   void AppendBytesLocked(const char* data, size_t len);
   void PushLineLocked(std::string line);
+  void InitGhosttyVtLocked(int cols, int rows);
+  void FreeGhosttyVtLocked();
 
   static constexpr size_t kMaxHistoryLines = 5000;
 
@@ -87,6 +93,11 @@ class SshTerminalSession {
   std::unordered_map<std::string, uint64_t> pull_cursors_;
   std::unordered_map<std::string, uint64_t> prompt_revisions_;
   std::string target_;
+  bool use_ghostty_vt_ = false;
+  void* ghostty_terminal_ = nullptr;
+  void* ghostty_formatter_ = nullptr;
+  int last_cols_ = 100;
+  int last_rows_ = 30;
 
   // ANSI escape parser state (protected by mutex_)
   enum class AnsiState { Normal, Esc, Csi, Osc, OscEsc };

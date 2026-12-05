@@ -1,6 +1,6 @@
 import { FlatSurface, UiSurface } from "ui_surface.slint";
 import { UiRadius } from "ui_radius.slint";
-import { ControlStyle, ButtonStyle } from "common.slint";
+import { ControlStyle, ButtonStyle, GlobalTooltipState } from "common.slint";
 // Colors and spacing for the connection workbench; shapes are shared app-wide.
 export global WorkbenchStyle {
     out property <color> canvas: #edf2f8;
@@ -44,7 +44,33 @@ export component WorkbenchButton inherits FlatSurface {
         && !root.tooltip-suppressed && !touch.pressed
         && (touch.has-hover || root.show-focus);
     private property <bool> tooltip-visible: false;
-    changed tooltip-active => { root.tooltip-visible = false; }
+    private property <int> my-tooltip-seq: 0;
+    changed tooltip-active => {
+        if !self.tooltip-active {
+            root.tooltip-visible = false;
+        }
+    }
+    changed tooltip-visible => {
+        if self.tooltip-visible && root.tooltip-active {
+            GlobalTooltipState.owner-seq += 1;
+            root.my-tooltip-seq = GlobalTooltipState.owner-seq;
+            GlobalTooltipState.text = root.tooltip;
+            GlobalTooltipState.anchor-x = root.absolute-position.x;
+            GlobalTooltipState.anchor-y = root.absolute-position.y;
+            GlobalTooltipState.anchor-width = root.width;
+            GlobalTooltipState.anchor-height = root.height;
+            GlobalTooltipState.above = root.tooltip-above;
+            GlobalTooltipState.align-left = root.tooltip-align-left;
+            GlobalTooltipState.active = true;
+        } else if GlobalTooltipState.owner-seq == root.my-tooltip-seq {
+            GlobalTooltipState.active = false;
+        }
+    }
+    changed tooltip => {
+        if root.tooltip-visible && GlobalTooltipState.owner-seq == root.my-tooltip-seq {
+            GlobalTooltipState.text = root.tooltip;
+        }
+    }
     callback clicked;
     width: 112px;
     height: 36px;
@@ -131,26 +157,6 @@ export component WorkbenchButton inherits FlatSurface {
         interval: 450ms;
         running: root.tooltip-active && !root.tooltip-visible;
         triggered => { root.tooltip-visible = true; }
-    }
-    if root.tooltip-active && root.tooltip-visible: Rectangle {
-        x: root.tooltip-align-left ? 0px : min(0px, root.width - self.width);
-        y: root.tooltip-above ? -self.height - 6px : root.height + 6px;
-        width: min(260px, tip.preferred-width + 20px);
-        height: max(28px, tip.preferred-height + 12px);
-        background: #24324a;
-        border-radius: UiRadius.control;
-        z: 20;
-        tip := Text {
-            x: 10px; y: 6px;
-            width: parent.width - 20px;
-            height: parent.height - 12px;
-            text: root.tooltip;
-            font-size: 12px;
-            color: white;
-            wrap: word-wrap;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
     }
 }
 

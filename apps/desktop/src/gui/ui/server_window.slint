@@ -1,7 +1,7 @@
 import { FlatSurface, UiSurface } from "ui_surface.slint";
 import { UiRadius } from "ui_radius.slint";
 import { ScrollView } from "std-widgets.slint";
-import { ButtonStyle, ImGuiFontStyle } from "common.slint";
+import { ButtonStyle, ImGuiFontStyle, GlobalTooltipLayer } from "common.slint";
 
 export struct ControllerEntry {
     remote-id: string,
@@ -253,4 +253,8 @@ export component ServerWindow inherits Window {
     callback select-file <=> panel.select-file;
     callback disconnect-all <=> panel.disconnect-all;
     panel := ServerPanel {}
+    GlobalTooltipLayer {
+        viewport-width: root.width;
+        viewport-height: root.height;
+    }
 }

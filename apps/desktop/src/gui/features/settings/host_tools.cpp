@@ -140,6 +140,13 @@ bool CommandInPath(const std::string& binary) {
   dirs.push_back("/opt/homebrew/bin");
   dirs.push_back("/usr/local/bin");
   dirs.push_back("/usr/bin");
+#elif !defined(_WIN32)
+  dirs.push_back("/usr/local/bin");
+  dirs.push_back("/usr/bin");
+  dirs.push_back("/snap/bin");
+  if (const char* home = std::getenv("HOME")) {
+    dirs.push_back((std::filesystem::path(home) / ".local/bin").string());
+  }
 #endif
   std::error_code ec;
   for (const auto& dir : dirs) {
@@ -275,6 +282,9 @@ std::vector<ExternalAppOption> DetectTerminalClients() {
   std::vector<ExternalAppOption> options;
   options.push_back({"auto", "CrossDesk Built-in Terminal (AI & MCP)", "", true});
   options.push_back({"builtin", "CrossDesk Built-in Terminal", "", true});
+#if defined(CROSSDESK_HAS_LIBGHOSTTY_VT) && CROSSDESK_HAS_LIBGHOSTTY_VT
+  options.push_back({"ghostty_vt", "Ghostty (libghostty-vt Embedded)", "", true});
+#endif
 
 #ifdef __APPLE__
   struct Spec {
@@ -520,10 +530,11 @@ bool LaunchSshTerminal(const std::string& terminal_id,
   }
 
   std::string chosen = terminal_id.empty() ? "auto" : terminal_id;
-  if (chosen == "auto" || chosen == "builtin") {
+  if (chosen == "auto" || chosen == "builtin" || chosen == "ghostty_vt") {
     const auto detected = DetectTerminalClients();
     for (const auto& opt : detected) {
-      if (opt.id != "auto" && opt.id != "builtin" && opt.id != "custom" && opt.installed) {
+      if (opt.id != "auto" && opt.id != "builtin" && opt.id != "ghostty_vt" &&
+          opt.id != "custom" && opt.installed) {
         chosen = opt.id;
         break;
       }
@@ -558,8 +569,16 @@ bool LaunchSshTerminal(const std::string& terminal_id,
   }
 
   if (chosen == "ghostty" && !FindMacAppBundle("Ghostty").empty()) {
-    std::vector<std::string> args = {"/usr/bin/open", "-na", "Ghostty",
-                                     "--args", "-e", "/bin/sh", "-lc",
+    const std::string title_arg = "--title=CrossDesk SSH — " + target;
+    std::vector<std::string> args = {"/usr/bin/open",
+                                     "-na",
+                                     "Ghostty.app",
+                                     "--args",
+                                     title_arg,
+                                     "--window-save-state=never",
+                                     "-e",
+                                     "/bin/sh",
+                                     "-lc",
                                      ssh_cmdline};
     if (SpawnDetachedPosix(args)) return true;
   }
@@ -658,7 +677,9 @@ bool LaunchSshTerminal(const std::string& terminal_id,
     if (SpawnDetachedPosix({"/bin/sh", "-lc", expanded})) return true;
   }
   if (chosen == "ghostty") {
-    if (SpawnDetachedPosix({"ghostty", "-e", "/bin/sh", "-lc", ssh_cmdline}))
+    const std::string title_arg = "--title=CrossDesk SSH — " + target;
+    if (SpawnDetachedPosix({"ghostty", title_arg, "-e", "/bin/sh", "-lc",
+                            ssh_cmdline}))
       return true;
   } else if (chosen == "kitty") {
     if (SpawnDetachedPosix({"kitty", "/bin/sh", "-lc", ssh_cmdline}))
