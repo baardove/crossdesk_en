@@ -52,11 +52,13 @@ private extension EnvironmentValues {
 struct RemoteSessionView: View {
     @ObservedObject var session: RemoteSessionModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.hasVerticalSystemBar) private var hasVerticalSystemBar
-    @State private var mouseInput = RemoteMouseInput()
+    @StateObject private var mouseInput = RemoteMouseInput()
     @State private var gameActive = false
     @State private var virtualMouseVisible = true
-    @State private var virtualMouseCenter: CGPoint?
+    @State private var surfaceFrame = CGRect.zero
+    @State private var controlsFrame = CGRect.zero
     @StateObject private var systemKeyboardContext = RemoteKeyboardInputContext()
     @StateObject private var keyboardGeometry = RemoteKeyboardGeometry()
     @StateObject private var shortcutStore = RemoteShortcutStore()
@@ -68,16 +70,24 @@ struct RemoteSessionView: View {
     @State private var animateSystemKeyboardPresentation = true
     @State private var waitingForSystemKeyboard = false
     @State private var viewport = RemoteViewportState()
+    @State private var videoBottom: CGFloat?
+    @State private var privacyControlFrames: [CGRect] = []
     @State private var showingFileImporter = false
     @State private var disconnectConfirmationVisible = false
     @State private var cursorPosition: CGPoint?
     @State private var statusMenuVisible = false
-    @State private var statusOrbCenter: CGPoint?
+    private static let orbDiameter: CGFloat = 54
+    @State private var statusOrbDockedLeading = false
+    @State private var statusOrbY: CGFloat = 44
+    @State private var statusOrbIdle = false
+    @State private var statusOrbHovered = false
+    @GestureState private var statusOrbPressed = false
     @GestureState private var statusOrbDragTranslation = CGSize.zero
 
     var body: some View {
         let isPhone = UIDevice.current.userInterfaceIdiom == .phone
         let videoEdges: Edge.Set = hasVerticalSystemBar ? .all : (isPhone ? .bottom : [])
+        let mouseLayout = virtualMouseLayout
         ZStack {
             Color.black.ignoresSafeArea()
             GeometryReader { proxy in
@@ -95,7 +105,8 @@ struct RemoteSessionView: View {
                                 pictureInPicture: session.pictureInPicture
                             )
 
-                            if !gameActive || !session.supportsRelativeMouse, let cursorPosition,
+                            if mouseLayout == nil || mouseInput.showsHardwareCursor,
+                               !gameActive || !session.supportsRelativeMouse, let cursorPosition,
                                session.pixelBuffer != nil {
                                 RemoteCursorOverlay(
                                     normalizedPosition: cursorPosition,
@@ -110,9 +121,11 @@ struct RemoteSessionView: View {
                         }
                             .frame(width: videoRect.width,
                                    height: videoRect.height)
+                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { videoBottom = $0 }
                             .position(x: videoRect.midX, y: videoRect.midY)
                             .scaleEffect(viewport.scale, anchor: .center)
-                            .offset(viewport.offset)
+                            .offset(x: viewport.offset.width + (mouseLayout?.pan.width ?? 0),
+                                    y: viewport.offset.height + (mouseLayout?.pan.height ?? 0))
                     }
 
                     RemoteTouchInputView(
@@ -127,6 +140,7 @@ struct RemoteSessionView: View {
                         videoSize: session.displayGeometrySize,
                         nativeTouch: session.nativeTouchEnabled && !gameActive && scenePhase == .active,
                         sendTouch: { session.bridge.sendTouch(contacts: $0, display: session.selectedDisplay) },
+                        virtualMousePan: mouseLayout?.pan,
                         controlMode: session.mouseControlMode,
                         remoteCursorPosition: session.remoteCursorPosition,
                         remoteCursorPositionRevision: session.remoteCursorPositionRevision,
@@ -169,6 +183,8 @@ struct RemoteSessionView: View {
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .clipped()
+                .onAppear { surfaceFrame = proxy.frame(in: .global) }
+                .onValueChange(of: proxy.frame(in: .global)) { surfaceFrame = $0 }
             }
             // Remote pointer coordinates are measured from the left edge of the video.
             .environment(\.layoutDirection, .leftToRight)
@@ -215,7 +231,7 @@ struct RemoteSessionView: View {
                 .zIndex(20)
             }
 
-            floatingStatusControls
+            floatingStatusControls(mouseLayout: mouseLayout)
                 .zIndex(30)
 
             if session.isConnected && session.privacyScreen.unlockNotice {
@@ -226,6 +242,7 @@ struct RemoteSessionView: View {
                     .zIndex(50)
             }
         }
+        .onPreferenceChange(PrivacyControlFrames.self) { privacyControlFrames = $0 }
         .statusBarHidden(isPhone || hasVerticalSystemBar)
         .persistentSystemOverlays(isPhone ? .hidden : .automatic)
         .alert(NSLocalizedString("升级提示", comment: ""), isPresented: Binding(
@@ -271,7 +288,10 @@ struct RemoteSessionView: View {
             viewport = RemoteViewportState()
             cursorPosition = nil
             statusMenuVisible = false
-            statusOrbCenter = nil
+            statusOrbDockedLeading = false
+            statusOrbY = 44
+            statusOrbHovered = false
+            statusOrbIdle = false
         }
         .onValueChange(of: session.selectedDisplay) { _ in
             gameActive = false
@@ -429,12 +449,16 @@ struct RemoteSessionView: View {
         .ignoresSafeArea()
     }
 
-    private var floatingStatusControls: some View {
+    private func floatingStatusControls(mouseLayout: VirtualMouseLayout?) -> some View {
         // Keep the orb and expanded menu inside the safe area so their initial
         // positions and drag bounds clear the Dynamic Island in either orientation.
         GeometryReader { proxy in
             let containerSize = proxy.size
-            let restingOrbCenter = boundedOrbCenter(in: containerSize)
+            let radius = Self.orbDiameter / 2
+            let restingOrbCenter = constrainedOrbCenter(
+                CGPoint(x: statusOrbDockedLeading ? radius : containerSize.width - radius, y: statusOrbY),
+                in: containerSize
+            )
             let orbCenter = constrainedOrbCenter(
                 CGPoint(x: restingOrbCenter.x + statusOrbDragTranslation.width,
                         y: restingOrbCenter.y + statusOrbDragTranslation.height),
@@ -451,6 +475,9 @@ struct RemoteSessionView: View {
                                 supportsRelativeMouse: session.supportsRelativeMouse)
                         .environment(\.layoutDirection, .leftToRight)
                 }
+                if session.isConnected && !session.visiblePrivacyWarning.isEmpty {
+                    privacyBanner(in: proxy, orb: orbCenter)
+                }
                 if statusMenuVisible {
                     Color.clear
                         .contentShape(Rectangle())
@@ -460,11 +487,11 @@ struct RemoteSessionView: View {
                             }
                         }
                 }
-                if !gameActive, !session.nativeTouchEnabled, virtualMouseVisible, session.pixelBuffer != nil {
-                    VirtualMouseBar(input: mouseInput,
-                                    center: boundedMouseCenter(virtualMouseCenter, in: containerSize),
-                                    constrain: { boundedMouseCenter($0, in: containerSize) },
-                                    moved: { self.virtualMouseCenter = $0 })
+                if let mouseLayout {
+                    VirtualMouseBar(input: mouseInput, center: mouseLayout.center)
+                        .onAppear {
+                            if mouseInput.virtualPointer == nil { mouseInput.virtualPointer = mouseLayout.target }
+                        }
                 }
 
                 FloatingMenuLayout(orbCenter: orbCenter, panelWidth: panelWidth) {
@@ -517,59 +544,81 @@ struct RemoteSessionView: View {
                 .allowsHitTesting(statusMenuVisible)
 
                 CrossDeskStatusOrb(isExpanded: statusMenuVisible)
-                    .frame(width: 54, height: 54)
+                    .frame(width: Self.orbDiameter, height: Self.orbDiameter)
                     .contentShape(Circle())
+                    .onHover { statusOrbHovered = $0 }
+                    .gesture(orbGesture(from: restingOrbCenter, in: containerSize))
+                    .simultaneousGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                        .updating($statusOrbPressed) { _, pressed, _ in pressed = true })
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { toggleStatusMenu() }
+                    .opacity(statusOrbIdle ? 0.5 : 1)
+                    .offset(x: statusOrbIdle ? (statusOrbDockedLeading ? -radius : radius) : 0)
+                    .animation(.easeOut(duration: 0.16), value: statusOrbIdle)
                     .position(orbCenter)
-                    .onTapGesture {
-                        mouseInput.releaseAll()
-                        withAnimation(.spring(response: 0.24,
-                                              dampingFraction: 0.84)) {
-                            statusMenuVisible.toggle()
-                        }
-                    }
-                    .gesture(
-                        DragGesture(minimumDistance: 1)
-                            .updating($statusOrbDragTranslation) { value, state, _ in
-                                state = value.translation
-                            }
-                            .onChanged { _ in
-                                mouseInput.releaseAll()
-                                if statusMenuVisible {
-                                    statusMenuVisible = false
-                                }
-                            }
-                            .onEnded { value in
-                                statusOrbCenter = constrainedOrbCenter(
-                                    CGPoint(x: restingOrbCenter.x + value.translation.width,
-                                            y: restingOrbCenter.y + value.translation.height),
-                                    in: containerSize
-                                )
-                            }
-                    )
+                    .frame(width: containerSize.width, height: containerSize.height)
+                    .clipped()
             }
             .frame(width: containerSize.width, height: containerSize.height)
+            .onAppear { controlsFrame = proxy.frame(in: .global) }
+            .onValueChange(of: proxy.frame(in: .global)) { controlsFrame = $0 }
             .onValueChange(of: containerSize) { _ in mouseInput.releaseAll() }
+        }
+        .task(id: orbCanIdle) {
+            statusOrbIdle = false
+            guard orbCanIdle else { return }
+            do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+            if !Task.isCancelled { statusOrbIdle = true }
         }
     }
 
-    private func boundedMouseCenter(_ preferred: CGPoint?, in size: CGSize) -> CGPoint {
-        let halfWidth = VirtualMouseBar.size.width / 2
-        let halfHeight = VirtualMouseBar.size.height / 2
-        let point = preferred ?? CGPoint(x: size.width - halfWidth - 16,
-                                         y: size.height - halfHeight - 24)
-        let x = min(max(point.x, halfWidth + 8), max(halfWidth + 8, size.width - halfWidth - 8))
-        let maxY = max(halfHeight + 8, size.height - halfHeight - 8)
-        var y = min(max(point.y, halfHeight + 8), maxY)
-        if keyboardInputVisible && keyboardMode != .system {
-            let keyboardSize = keyboardPanelSize(in: size)
-            let center = keyboardCenter(in: size, panelSize: keyboardSize)
-            let keyboardRect = CGRect(x: center.x - keyboardSize.width / 2, y: center.y - keyboardSize.height / 2, width: keyboardSize.width, height: keyboardSize.height)
-            if keyboardRect.intersects(CGRect(origin: CGPoint(x: x - halfWidth, y: y - halfHeight), size: VirtualMouseBar.size)) {
-                y = keyboardRect.minY - 6 - halfHeight
-                if y - halfHeight < 8 { y = keyboardRect.maxY + 6 + halfHeight }
+    private var orbCanIdle: Bool {
+        scenePhase == .active && !statusMenuVisible && !statusOrbHovered && !statusOrbPressed
+    }
+
+    private func toggleStatusMenu() {
+        mouseInput.releaseAll()
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) { statusMenuVisible.toggle() }
+    }
+
+    private func orbGesture(from center: CGPoint, in size: CGSize) -> some Gesture {
+        // SwiftUI mirrors placement in RTL, while a global drag reports physical movement.
+        let horizontalDirection: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
+        return DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .updating($statusOrbDragTranslation) { value, translation, _ in
+                translation = CGSize(width: horizontalDirection * value.translation.width, height: value.translation.height)
             }
+            .onChanged { _ in
+                mouseInput.releaseAll()
+                statusMenuVisible = false
+            }
+            .onEnded { value in
+                let end = constrainedOrbCenter(CGPoint(x: center.x + horizontalDirection * value.translation.width,
+                                                       y: center.y + value.translation.height), in: size)
+                statusOrbDockedLeading = end.x < size.width / 2
+                statusOrbY = end.y
+            }
+            .exclusively(before: TapGesture().onEnded { toggleStatusMenu() })
+    }
+
+    private var virtualMouseLayout: VirtualMouseLayout? {
+        guard !gameActive, !session.nativeTouchEnabled, virtualMouseVisible, session.pixelBuffer != nil,
+              !controlsFrame.isEmpty,
+              let rect = RemoteVideoGeometry.transformedRect(containerSize: surfaceFrame.size,
+                    videoSize: session.displayGeometrySize, scale: viewport.scale, offset: viewport.offset)
+        else { return nil }
+        // Controls respect the safe area. The video can extend under the system bars.
+        let video = rect.offsetBy(dx: surfaceFrame.minX - controlsFrame.minX,
+                                  dy: surfaceFrame.minY - controlsFrame.minY)
+        var keyboard: CGRect?
+        if keyboardInputVisible && keyboardMode != .system {
+            let size = keyboardPanelSize(in: controlsFrame.size)
+            let center = keyboardCenter(in: controlsFrame.size, panelSize: size)
+            keyboard = CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
+                              width: size.width, height: size.height)
         }
-        return CGPoint(x: x, y: min(max(y, halfHeight + 8), maxY))
+        return VirtualMouseLayout(video: video, controls: controlsFrame.size, keyboard: keyboard,
+                                  target: mouseInput.virtualPointer)
     }
 
     private var dockedKeyboard: some View {
@@ -584,6 +633,7 @@ struct RemoteSessionView: View {
                                              windowSize: windowSize)
             remoteKeyboardPanel(bottomInset: proxy.safeAreaInsets.bottom)
                 .frame(width: panelSize.width, height: panelSize.height)
+                .reportPrivacyControlFrame()
                 .background(RemoteKeyboardPanelFrame(geometry: keyboardGeometry))
                 .position(keyboardCenter(in: containerSize, panelSize: panelSize))
                 .transaction { transaction in
@@ -639,13 +689,8 @@ struct RemoteSessionView: View {
                 y: containerSize.height - panelSize.height / 2)
     }
 
-    private func boundedOrbCenter(in size: CGSize) -> CGPoint {
-        let initial = statusOrbCenter ?? CGPoint(x: size.width - 39, y: 44)
-        return constrainedOrbCenter(initial, in: size)
-    }
-
     private func constrainedOrbCenter(_ point: CGPoint, in size: CGSize) -> CGPoint {
-        let horizontalMargin: CGFloat = 39
+        let horizontalMargin = Self.orbDiameter / 2
         let verticalMargin: CGFloat = 39
         return CGPoint(
             x: min(max(point.x, horizontalMargin),
@@ -653,6 +698,42 @@ struct RemoteSessionView: View {
             y: min(max(point.y, verticalMargin),
                    max(verticalMargin, size.height - verticalMargin))
         )
+    }
+
+    private func privacyBanner(in proxy: GeometryProxy, orb: CGPoint) -> some View {
+        let frame = proxy.frame(in: .global)
+        let bottom = session.pixelBuffer == nil ? nil : videoBottom.map { $0 - frame.minY }
+        var limit = proxy.size.height
+        if keyboardInputVisible && keyboardMode == .system && !waitingForSystemKeyboard {
+            // The safe area ends at the system keyboard. Its input bar sits above it.
+            limit -= keyboardGeometry.systemInputBar?.intrinsicContentSize.height ?? RemoteKeyboardInputBar.barHeight
+        }
+        var controls = privacyControlFrames.map { $0.offsetBy(dx: -frame.minX, dy: -frame.minY) }
+        controls.append(CGRect(x: orb.x - 27, y: orb.y - 27, width: 54, height: 54))
+        let warning = session.visiblePrivacyWarning
+        return PrivacyWarningLayout(videoBottom: bottom, limit: limit, controls: controls) {
+            HStack(spacing: 0) {
+                Image(systemName: "eye").font(.system(size: 18))
+                    .foregroundStyle(Color(red: 1, green: 0.77, blue: 0.43)).accessibilityHidden(true)
+                Text(warning).font(.subheadline).foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 10).padding(.vertical, 9)
+                Button(action: session.dismissPrivacyWarning) {
+                    Image(systemName: "xmark").font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 48, height: 48).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).accessibilityLabel(NSLocalizedString("知道了", comment: ""))
+            }
+            .padding(.leading, 14)
+            .background {
+                RoundedRectangle(cornerRadius: 14).fill(Color(red: 0.14, green: 0.15, blue: 0.17).opacity(0.95))
+                    .onTapGesture {} // Consume taps on the banner before they reach the remote desktop.
+            }
+            .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.16)).allowsHitTesting(false) }
+            .id(warning)
+            .onAppear { UIAccessibility.post(notification: .announcement, argument: warning) }
+        }
     }
 
     private var visibleCursorShape: Int {
@@ -1172,6 +1253,47 @@ private struct FloatingMenuLayout: Layout {
     }
 }
 
+private struct PrivacyControlFrames: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+extension View {
+    func reportPrivacyControlFrame() -> some View {
+        background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: PrivacyControlFrames.self, value: [proxy.frame(in: .global)])
+            }
+        }
+    }
+}
+
+private struct PrivacyWarningLayout: Layout {
+    let videoBottom: CGFloat?
+    let limit: CGFloat
+    let controls: [CGRect]
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let banner = subviews.first else { return }
+        let gap: CGFloat = 12
+        let size = banner.sizeThatFits(ProposedViewSize(width: min(500, max(1, bounds.width - 2 * gap)), height: nil))
+        let lowest = min(bounds.height, limit) - size.height - gap
+        let y = videoBottom.map { min($0 + gap, lowest) } ?? lowest
+        var rect = CGRect(origin: CGPoint(x: (bounds.width - size.width) / 2, y: y), size: size)
+        for control in controls.sorted(by: { $0.minY > $1.minY }) where rect.intersects(control) {
+            rect.origin.y = control.minY - rect.height - gap
+        }
+        banner.place(at: CGPoint(x: bounds.midX, y: bounds.minY + max(0, rect.minY)),
+                     anchor: .top, proposal: ProposedViewSize(size))
+    }
+}
+
 private struct FloatingSessionMenu: View {
     @ObservedObject var session: RemoteSessionModel
     let gameActive: Bool
@@ -1636,8 +1758,8 @@ private struct FloatingVideoSettings: View {
                         get: { session.videoSettings.selection.quality },
                         set: { session.updateVideoSettings(quality: $0) }
                        ))
-            settingRow(NSLocalizedString("画面采集帧率", comment: ""), options: ["30 fps", "60 fps"],
-                       values: [30, 60], selection: Binding(
+            settingRow(NSLocalizedString("画面采集帧率", comment: ""), options: session.videoSettings.frameRates.map { "\($0) fps" },
+                       values: session.videoSettings.frameRates, selection: Binding(
                         get: { session.videoSettings.selection.frameRate },
                         set: { session.updateVideoSettings(frameRate: $0) }
                        ))
@@ -1857,7 +1979,7 @@ private struct RemoteCursorGlyph: View {
     }
 }
 
-private struct RemoteCursorArrowShape: Shape {
+struct RemoteCursorArrowShape: Shape {
     func path(in rect: CGRect) -> Path {
         var path = Path()
         path.move(to: CGPoint(x: rect.minX + rect.width * 0.08,

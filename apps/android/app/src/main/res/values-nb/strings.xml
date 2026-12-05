@@ -164,6 +164,7 @@
     <string name="text_7eea7966c0b746c5" formatted="false">"Denne appen bruker OpenFEC for fremoverrettet feilretting under lisensen CeCILL-C 1.0, som gir begrensede garantier og ansvarsbegrensninger. Se fullstendig lisens for detaljer."</string>
     <string name="text_c611b4e50b0dbc08" formatted="false">"Lokal ID "</string>
     <string name="text_97d10220f08dd7fc" formatted="false">"Lokal ID {0}"</string>
+    <string name="text_d5c68aaedf77bdac" formatted="false">"Denne enheten brukes kun til utgående tilkoblinger og har ikke tilgangspassord."</string>
     <string name="text_91f15d505770d7a0" formatted="false">"Kildekode og byggeinstruksjoner for denne versjonen"</string>
     <string name="text_5b2c8ca2c5a87241" formatted="false">"Kildekoderevisjon er ikke tilgjengelig for dette bygget."</string>
     <string name="text_f0e274aa130e08a2" formatted="false">"Slipp for å oppdatere"</string>
@@ -285,6 +286,8 @@
     <string name="text_26c6e011e343708c" formatted="false">"Personvern og tillatelser"</string>
     <string name="text_6cad42fd3da85585" formatted="false">"Personvernskjerm"</string>
     <string name="text_e157fafb76aad954" formatted="false">"Personvernskjerm av"</string>
+    <string name="text_11a35e83a67480ee" formatted="false">"Skjermen er ikke beskyttet. Personer foran den eksterne datamaskinen kan se hva du gjør."</string>
+    <string name="text_934c8d0236b295ed" formatted="false">"Personvernbeskyttelse kan ikke bekreftes. Personer foran den eksterne datamaskinen kan se hva du gjør."</string>
     <string name="text_bbef0eac0c04f214" formatted="false">"Personvernskjerm på"</string>
     <string name="text_0c7535f7c5e43b6f" formatted="false">"Personvernskjerm låst opp"</string>
     <string name="text_b62ac3dfb606c00b" formatted="false">"Feil med personvernskjerm"</string>

@@ -90,6 +90,7 @@ export global ButtonStyle {
 // ImGui loads a 32px font atlas and applies per-window font scales. These
 // logical sizes reproduce those visual tiers on Slint's HiDPI renderer.
 export global ImGuiFontStyle {
+    in-out property <string> family: "";
     out property <length> base: 12px;
     out property <length> section-title: 18px;
     out property <length> panel-label: 17px;

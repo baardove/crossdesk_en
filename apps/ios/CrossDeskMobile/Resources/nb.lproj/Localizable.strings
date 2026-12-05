@@ -157,6 +157,7 @@
 "未连接" = "Ikke tilkoblet";
 "本应用使用 OpenFEC 提供前向纠错功能，遵循 CeCILL-C 1.0 许可。该许可规定了有限保证及责任限制，详情见许可全文。" = "Denne appen bruker OpenFEC for fremoverrettet feilretting under lisensen CeCILL-C 1.0, som gir begrensede garantier og ansvarsbegrensninger. Se fullstendig lisens for detaljer.";
 "本机 ID  %1$@" = "Lokal ID %1$@";
+"本机仅用于发起连接，没有访问密码。" = "Denne enheten brukes kun til utgående tilkoblinger og har ikke tilgangspassord.";
 "本机登录凭据暂时无法安全存取。请解锁设备后，在设置中点击“应用”重试。" = "Påloggingsinformasjonen for denne enheten er midlertidig utilgjengelig. Lås opp enheten og klikk «Bruk» i innstillingene for å prøve igjen.";
 "本版本源码与构建说明" = "Kildekode og byggeinstruksjoner for denne versjonen";
 "本版本源码信息暂不可用。" = "Kildekoderevisjon er ikke tilgjengelig for dette bygget.";
@@ -263,6 +264,8 @@
 "隐私与授权" = "Personvern og tillatelser";
 "隐私屏" = "Personvernskjerm";
 "隐私屏已关闭" = "Personvernskjerm av";
+"当前屏幕未受保护，被控电脑前的人可能看到你的操作。" = "Skjermen er ikke beskyttet. Personer foran den eksterne datamaskinen kan se hva du gjør.";
+"暂时无法确认隐私保护，被控电脑前的人可能看到你的操作。" = "Personvernbeskyttelse kan ikke bekreftes. Personer foran den eksterne datamaskinen kan se hva du gjør.";
 "隐私屏已开启" = "Personvernskjerm på";
 "隐私屏已被解锁" = "Personvernskjerm låst opp";
 "隐私屏异常" = "Feil med personvernskjerm";

@@ -1,10 +1,11 @@
-import { DialogSurface, FontAwesomeIcons, IconButton } from "common.slint";
+import { DialogSurface, FontAwesomeIcons, IconButton, ImGuiFontStyle } from "common.slint";
 import { WorkbenchStyle } from "workbench_controls.slint";
 import { UiSurface } from "ui_surface.slint";
 
 // One quiet, receiving-side card for the whole clipboard selection.
 export component ClipboardFileNotification inherits Window {
     title: "CrossDesk";
+    default-font-family: ImGuiFontStyle.family;
     icon: @image-url("../../../resources/linux/crossdesk_256x256.png");
     preferred-width: 344px;
     preferred-height: 112px;

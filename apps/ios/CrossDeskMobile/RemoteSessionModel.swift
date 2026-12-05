@@ -320,7 +320,17 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     }
     @Published private(set) var videoSettings = RemoteVideoSettingsState()
     @Published private(set) var displayResolutions = RemoteDisplayResolutionState()
-    @Published var privacyScreen = RemotePrivacyScreen()
+    @Published var privacyScreen = RemotePrivacyScreen() {
+        didSet {
+            let warning = privacyScreen.sessionWarning(at: privacyClock)
+            if warning != lastPrivacyWarning {
+                lastPrivacyWarning = warning
+                visiblePrivacyWarning = warning
+            }
+        }
+    }
+    private var lastPrivacyWarning = ""
+    @Published private(set) var visiblePrivacyWarning = ""
     @Published private(set) var privacyClock = ProcessInfo.processInfo.systemUptime
     private var privacyTimer: Timer?
     @Published var remoteID = ""
@@ -1292,6 +1302,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     }
 
     func lockPrivacyScreen() { sendPrivacyScreen(lock: true) }
+    func dismissPrivacyWarning() { visiblePrivacyWarning = "" }
     func togglePrivacyScreen() { sendPrivacyScreen(lock: false) }
     private func sendPrivacyScreen(lock: Bool) {
         guard hasNetworkConsent, isConnected else { return }
@@ -1603,14 +1614,14 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
                    platform: String,
                    displayNames remoteDisplayNames: [String],
                    displaySizes remoteDisplaySizes: [NSValue],
-                   supportsVideoSettings: Bool,
+                   supportsVideoSettings: Bool, supportsHighFrameRate: Bool,
                    supportsTextInput: Bool, supportsRelativeMouse: Bool, supportsNativeTouch: Bool) {
         self.supportsNativeTouch = supportsNativeTouch
         if !supportsNativeTouch { nativeTouchEnabled = false }
         self.supportsRelativeMouse = supportsRelativeMouse
         self.supportsTextInput = supportsTextInput
         let previouslySupported = videoSettings.supported
-        videoSettings.setSupported(supportsVideoSettings)
+        videoSettings.setSupported(supportsVideoSettings, highFrameRate: supportsHighFrameRate)
         if !supportsVideoSettings {
             videoSettingsTimeoutTask?.cancel()
             videoSettingsTimeoutTask = nil

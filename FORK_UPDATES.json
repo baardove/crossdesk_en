@@ -3,6 +3,13 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.8-bom-0.1",
+      "version": "1.7.8-BOM-branch-0.1",
+      "title": "1.7.8-BOM-branch-0.1: CrossDesk 1.7.8 Migration & UI/Terminal Polish",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- Upstream 1.7.8-1 Migration: Merged all CrossDesk 1.7.8-1 improvements (HEVC/H.265 codec support, improved connection/stream video stats & codec labels, enhanced diagnostics bundle export with sensitive log redaction, improved macOS/Windows window presentation, LAN record tracking, updated minirtc, and Norwegian translations for all new strings).\n- Linux Sans-Serif Font Fallback: Automatically detects and registers desktop sans-serif fonts on Linux (Inter, Ubuntu, Noto Sans, Cantarell, Liberation Sans, DejaVu Sans, FreeSans) with a sans-serif fallback so Linux matches macOS and Windows typography.\n- Controlled 3rd Mode & Top-Bar Layout: When one or more controllers are connected, a 3rd 'Controlled' tab appears in the mode switch displaying a full-width controller management card; DeskHub is now right-aligned beside the menu button.\n- Terminal UX Improvements: Clicking the '$' prompt button toggles between inline direct terminal input and the command textbox; terminal output text is now selectable and copyable (Cmd+C / Ctrl+Shift+C / Cmd+A).\n- macOS Terminal Titlebar Fix: Fixed the transparent macOS titlebar on CrossDesk Terminal by configuring an opaque dark slate AppKit backing with DarkAqua appearance and window shadow/border.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.7-bom-0.4",
       "version": "1.7.7-BOM-branch-0.4",
       "title": "1.7.7-BOM-branch-0.4: Multi-Gateway Manager, Fork Updater & Messages Tabs",

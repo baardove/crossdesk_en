@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -12,6 +13,10 @@ bool StartNativeWindowDrag();
 // Gives a titled AppKit window an opaque white backing, preserving its resize
 // and fullscreen behavior. Returns false until its native window is ready.
 bool ConfigureWhiteWindowChrome(void* slint_view);
+// Gives a titled dark tool window (e.g. CrossDesk Terminal) an opaque dark
+// AppKit backing and DarkAqua appearance so the native titlebar has a solid
+// background, readable title, and window shadow/border.
+bool ConfigureDarkWindowChrome(void* slint_view);
 // Centers the complete AppKit window frame in its screen's usable area.
 // Returns false until its native window and screen are ready.
 bool CenterNativeWindowOnScreen(void* slint_view);
@@ -48,6 +53,8 @@ float StreamWindowVideoTransitionInset(void* view, float content_width, float co
 // Returns whether the configured stream window is currently the active AppKit
 // key window.
 bool IsStreamWindowActive(void* slint_view);
+// Zero until the window first becomes key. Newer activations have larger values.
+std::uint64_t StreamWindowActivationOrder(void* slint_view);
 // Moves the system pointer to a control in the stream view (backing pixels).
 bool PlaceMacStreamControlPointer(void* slint_view, float pixel_x, float pixel_y);
 

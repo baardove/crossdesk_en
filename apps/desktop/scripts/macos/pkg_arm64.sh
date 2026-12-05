@@ -21,7 +21,7 @@ fi
 RAW_VERSION="${1:-}"
 if [[ -z "${RAW_VERSION}" ]]; then
     RAW_VERSION="$(sed -n 's/.*set_default("\([^"]*\)").*/\1/p' "${PROJECT_ROOT}/apps/desktop/xmake/options.lua" | head -n 1)"
-    RAW_VERSION="${RAW_VERSION:-1.7.7}"
+    RAW_VERSION="${RAW_VERSION:-1.7.8}"
 fi
 if [[ -f "${PROJECT_ROOT}/BRANCH_VERSION" ]]; then
     BRANCH_SUFFIX="$(tr -d '[:space:]' < "${PROJECT_ROOT}/BRANCH_VERSION")"

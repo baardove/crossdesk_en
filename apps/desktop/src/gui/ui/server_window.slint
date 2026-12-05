@@ -1,7 +1,7 @@
 import { FlatSurface, UiSurface } from "ui_surface.slint";
 import { UiRadius } from "ui_radius.slint";
 import { ScrollView } from "std-widgets.slint";
-import { ButtonStyle } from "common.slint";
+import { ButtonStyle, ImGuiFontStyle } from "common.slint";
 
 export struct ControllerEntry {
     remote-id: string,
@@ -237,6 +237,7 @@ export component ServerPanel inherits Rectangle {
 
 // Standalone surface for UI snapshots and component rendering tests.
 export component ServerWindow inherits Window {
+    default-font-family: ImGuiFontStyle.family;
     preferred-width: 225px;
     preferred-height: panel.content-height;
     in property <[ControllerEntry]> controllers <=> panel.controllers;

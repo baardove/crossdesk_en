@@ -60,6 +60,10 @@ FileBrowserWindow::FileBrowserWindow(FileTransferManager& transfers, std::string
   transfers_.browser().TakeEvents(remote_);
   window_->window().window_handle().register_font_from_data(
       fa_solid_900_ttf, fa_solid_900_ttf_len);
+#if defined(__linux__) && !defined(__OHOS__)
+  window_->global<ui::ImGuiFontStyle>().set_family(
+      S(ConfigureLinuxSansSerifFont(window_->window())));
+#endif
   // Resolve the native frame at its final size while it is still hidden.
   // Otherwise show() applies the preferred size after we have centered it.
   window_->window().set_size(slint::LogicalSize({900, 620}));

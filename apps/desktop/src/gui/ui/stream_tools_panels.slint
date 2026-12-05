@@ -719,6 +719,7 @@ export component StreamToolsSettingsDialog inherits SettingsDialog {
 
 export component StreamTerminalWindow inherits Window {
     title: root.target-label != "" ? "CrossDesk Terminal — " + root.target-label : "CrossDesk SSH Terminal";
+    default-font-family: ImGuiFontStyle.family;
     icon: @image-url("../../../resources/linux/crossdesk_256x256.png");
     preferred-width: root.chat-open ? 1060px : 740px;
     preferred-height: 520px;
@@ -825,60 +826,6 @@ export component StreamTerminalWindow inherits Window {
                                 color: #94a3b8;
                                 font-size: 10.5px;
                                 overflow: elide;
-                            }
-                        }
-                    }
-
-                    // Input mode switch: Regular Terminal (TTY) vs Textbox
-                    Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        width: 112px;
-                        height: 26px;
-                        border-radius: 6px;
-                        background: #0f172a;
-                        border-width: 1px;
-                        border-color: #334155;
-                        HorizontalLayout {
-                            padding: 2px;
-                            spacing: 2px;
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                border-radius: 4px;
-                                background: root.direct-input-mode ? #2563eb : (tty-mode-touch.has-hover ? #1e293b : transparent);
-                                Text {
-                                    text: "TTY";
-                                    color: root.direct-input-mode ? white : #94a3b8;
-                                    font-size: 10.5px;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                                tty-mode-touch := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.direct-input-mode = true;
-                                        term-focus.focus();
-                                    }
-                                }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                border-radius: 4px;
-                                background: !root.direct-input-mode ? #2563eb : (box-mode-touch.has-hover ? #1e293b : transparent);
-                                Text {
-                                    text: "Input Box";
-                                    color: !root.direct-input-mode ? white : #94a3b8;
-                                    font-size: 10.5px;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                                box-mode-touch := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.direct-input-mode = false;
-                                    }
-                                }
                             }
                         }
                     }
@@ -1068,24 +1015,31 @@ export component StreamTerminalWindow inherits Window {
             Rectangle {
                 vertical-stretch: 1;
                 background: #0b1120;
-                border-width: root.direct-input-mode && term-focus.has-focus ? 1px : 0px;
+                border-width: root.direct-input-mode && (term-focus.has-focus || term-output.has-focus) ? 1px : 0px;
                 border-color: #2563eb;
                 clip: true;
 
                 term-focus := FocusScope {
                     width: parent.width;
                     height: parent.height;
-                    enabled: root.direct-input-mode;
                     init => {
                         if root.direct-input-mode {
-                            self.focus();
+                            term-output.focus();
                         }
                     }
-                    key-pressed(event) => {
+                    capture-key-pressed(event) => {
                         if !root.direct-input-mode || !root.running {
                             return reject;
                         }
                         if event.modifiers.meta {
+                            if event.text == "c" || event.text == "C" {
+                                term-output.copy();
+                                return accept;
+                            }
+                            if event.text == "a" || event.text == "A" {
+                                term-output.select-all();
+                                return accept;
+                            }
                             if event.text == "v" || event.text == "V" {
                                 root.paste-clipboard();
                                 return accept;
@@ -1099,6 +1053,16 @@ export component StreamTerminalWindow inherits Window {
                                 return accept;
                             }
                             return reject;
+                        }
+                        if event.modifiers.control && event.modifiers.shift {
+                            if event.text == "c" || event.text == "C" {
+                                term-output.copy();
+                                return accept;
+                            }
+                            if event.text == "v" || event.text == "V" {
+                                root.paste-clipboard();
+                                return accept;
+                            }
                         }
                         if event.text == Key.Return {
                             root.send-raw-input("\u{000d}");
@@ -1164,36 +1128,32 @@ export component StreamTerminalWindow inherits Window {
                         height: parent.height;
                         viewport-width: self.visible-width;
                         horizontal-scrollbar-policy: always-off;
-                        TouchArea {
+                        term-content := VerticalLayout {
                             width: term-scroll.visible-width;
-                            height: max(term-scroll.visible-height, term-content.preferred-height);
-                            clicked => {
-                                if root.direct-input-mode {
-                                    term-focus.focus();
-                                }
-                            }
-                            term-content := VerticalLayout {
-                                width: term-scroll.visible-width;
-                                padding: 12px;
-                                padding-right: 18px;
-                                alignment: start;
-                                Text {
-                                    width: parent.width - 30px;
-                                    text: root.terminal-text + (root.direct-input-mode && root.running && term-focus.has-focus ? "▋" : "");
-                                    color: #e2e8f0;
-                                    font-family: "Menlo";
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
+                            min-height: term-scroll.visible-height;
+                            padding: 12px;
+                            padding-right: 18px;
+                            alignment: start;
+                            term-output := TextInput {
+                                width: parent.width - 30px;
+                                read-only: true;
+                                single-line: false;
+                                wrap: word-wrap;
+                                text: root.terminal-text + (root.direct-input-mode && root.running && (term-focus.has-focus || self.has-focus) ? "▋" : "");
+                                color: #e2e8f0;
+                                selection-background-color: #2563eb;
+                                selection-foreground-color: white;
+                                font-family: "Menlo";
+                                font-size: 12px;
                             }
                         }
                     }
                 }
             }
 
-            // Direct TTY status footer (when direct-input-mode is active)
-            if root.direct-input-mode: Rectangle {
-                height: 26px;
+            // Bottom bar: clickable "$" toggles between inline direct terminal input and command textbox
+            Rectangle {
+                height: root.direct-input-mode ? 34px : 48px;
                 background: #162032;
                 Rectangle {
                     y: 0px;
@@ -1202,69 +1162,53 @@ export component StreamTerminalWindow inherits Window {
                     background: #1e293b;
                 }
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
+                    padding: root.direct-input-mode ? 5px : 8px;
+                    padding-left: 10px;
+                    padding-right: 10px;
                     spacing: 8px;
-                    Text {
+                    Rectangle {
+                        width: 28px;
+                        height: root.direct-input-mode ? 24px : 32px;
+                        border-radius: UiRadius.control;
+                        background: root.direct-input-mode
+                            ? (dollar-toggle.pressed ? #0284c7 : dollar-toggle.has-hover ? #0ea5e9 : #0369a1)
+                            : (dollar-toggle.pressed ? #334155 : dollar-toggle.has-hover ? #1e293b : #0f172a);
+                        border-width: 1px;
+                        border-color: root.direct-input-mode ? #38bdf8 : #334155;
+                        Text {
+                            text: "$";
+                            color: root.direct-input-mode ? white : #38bdf8;
+                            font-family: "Menlo";
+                            font-size: 13px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        dollar-toggle := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.direct-input-mode = !root.direct-input-mode;
+                                if root.direct-input-mode {
+                                    term-output.focus();
+                                }
+                            }
+                        }
+                    }
+                    if root.direct-input-mode: Text {
                         horizontal-stretch: 1;
-                        text: term-focus.has-focus
-                            ? "Direct terminal input active — type directly (arrows, Tab, Ctrl+C, Cmd+V paste)"
-                            : "Click terminal screen to focus direct keyboard input";
-                        color: term-focus.has-focus ? #93c5fd : #94a3b8;
+                        text: (term-focus.has-focus || term-output.has-focus)
+                            ? "Inline terminal input active (arrows, Tab, Ctrl+C, Cmd+C/Ctrl+Shift+C copy) — click $ for command box"
+                            : "Click terminal to type inline — or click $ for command box";
+                        color: (term-focus.has-focus || term-output.has-focus) ? #93c5fd : #94a3b8;
                         font-size: 10.5px;
                         vertical-alignment: center;
                         overflow: elide;
                     }
-                    Rectangle {
-                        width: 108px;
-                        height: 20px;
-                        y: 3px;
-                        border-radius: 4px;
-                        background: switch-box-touch.has-hover ? #1e293b : transparent;
-                        Text {
-                            text: "Use Command Box";
-                            color: #60a5fa;
-                            font-size: 10.5px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        switch-box-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.direct-input-mode = false; }
-                        }
-                    }
-                }
-            }
-
-            // Command Input Bar (when textbox mode is active)
-            if !root.direct-input-mode: Rectangle {
-                height: 48px;
-                background: #162032;
-                Rectangle {
-                    y: 0px;
-                    width: parent.width;
-                    height: 1px;
-                    background: #1e293b;
-                }
-                HorizontalLayout {
-                    padding: 8px;
-                    padding-left: 12px;
-                    spacing: 8px;
-                    Text {
-                        width: 14px;
-                        text: "$";
-                        color: #38bdf8;
-                        font-family: "Menlo";
-                        font-size: 13px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                    RoundedLineEdit {
+                    if !root.direct-input-mode: RoundedLineEdit {
                         horizontal-stretch: 1;
                         height: 32px;
                         text <=> root.command-text;
-                        placeholder-text: root.running ? "Enter command and press Enter…" : "Session disconnected — click Reconnect";
+                        placeholder-text: root.running ? "Enter command and press Enter… (or click $ for inline input)" : "Session disconnected — click Reconnect";
                         enabled: root.running;
                         accepted => {
                             if root.running {
@@ -1274,7 +1218,7 @@ export component StreamTerminalWindow inherits Window {
                             }
                         }
                     }
-                    Rectangle {
+                    if !root.direct-input-mode: Rectangle {
                         width: 60px;
                         height: 32px;
                         border-radius: UiRadius.control;
