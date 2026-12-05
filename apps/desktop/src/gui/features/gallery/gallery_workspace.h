@@ -81,6 +81,15 @@ struct Workspace {
   bool Contains(const std::string &id) const {
     return wall_ids_.count(id) != 0;
   }
+  bool IsFavorite(const std::string &id) const {
+    return favorites_.count(id) != 0;
+  }
+  bool ToggleFavorite(const std::string &id) {
+    if (!ValidMemberId(id)) return false;
+    if (!favorites_.erase(id)) favorites_.insert(id);
+    return true;
+  }
+  const std::set<std::string> &Favorites() const { return favorites_; }
   bool Add(const std::string &id, const std::string &group = {}) {
     if (!ValidId(id) && !lan_endpoints.contains(id))
       return false;
@@ -409,11 +418,19 @@ struct Workspace {
             loaded.device_order_.push_back(id);
         }
       }
+      if (doc.contains("favorites") && doc["favorites"].is_array()) {
+        for (const auto &value : doc["favorites"]) {
+          if (!value.is_string()) continue;
+          const auto id = value.get<std::string>();
+          if (ValidMemberId(id)) loaded.favorites_.insert(id);
+        }
+      }
       members = std::move(loaded.members);
       groups = std::move(loaded.groups);
       lan_endpoints = std::move(loaded.lan_endpoints);
       wall_ids_ = std::move(loaded.wall_ids_);
       device_order_ = std::move(loaded.device_order_);
+      favorites_ = std::move(loaded.favorites_);
       stream_settings = loaded.stream_settings;
       return true;
     } catch (...) {
@@ -426,6 +443,7 @@ struct Workspace {
                          {"members", nlohmann::json::array()},
                          {"wall_ids", wall_ids_},
                          {"device_order", device_order_},
+                         {"favorites", favorites_},
                          {"stream_settings", stream_settings.ToJson()}};
       for (const auto &[id, endpoint] : lan_endpoints)
         if (Contains(id)) doc["lan_endpoints"].push_back(endpoint);
@@ -440,6 +458,7 @@ struct Workspace {
 private:
   std::set<std::string> wall_ids_;
   std::vector<std::string> device_order_;
+  std::set<std::string> favorites_;
 
   bool AddAssignment(const std::string &id, const std::string &group) {
     if (!ValidMemberId(id))

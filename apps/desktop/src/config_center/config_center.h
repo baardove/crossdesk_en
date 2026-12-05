@@ -76,6 +76,7 @@ class ConfigCenter {
     std::string base_url;
     bool allow_control = true;
     bool show_tool_windows = true;
+    int max_tool_steps = 12;
     std::map<std::string, std::string> api_keys;
   };
 

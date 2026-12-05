@@ -347,6 +347,10 @@ int ConfigCenter::Load() {
       ini_->GetBoolValue(section_, "ai_llm_allow_control", true);
   ai_llm_config_.show_tool_windows =
       ini_->GetBoolValue(section_, "ai_llm_show_tool_windows", true);
+  const long max_steps =
+      ini_->GetLongValue(section_, "ai_llm_max_tool_steps", 12);
+  ai_llm_config_.max_tool_steps =
+      (max_steps >= 1 && max_steps <= 100) ? static_cast<int>(max_steps) : 12;
   ai_llm_config_.api_keys.clear();
   try {
     const auto key_path =
@@ -530,6 +534,8 @@ int ConfigCenter::Save() {
                      ai_llm_config_.allow_control);
   ini_->SetBoolValue(section_, "ai_llm_show_tool_windows",
                      ai_llm_config_.show_tool_windows);
+  ini_->SetLongValue(section_, "ai_llm_max_tool_steps",
+                     ai_llm_config_.max_tool_steps);
   {
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& gw : saved_gateways_) {
@@ -1214,13 +1220,16 @@ int ConfigCenter::SetAiLlmConfig(const AiLlmConfig& config) {
     else if (cleaned.provider == "grok") cleaned.model = "grok-4";
     else cleaned.model = "gpt-5.4";
   }
+  cleaned.max_tool_steps = std::clamp(cleaned.max_tool_steps, 1, 100);
   if (StoreValues({{"ai_llm_provider", cleaned.provider},
                    {"ai_llm_model", cleaned.model},
                    {"ai_llm_base_url", cleaned.base_url},
                    {"ai_llm_allow_control",
                     cleaned.allow_control ? "true" : "false"},
                    {"ai_llm_show_tool_windows",
-                    cleaned.show_tool_windows ? "true" : "false"}}) != 0) {
+                    cleaned.show_tool_windows ? "true" : "false"},
+                   {"ai_llm_max_tool_steps",
+                    std::to_string(cleaned.max_tool_steps)}}) != 0) {
     return -1;
   }
   try {

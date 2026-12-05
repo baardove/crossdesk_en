@@ -36,10 +36,13 @@ export component StreamAiSidebar inherits Rectangle {
     in property <bool> has-api-key: false;
     in property <bool> busy: false;
     in property <string> status-text: "";
+    in property <bool> continue-prompt-open: false;
+    in property <string> continue-prompt-text: "";
     in property <[AiChatItem]> messages;
     in-out property <string> draft-text: "";
     callback send-message(string);
     callback stop-generation;
+    callback respond-continue-prompt(bool);
     callback clear-chat;
     callback open-ai-settings;
     callback close-sidebar;
@@ -225,6 +228,37 @@ export component StreamAiSidebar inherits Rectangle {
             }
         }
 
+        // Interactive max-tool-calls continue prompt
+        if root.continue-prompt-open: Rectangle {
+            height: 70px;
+            background: #fffbeb;
+            SurfaceSeparator {
+                y: 0px; width: parent.width; height: 1px;
+                outline-color: #fde68a;
+            }
+            VerticalLayout {
+                padding: 8px; padding-left: 10px; padding-right: 10px; spacing: 6px;
+                Text {
+                    text: root.continue-prompt-text != "" ? root.continue-prompt-text : "Maximum tool calls reached. Continue?";
+                    color: #92400e; font-size: 11px; font-weight: 600;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px; alignment: end;
+                    SecondaryButton {
+                        width: 68px; height: 26px;
+                        text: "Stop";
+                        clicked => { root.respond-continue-prompt(false); }
+                    }
+                    PrimaryButton {
+                        width: 88px; height: 26px;
+                        text: "Continue";
+                        clicked => { root.respond-continue-prompt(true); }
+                    }
+                }
+            }
+        }
+
         // Busy status bar
         if root.busy || root.status-text != "": Rectangle {
             height: 22px; background: #f1f5f9;
@@ -341,6 +375,7 @@ export component StreamToolsSettingsDialog inherits SettingsDialog {
     in-out property <string> ai-base-url: "";
     in-out property <bool> ai-allow-control: true;
     in-out property <bool> ai-show-tool-windows: true;
+    in-out property <string> ai-max-tool-steps: "12";
     private property <bool> reveal-api-key: false;
 
     in property <string> feedback-text: "";
@@ -672,15 +707,25 @@ export component StreamToolsSettingsDialog inherits SettingsDialog {
 
                 SettingsGroup {
                     title: "Native MCP Tools & Safety";
-                    rows: 2;
+                    rows: 3;
                     SettingsToggleRow {
                         label: "Allow AI to control remote desktop (mouse/keyboard)";
                         checked <=> root.ai-allow-control;
                     }
                     SettingsToggleRow {
                         label: "Open Terminal / File Transfer windows for AI actions";
-                        divider: false;
                         checked <=> root.ai-show-tool-windows;
+                    }
+                    SettingsRow {
+                        label: "Max tool calls per turn (1–100)";
+                        divider: false;
+                        label-reserve: 92px;
+                        RoundedLineEdit {
+                            x: parent.width - 80px; y: 4px; width: 68px; height: 28px;
+                            text <=> root.ai-max-tool-steps;
+                            input-type: InputType.number;
+                            placeholder-text: "12";
+                        }
                     }
                 }
 
@@ -743,6 +788,8 @@ export component StreamTerminalWindow inherits Window {
     in property <bool> ai-has-api-key: false;
     in property <bool> ai-busy: false;
     in property <string> ai-status-text: "";
+    in property <bool> ai-continue-prompt-open: false;
+    in property <string> ai-continue-prompt-text: "";
     in property <[AiChatItem]> ai-messages;
     in-out property <string> ai-draft-text: "";
 
@@ -757,6 +804,7 @@ export component StreamTerminalWindow inherits Window {
     callback close-terminal;
     callback ai-send-message(string);
     callback ai-stop-generation;
+    callback ai-respond-continue(bool);
     callback ai-clear-chat;
     callback open-ai-settings;
 
@@ -1267,10 +1315,13 @@ export component StreamTerminalWindow inherits Window {
             has-api-key: root.ai-has-api-key;
             busy: root.ai-busy;
             status-text: root.ai-status-text;
+            continue-prompt-open: root.ai-continue-prompt-open;
+            continue-prompt-text: root.ai-continue-prompt-text;
             messages: root.ai-messages;
             draft-text <=> root.ai-draft-text;
             send-message(text) => { root.ai-send-message(text); }
             stop-generation => { root.ai-stop-generation(); }
+            respond-continue-prompt(ok) => { root.ai-respond-continue(ok); }
             clear-chat => { root.ai-clear-chat(); }
             open-ai-settings => { root.open-ai-settings(); }
             close-sidebar => { root.chat-open = false; }

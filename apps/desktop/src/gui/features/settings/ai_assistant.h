@@ -42,6 +42,8 @@ struct AiToolResult {
 using AiToolExecutor = std::function<AiToolResult(const std::string& tool_name,
                                                   const nlohmann::json& args)>;
 using AiMessageCallback = std::function<void(const AiChatMessage& msg)>;
+using AiContinuePromptCallback =
+    std::function<bool(int completed_steps, int max_steps)>;
 
 struct AiModelFetchResult {
   bool ok = false;
@@ -74,7 +76,8 @@ void RunAiAssistantTurn(const ConfigCenter::AiLlmConfig& config,
                         const AiToolExecutor& execute_tool,
                         const AiMessageCallback& on_message,
                         std::atomic<bool>* cancel_flag,
-                        int max_steps = 8);
+                        int max_steps = 12,
+                        const AiContinuePromptCallback& ask_continue = nullptr);
 
 }  // namespace crossdesk
 

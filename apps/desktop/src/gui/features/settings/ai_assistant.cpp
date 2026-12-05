@@ -395,7 +395,8 @@ void RunOpenAiCompatibleTurn(const ConfigCenter::AiLlmConfig& config,
                              const AiToolExecutor& execute_tool,
                              const AiMessageCallback& on_message,
                              std::atomic<bool>* cancel_flag,
-                             int max_steps) {
+                             int max_steps,
+                             const AiContinuePromptCallback& ask_continue) {
   json tools = json::array();
   for (const auto& spec : GetToolSpecs()) {
     tools.push_back({
@@ -420,11 +421,31 @@ void RunOpenAiCompatibleTurn(const ConfigCenter::AiLlmConfig& config,
       {"Authorization", "Bearer " + api_key},
   };
 
-  for (int step = 0; step < max_steps; ++step) {
+  const int safe_max = std::clamp(max_steps, 1, 100);
+  int step = 0;
+  int total_steps = 0;
+  while (true) {
     if (cancel_flag && cancel_flag->load()) {
       on_message({"error", "Cancelled.", ""});
       return;
     }
+    if (step >= safe_max) {
+      if (ask_continue && ask_continue(total_steps, safe_max)) {
+        step = 0;
+        continue;
+      }
+      if (cancel_flag && cancel_flag->load()) {
+        on_message({"error", "Cancelled.", ""});
+      } else {
+        on_message({"assistant",
+                    "Stopped after " + std::to_string(total_steps) +
+                        " tool calls.",
+                    ""});
+      }
+      return;
+    }
+    ++step;
+    ++total_steps;
 
     json payload = {
         {"model", config.model},
@@ -515,7 +536,6 @@ void RunOpenAiCompatibleTurn(const ConfigCenter::AiLlmConfig& config,
       messages.push_back({{"role", "user"}, {"content", content_parts}});
     }
   }
-  on_message({"assistant", "Reached maximum tool steps for this turn.", ""});
 }
 
 // --- Claude (Anthropic Messages API) ---
@@ -528,7 +548,8 @@ void RunClaudeTurn(const ConfigCenter::AiLlmConfig& config,
                    const AiToolExecutor& execute_tool,
                    const AiMessageCallback& on_message,
                    std::atomic<bool>* cancel_flag,
-                   int max_steps) {
+                   int max_steps,
+                   const AiContinuePromptCallback& ask_continue) {
   json tools = json::array();
   for (const auto& spec : GetToolSpecs()) {
     tools.push_back({
@@ -551,11 +572,31 @@ void RunClaudeTurn(const ConfigCenter::AiLlmConfig& config,
       {"anthropic-version", "2023-06-01"},
   };
 
-  for (int step = 0; step < max_steps; ++step) {
+  const int safe_max = std::clamp(max_steps, 1, 100);
+  int step = 0;
+  int total_steps = 0;
+  while (true) {
     if (cancel_flag && cancel_flag->load()) {
       on_message({"error", "Cancelled.", ""});
       return;
     }
+    if (step >= safe_max) {
+      if (ask_continue && ask_continue(total_steps, safe_max)) {
+        step = 0;
+        continue;
+      }
+      if (cancel_flag && cancel_flag->load()) {
+        on_message({"error", "Cancelled.", ""});
+      } else {
+        on_message({"assistant",
+                    "Stopped after " + std::to_string(total_steps) +
+                        " tool calls.",
+                    ""});
+      }
+      return;
+    }
+    ++step;
+    ++total_steps;
     json payload = {
         {"model", config.model},
         {"max_tokens", 4096},
@@ -642,7 +683,6 @@ void RunClaudeTurn(const ConfigCenter::AiLlmConfig& config,
     }
     messages.push_back({{"role", "user"}, {"content", tool_results}});
   }
-  on_message({"assistant", "Reached maximum tool steps for this turn.", ""});
 }
 
 // --- Gemini (Google Generative Language API) ---
@@ -686,7 +726,8 @@ void RunGeminiTurn(const ConfigCenter::AiLlmConfig& config,
                    const AiToolExecutor& execute_tool,
                    const AiMessageCallback& on_message,
                    std::atomic<bool>* cancel_flag,
-                   int max_steps) {
+                   int max_steps,
+                   const AiContinuePromptCallback& ask_continue) {
   json decls = json::array();
   for (const auto& spec : GetToolSpecs()) {
     decls.push_back({
@@ -719,11 +760,31 @@ void RunGeminiTurn(const ConfigCenter::AiLlmConfig& config,
       {"x-goog-api-key", api_key},
   };
 
-  for (int step = 0; step < max_steps; ++step) {
+  const int safe_max = std::clamp(max_steps, 1, 100);
+  int step = 0;
+  int total_steps = 0;
+  while (true) {
     if (cancel_flag && cancel_flag->load()) {
       on_message({"error", "Cancelled.", ""});
       return;
     }
+    if (step >= safe_max) {
+      if (ask_continue && ask_continue(total_steps, safe_max)) {
+        step = 0;
+        continue;
+      }
+      if (cancel_flag && cancel_flag->load()) {
+        on_message({"error", "Cancelled.", ""});
+      } else {
+        on_message({"assistant",
+                    "Stopped after " + std::to_string(total_steps) +
+                        " tool calls.",
+                    ""});
+      }
+      return;
+    }
+    ++step;
+    ++total_steps;
     json payload = {
         {"systemInstruction",
          {{"parts", json::array({{{"text", system_prompt}}})}}},
@@ -805,7 +866,6 @@ void RunGeminiTurn(const ConfigCenter::AiLlmConfig& config,
     }
     contents.push_back({{"role", "user"}, {"parts", response_parts}});
   }
-  on_message({"assistant", "Reached maximum tool steps for this turn.", ""});
 }
 
 }  // namespace
@@ -1031,7 +1091,8 @@ void RunAiAssistantTurn(const ConfigCenter::AiLlmConfig& config,
                         const AiToolExecutor& execute_tool,
                         const AiMessageCallback& on_message,
                         std::atomic<bool>* cancel_flag,
-                        int max_steps) {
+                        int max_steps,
+                        const AiContinuePromptCallback& ask_continue) {
   const auto key_it = config.api_keys.find(config.provider);
   const std::string api_key =
       (key_it != config.api_keys.end()) ? key_it->second : "";
@@ -1051,25 +1112,26 @@ void RunAiAssistantTurn(const ConfigCenter::AiLlmConfig& config,
                                 ? "https://api.anthropic.com/v1/messages"
                                 : config.base_url;
     RunClaudeTurn(config, api_key, url, system_prompt, history, user_prompt,
-                  execute_tool, on_message, cancel_flag, max_steps);
+                  execute_tool, on_message, cancel_flag, max_steps,
+                  ask_continue);
   } else if (config.provider == "gemini") {
     RunGeminiTurn(config, api_key, config.base_url, system_prompt, history,
-                  user_prompt, execute_tool, on_message, cancel_flag,
-                  max_steps);
+                  user_prompt, execute_tool, on_message, cancel_flag, max_steps,
+                  ask_continue);
   } else if (config.provider == "grok") {
     const std::string url = config.base_url.empty()
                                 ? "https://api.x.ai/v1/chat/completions"
                                 : config.base_url;
     RunOpenAiCompatibleTurn(config, api_key, url, system_prompt, history,
                             user_prompt, execute_tool, on_message, cancel_flag,
-                            max_steps);
+                            max_steps, ask_continue);
   } else {
     const std::string url = config.base_url.empty()
                                 ? "https://api.openai.com/v1/chat/completions"
                                 : config.base_url;
     RunOpenAiCompatibleTurn(config, api_key, url, system_prompt, history,
                             user_prompt, execute_tool, on_message, cancel_flag,
-                            max_steps);
+                            max_steps, ask_continue);
   }
 }
 

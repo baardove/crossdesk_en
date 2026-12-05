@@ -446,6 +446,8 @@ export component StreamWindow inherits Window {
     in property <bool> ai-has-api-key: false;
     in property <bool> ai-busy: false;
     in property <string> ai-status-text: "";
+    in property <bool> ai-continue-prompt-open: false;
+    in property <string> ai-continue-prompt-text: "";
     in property <[AiChatItem]> ai-messages;
     in-out property <string> ai-draft-text: "";
     in-out property <int> ai-provider-index: 0;
@@ -458,6 +460,7 @@ export component StreamWindow inherits Window {
     in-out property <string> ai-base-url: "";
     in-out property <bool> ai-allow-control: true;
     in-out property <bool> ai-show-tool-windows: true;
+    in-out property <string> ai-max-tool-steps: "12";
 
     callback open-ssh-terminal;
     callback open-browser-bookmark(int);
@@ -472,6 +475,7 @@ export component StreamWindow inherits Window {
     callback save-tools-settings;
     callback ai-send-message(string);
     callback ai-stop-generation;
+    callback ai-respond-continue(bool);
     callback ai-clear-chat;
 
     out property <bool> modal-visible: root.remote-update-visible || root.privacy-unlock-visible || root.tools-settings-open;
@@ -2554,10 +2558,13 @@ export component StreamWindow inherits Window {
             has-api-key: root.ai-has-api-key;
             busy: root.ai-busy;
             status-text: root.ai-status-text;
+            continue-prompt-open: root.ai-continue-prompt-open;
+            continue-prompt-text: root.ai-continue-prompt-text;
             messages: root.ai-messages;
             draft-text <=> root.ai-draft-text;
             send-message(text) => { root.ai-send-message(text); }
             stop-generation => { root.ai-stop-generation(); }
+            respond-continue-prompt(ok) => { root.ai-respond-continue(ok); }
             clear-chat => { root.ai-clear-chat(); }
             open-ai-settings => { root.open-tools-settings-tab(1); }
             close-sidebar => { root.ai-sidebar-open = false; }
@@ -2603,6 +2610,7 @@ export component StreamWindow inherits Window {
                 ai-base-url <=> root.ai-base-url;
                 ai-allow-control <=> root.ai-allow-control;
                 ai-show-tool-windows <=> root.ai-show-tool-windows;
+                ai-max-tool-steps <=> root.ai-max-tool-steps;
                 feedback-text: root.tools-settings-feedback;
                 terminal-changed(i) => { root.terminal-option-changed(i); }
                 browser-changed(i) => { root.browser-option-changed(i); }

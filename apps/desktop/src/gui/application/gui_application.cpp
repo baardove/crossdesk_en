@@ -12,6 +12,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1163,6 +1164,13 @@ struct GuiApplication::StreamView {
   ConfigCenter::AiLlmConfig ai_draft_config;
   std::shared_ptr<std::atomic<bool>> ai_cancel =
       std::make_shared<std::atomic<bool>>(false);
+  struct AiContinueWaiter {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool decided = false;
+    bool should_continue = false;
+  };
+  std::shared_ptr<AiContinueWaiter> ai_continue_waiter;
   std::thread ai_worker;
   int ai_last_screenshot_width = 0;
   int ai_last_screenshot_height = 0;
@@ -1176,6 +1184,7 @@ struct GuiApplication::StreamView {
   std::vector<AiChatMessage> terminal_ai_history;
   std::shared_ptr<std::atomic<bool>> terminal_ai_cancel =
       std::make_shared<std::atomic<bool>>(false);
+  std::shared_ptr<AiContinueWaiter> terminal_ai_continue_waiter;
   std::thread terminal_ai_worker;
   WindowDragState drag;
   std::string endpoint;
@@ -1229,8 +1238,20 @@ struct GuiApplication::StreamView {
 
   ~StreamView() {
     if (ai_cancel) ai_cancel->store(true);
+    if (ai_continue_waiter) {
+      std::lock_guard lock(ai_continue_waiter->mutex);
+      ai_continue_waiter->decided = true;
+      ai_continue_waiter->should_continue = false;
+      ai_continue_waiter->cv.notify_all();
+    }
     if (ai_worker.joinable()) ai_worker.join();
     if (terminal_ai_cancel) terminal_ai_cancel->store(true);
+    if (terminal_ai_continue_waiter) {
+      std::lock_guard lock(terminal_ai_continue_waiter->mutex);
+      terminal_ai_continue_waiter->decided = true;
+      terminal_ai_continue_waiter->should_continue = false;
+      terminal_ai_continue_waiter->cv.notify_all();
+    }
     if (terminal_ai_worker.joinable()) terminal_ai_worker.join();
     if (terminal_session) terminal_session->Stop();
     if (terminal_window) (*terminal_window)->hide();
@@ -3139,6 +3160,18 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     StartAiChatTurn(view, std::string(text));
   });
   stream->on_ai_stop_generation([this, &view] { StopAiChatTurn(view); });
+  stream->on_ai_respond_continue([this, &view](bool accepted) {
+    view.window->set_ai_continue_prompt_open(false);
+    if (view.ai_continue_waiter) {
+      std::lock_guard lock(view.ai_continue_waiter->mutex);
+      view.ai_continue_waiter->decided = true;
+      view.ai_continue_waiter->should_continue = accepted;
+      view.ai_continue_waiter->cv.notify_all();
+    }
+    if (accepted) {
+      view.window->set_ai_status_text("Continuing…");
+    }
+  });
   stream->on_ai_clear_chat([&view] {
     if (view.window->get_ai_busy()) return;
     view.ai_history.clear();
@@ -5163,6 +5196,8 @@ void GuiApplication::PrepareStreamToolsSettings(StreamView& view, int tab) {
   stream->set_ai_base_url(UiText(view.ai_draft_config.base_url));
   stream->set_ai_allow_control(view.ai_draft_config.allow_control);
   stream->set_ai_show_tool_windows(view.ai_draft_config.show_tool_windows);
+  stream->set_ai_max_tool_steps(
+      UiText(std::to_string(std::clamp(view.ai_draft_config.max_tool_steps, 1, 100))));
   ApplyAiModelList(view, providers[provider_idx].models,
                    view.ai_draft_config.model);
   FetchStreamAiModels(view, false);
@@ -5318,6 +5353,14 @@ void GuiApplication::SaveStreamToolsSettings(StreamView& view) {
   view.ai_draft_config.base_url = std::string(stream->get_ai_base_url());
   view.ai_draft_config.allow_control = stream->get_ai_allow_control();
   view.ai_draft_config.show_tool_windows = stream->get_ai_show_tool_windows();
+  try {
+    const std::string ms(stream->get_ai_max_tool_steps());
+    if (!ms.empty()) {
+      view.ai_draft_config.max_tool_steps = std::clamp(std::stoi(ms), 1, 100);
+    }
+  } catch (...) {
+    view.ai_draft_config.max_tool_steps = 12;
+  }
   view.ai_draft_config.api_keys[view.ai_draft_config.provider] =
       std::string(stream->get_ai_api_key());
   config_center_->SetAiLlmConfig(view.ai_draft_config);
@@ -5483,6 +5526,20 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     tw->on_ai_stop_generation([this, remote_id] {
       if (auto* v = FindStreamView(remote_id)) StopTerminalAiChatTurn(*v);
     });
+    tw->on_ai_respond_continue([this, remote_id](bool accepted) {
+      if (auto* v = FindStreamView(remote_id)) {
+        if (v->terminal_window) {
+          (*v->terminal_window)->set_ai_continue_prompt_open(false);
+          if (accepted) (*v->terminal_window)->set_ai_status_text("Continuing…");
+        }
+        if (v->terminal_ai_continue_waiter) {
+          std::lock_guard lock(v->terminal_ai_continue_waiter->mutex);
+          v->terminal_ai_continue_waiter->decided = true;
+          v->terminal_ai_continue_waiter->should_continue = accepted;
+          v->terminal_ai_continue_waiter->cv.notify_all();
+        }
+      }
+    });
     tw->on_ai_clear_chat([this, remote_id] {
       if (auto* v = FindStreamView(remote_id)) {
         if (v->terminal_window && (*v->terminal_window)->get_ai_busy()) return;
@@ -5553,7 +5610,14 @@ void GuiApplication::SyncStreamTerminalWindow(StreamView& view) {
 
 void GuiApplication::StopTerminalAiChatTurn(StreamView& view) {
   if (view.terminal_ai_cancel) view.terminal_ai_cancel->store(true);
+  if (view.terminal_ai_continue_waiter) {
+    std::lock_guard lock(view.terminal_ai_continue_waiter->mutex);
+    view.terminal_ai_continue_waiter->decided = true;
+    view.terminal_ai_continue_waiter->should_continue = false;
+    view.terminal_ai_continue_waiter->cv.notify_all();
+  }
   if (view.terminal_window) {
+    (*view.terminal_window)->set_ai_continue_prompt_open(false);
     (*view.terminal_window)->set_ai_status_text("Stopping…");
   }
 }
@@ -5646,12 +5710,51 @@ void GuiApplication::StartTerminalAiChatTurn(StreamView& view,
           return ExecuteAiTool(remote_id, name, args.dump());
         };
 
+        auto ask_continue = [this, remote_id, cancel](int completed_steps,
+                                                      int max_steps) -> bool {
+          auto waiter = std::make_shared<StreamView::AiContinueWaiter>();
+          slint::invoke_from_event_loop([this, remote_id, waiter,
+                                         completed_steps, max_steps] {
+            auto* v = FindStreamView(remote_id);
+            if (!v || !v->terminal_window) {
+              std::lock_guard lock(waiter->mutex);
+              waiter->decided = true;
+              waiter->should_continue = false;
+              waiter->cv.notify_all();
+              return;
+            }
+            v->terminal_ai_continue_waiter = waiter;
+            (*v->terminal_window)
+                ->set_ai_continue_prompt_text(UiText(
+                    "Reached " + std::to_string(max_steps) + " tool calls (" +
+                    std::to_string(completed_steps) + " total). Continue?"));
+            (*v->terminal_window)->set_ai_continue_prompt_open(true);
+            (*v->terminal_window)
+                ->set_ai_status_text("Waiting to continue…");
+          });
+          std::unique_lock lock(waiter->mutex);
+          while (!waiter->decided && !(cancel && cancel->load())) {
+            waiter->cv.wait_for(lock, std::chrono::milliseconds(100));
+          }
+          const bool ok = waiter->decided && waiter->should_continue &&
+                          !(cancel && cancel->load());
+          slint::invoke_from_event_loop([this, remote_id] {
+            if (auto* v = FindStreamView(remote_id); v && v->terminal_window) {
+              (*v->terminal_window)->set_ai_continue_prompt_open(false);
+            }
+          });
+          return ok;
+        };
+
         RunAiAssistantTurn(ai_cfg, session_ctx, prior_history, prompt, exec_tool,
-                           on_message, cancel.get(), 10);
+                           on_message, cancel.get(),
+                           std::clamp(ai_cfg.max_tool_steps, 1, 100),
+                           ask_continue);
 
         slint::invoke_from_event_loop([this, remote_id] {
           auto* v = FindStreamView(remote_id);
           if (!v || !v->terminal_window) return;
+          (*v->terminal_window)->set_ai_continue_prompt_open(false);
           (*v->terminal_window)->set_ai_busy(false);
           (*v->terminal_window)->set_ai_status_text("");
         });
@@ -5710,6 +5813,13 @@ void GuiApplication::OpenStreamBrowserBookmark(StreamView& view, int index) {
 
 void GuiApplication::StopAiChatTurn(StreamView& view) {
   if (view.ai_cancel) view.ai_cancel->store(true);
+  if (view.ai_continue_waiter) {
+    std::lock_guard lock(view.ai_continue_waiter->mutex);
+    view.ai_continue_waiter->decided = true;
+    view.ai_continue_waiter->should_continue = false;
+    view.ai_continue_waiter->cv.notify_all();
+  }
+  view.window->set_ai_continue_prompt_open(false);
   view.window->set_ai_status_text("Stopping…");
 }
 
@@ -5771,12 +5881,49 @@ void GuiApplication::StartAiChatTurn(StreamView& view,
       return ExecuteAiTool(remote_id, name, args.dump());
     };
 
+    auto ask_continue = [this, remote_id, cancel](int completed_steps,
+                                                  int max_steps) -> bool {
+      auto waiter = std::make_shared<StreamView::AiContinueWaiter>();
+      slint::invoke_from_event_loop(
+          [this, remote_id, waiter, completed_steps, max_steps] {
+            auto* v = FindStreamView(remote_id);
+            if (!v) {
+              std::lock_guard lock(waiter->mutex);
+              waiter->decided = true;
+              waiter->should_continue = false;
+              waiter->cv.notify_all();
+              return;
+            }
+            v->ai_continue_waiter = waiter;
+            v->window->set_ai_continue_prompt_text(UiText(
+                "Reached " + std::to_string(max_steps) + " tool calls (" +
+                std::to_string(completed_steps) + " total). Continue?"));
+            v->window->set_ai_continue_prompt_open(true);
+            v->window->set_ai_status_text("Waiting to continue…");
+          });
+      std::unique_lock lock(waiter->mutex);
+      while (!waiter->decided && !(cancel && cancel->load())) {
+        waiter->cv.wait_for(lock, std::chrono::milliseconds(100));
+      }
+      const bool ok = waiter->decided && waiter->should_continue &&
+                      !(cancel && cancel->load());
+      slint::invoke_from_event_loop([this, remote_id] {
+        if (auto* v = FindStreamView(remote_id)) {
+          v->window->set_ai_continue_prompt_open(false);
+        }
+      });
+      return ok;
+    };
+
     RunAiAssistantTurn(ai_cfg, session_ctx, prior_history, prompt, exec_tool,
-                       on_message, cancel.get(), 8);
+                       on_message, cancel.get(),
+                       std::clamp(ai_cfg.max_tool_steps, 1, 100),
+                       ask_continue);
 
     slint::invoke_from_event_loop([this, remote_id] {
       auto* v = FindStreamView(remote_id);
       if (!v) return;
+      v->window->set_ai_continue_prompt_open(false);
       v->window->set_ai_busy(false);
       v->window->set_ai_status_text("");
     });
@@ -9288,17 +9435,26 @@ bool GuiApplication::SaveDeviceGroups(const std::string& new_group,
         localization::Literal("保存失败，请重试", localization_language_index_)));
     return false;
   }
+  constexpr int kGallerySystemGroupCount = 4;
   // Removing an empty group shifts indices. Retain the filter by name instead
   // of accidentally switching to a different group at the old index.
   const int index = ui_->wall->get_gallery_group_index();
-  const auto current = index > 0 && index <= int(ui_->gallery.groups.size())
-                           ? ui_->gallery.groups[index - 1] : std::string{};
+  const auto current =
+      index >= kGallerySystemGroupCount &&
+              index - kGallerySystemGroupCount < int(ui_->gallery.groups.size())
+          ? ui_->gallery.groups[index - kGallerySystemGroupCount]
+          : std::string{};
   ui_->gallery = std::move(updated);
-  const auto found = std::find(ui_->gallery.groups.begin(),
-                               ui_->gallery.groups.end(), current);
-  ui_->wall->set_gallery_group_index(
-      found == ui_->gallery.groups.end() ? 0
-      : int(found - ui_->gallery.groups.begin()) + 1);
+  if (index < kGallerySystemGroupCount) {
+    ui_->wall->set_gallery_group_index(index);
+  } else {
+    const auto found = std::find(ui_->gallery.groups.begin(),
+                                 ui_->gallery.groups.end(), current);
+    ui_->wall->set_gallery_group_index(
+        found == ui_->gallery.groups.end()
+            ? 0
+            : int(found - ui_->gallery.groups.begin()) + kGallerySystemGroupCount);
+  }
   // Group edits never enroll or unhide a device, or take ownership of an
   // existing session. Only the explicit wall-add actions do that.
   ui_->gallery_synced = {};
@@ -9332,15 +9488,19 @@ bool GuiApplication::RenameGroup(const std::string& old_name,
     return fail("保存失败，请重试");
   }
 
+  constexpr int kGallerySystemGroupCount = 4;
   const int wall_index = ui_->wall->get_gallery_group_index();
   std::string wall_group =
-      wall_index > 0 && wall_index <= int(ui_->gallery.groups.size())
-          ? ui_->gallery.groups[wall_index - 1]
+      wall_index >= kGallerySystemGroupCount &&
+              wall_index - kGallerySystemGroupCount < int(ui_->gallery.groups.size())
+          ? ui_->gallery.groups[wall_index - kGallerySystemGroupCount]
           : std::string{};
   if (wall_group == old_name) wall_group = trimmed;
 
   ui_->gallery = std::move(updated);
-  if (wall_group.empty()) {
+  if (wall_index < kGallerySystemGroupCount) {
+    ui_->wall->set_gallery_group_index(wall_index);
+  } else if (wall_group.empty()) {
     ui_->wall->set_gallery_group_index(0);
   } else {
     const auto found = std::find(ui_->gallery.groups.begin(),
@@ -9348,7 +9508,7 @@ bool GuiApplication::RenameGroup(const std::string& old_name,
     ui_->wall->set_gallery_group_index(
         found == ui_->gallery.groups.end()
             ? 0
-            : int(found - ui_->gallery.groups.begin()) + 1);
+            : int(found - ui_->gallery.groups.begin()) + kGallerySystemGroupCount);
   }
   if (ui_->recent_group_filter == old_name)
     ui_->recent_group_filter = trimmed;
@@ -9377,8 +9537,9 @@ bool GuiApplication::DeleteGroup(const std::string& name) {
   if (!updated.DeleteGroup(name)) return true;
   if (!updated.Save(ui_->gallery_path)) return false;
 
+  constexpr int kGallerySystemGroupCount = 4;
   const auto removed = std::find(ui_->gallery.groups.begin(), ui_->gallery.groups.end(), name);
-  const int removed_index = int(removed - ui_->gallery.groups.begin()) + 1;
+  const int removed_index = int(removed - ui_->gallery.groups.begin()) + kGallerySystemGroupCount;
   const int selected = ui_->wall->get_gallery_group_index();
   ui_->gallery = std::move(updated);
   if (selected == removed_index) ui_->wall->set_gallery_group_index(0);
@@ -9426,10 +9587,12 @@ void GuiApplication::GalleryAction(const std::string& action,
     ReleaseControl();
     need_to_send_recent_connections_ = true;
     ui_->wall->set_gallery_notice("");
+    constexpr int kGallerySystemGroupCount = 4;
     const int group_index = ui_->wall->get_gallery_group_index();
     ui_->wall->set_gallery_import_group(UiText(
-        group_index > 0 && group_index <= int(wall.groups.size())
-            ? wall.groups[group_index - 1] : ""));
+        group_index >= kGallerySystemGroupCount &&
+                group_index - kGallerySystemGroupCount < int(wall.groups.size())
+            ? wall.groups[group_index - kGallerySystemGroupCount] : ""));
     std::vector<ui::GalleryRecentDevice> devices;
     std::set<std::string> seen;
     int available = 0;
@@ -9530,23 +9693,38 @@ void GuiApplication::GalleryAction(const std::string& action,
     // off so local toolbar/menu events never leak into this remote session.
     start_keyboard_capturer_ = false;
     ui_->wall->set_gallery_controlling(true);
+  } else if (action == "toggle-favorite") {
+    if (!value.empty()) {
+      auto updated = wall;
+      if (updated.ToggleFavorite(value) && updated.Save(ui_->gallery_path)) {
+        wall = std::move(updated);
+        ui_->gallery_synced = {};
+      }
+    }
   } else if (action == "remove") {
     ReleaseControl();
     auto updated = wall;
+    constexpr int kGallerySystemGroupCount = 4;
     const int group_index = ui_->wall->get_gallery_group_index();
     const std::string group =
-        group_index > 0 && group_index <= int(wall.groups.size())
-            ? wall.groups[group_index - 1]
+        group_index >= kGallerySystemGroupCount &&
+                group_index - kGallerySystemGroupCount < int(wall.groups.size())
+            ? wall.groups[group_index - kGallerySystemGroupCount]
             : "";
     updated.Remove(value, group);
     if (updated.Save(ui_->gallery_path)) {
       wall = std::move(updated);
-      const auto retained =
-          std::find(wall.groups.begin(), wall.groups.end(), group);
-      ui_->wall->set_gallery_group_index(
-          retained == wall.groups.end() ? 0
-          : int(retained - wall.groups.begin()) + 1);
-      // Only removing from All devices hides an active session. Removing a
+      if (group_index < kGallerySystemGroupCount) {
+        ui_->wall->set_gallery_group_index(group_index);
+      } else {
+        const auto retained =
+            std::find(wall.groups.begin(), wall.groups.end(), group);
+        ui_->wall->set_gallery_group_index(
+            retained == wall.groups.end()
+                ? 0
+                : int(retained - wall.groups.begin()) + kGallerySystemGroupCount);
+      }
+      // Only removing from All devices hides an active/recent session. Removing a
       // group assignment still leaves the device enrolled in the wall.
       if (group.empty())
         ui_->gallery_hidden_active_ids.insert(value);
@@ -9996,6 +10174,13 @@ void GuiApplication::SyncGallery() {
       const auto& target = props->lan_session_->target;
       return lan::FormatEndpoint(target.address, target.port);
     }
+    for (const auto& [_, recent] : recent_connections_) {
+      if (!recent.lan.address.empty() &&
+          (recent.remote_id == id ||
+           Thumbnail::LanRecordId(recent.lan.address, recent.lan.port) == id)) {
+        return lan::FormatEndpoint(recent.lan.address, recent.lan.port);
+      }
+    }
     return std::string{};
   };
   const auto name = [this, &endpoint](const std::string& id) {
@@ -10242,8 +10427,12 @@ void GuiApplication::SyncGallery() {
     if (!label.empty()) label += " · ";
     label += member.group;
   }
+  constexpr int kGallerySystemGroupCount = 4;
   std::vector<slint::SharedString> groups{
-      UiText(tr("全部设备"))};
+      UiText(tr("全部设备")),
+      UiText("★ Favorites"),
+      UiText(tr("最近连接")),
+      UiText("Saved wall only")};
   for (const auto& group : wall.groups) groups.push_back(UiText(group));
   const auto old_groups = ui_->wall->get_gallery_groups();
   bool changed_groups = !old_groups || old_groups->row_count() != groups.size();
@@ -10253,13 +10442,75 @@ void GuiApplication::SyncGallery() {
   if (changed_groups)
     ui_->wall->set_gallery_groups(
         std::make_shared<slint::VectorModel<slint::SharedString>>(groups));
-  const int group_index = std::clamp(ui_->wall->get_gallery_group_index(), 0,
-                                     int(wall.groups.size()));
-  auto ids = wall.Ids(group_index == 0 ? "" : wall.groups[group_index - 1]);
+  const int group_index = std::clamp(
+      ui_->wall->get_gallery_group_index(), 0,
+      kGallerySystemGroupCount + int(wall.groups.size()) - 1);
+  auto collect_recent_ids = [&]() {
+    std::vector<std::string> rec;
+    std::set<std::string> seen_rec;
+    for (const auto& [_, recent] : recent_connections_) {
+      const bool direct = !recent.lan.address.empty();
+      const auto rid =
+          direct ? Thumbnail::LanRecordId(recent.lan.address, recent.lan.port)
+                 : recent.remote_id;
+      if (!gallery::Workspace::ValidMemberId(rid)) continue;
+      if (ui_->gallery_hidden_active_ids.count(rid)) continue;
+      if (seen_rec.insert(rid).second) {
+        rec.push_back(rid);
+      }
+    }
+    return rec;
+  };
+  std::vector<std::string> ids;
   if (group_index == 0) {
+    // All devices: saved wall + active sessions + retained recent connections
+    ids = wall.Ids("");
+    std::set<std::string> seen(ids.begin(), ids.end());
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      std::vector<std::string> active;
+      for (const auto& [_, props] : remote_sessions_) {
+        if (!props || props->closing_) continue;
+        const auto& id = props->DeviceRecordId();
+        if (!ui_->gallery_hidden_active_ids.count(id) && seen.insert(id).second)
+          active.push_back(id);
+      }
+      std::sort(active.begin(), active.end());
+      ids.insert(ids.end(), active.begin(), active.end());
+    }
+    for (const auto& rid : collect_recent_ids()) {
+      if (seen.insert(rid).second) ids.push_back(rid);
+    }
+  } else if (group_index == 1) {
+    // ★ Favorites
+    auto all_candidates = wall.Ids("");
+    std::set<std::string> seen(all_candidates.begin(), all_candidates.end());
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      for (const auto& [_, props] : remote_sessions_) {
+        if (!props || props->closing_) continue;
+        const auto& id = props->DeviceRecordId();
+        if (seen.insert(id).second) all_candidates.push_back(id);
+      }
+    }
+    for (const auto& rid : collect_recent_ids()) {
+      if (seen.insert(rid).second) all_candidates.push_back(rid);
+    }
+    for (const auto& fav_id : wall.Favorites()) {
+      if (seen.insert(fav_id).second) all_candidates.push_back(fav_id);
+    }
+    for (const auto& cid : all_candidates) {
+      if (wall.IsFavorite(cid)) ids.push_back(cid);
+    }
+  } else if (group_index == 2) {
+    // Recent connections only
+    ids = collect_recent_ids();
+  } else if (group_index == 3) {
+    // Saved wall only (+ active sessions), hiding un-added recent connections
+    ids = wall.Ids("");
+    std::set<std::string> seen(ids.begin(), ids.end());
     std::shared_lock lock(remote_sessions_mutex_);
     std::vector<std::string> active;
-    std::set<std::string> seen(ids.begin(), ids.end());
     for (const auto& [_, props] : remote_sessions_) {
       if (!props || props->closing_) continue;
       const auto& id = props->DeviceRecordId();
@@ -10268,8 +10519,13 @@ void GuiApplication::SyncGallery() {
     }
     std::sort(active.begin(), active.end());
     ids.insert(ids.end(), active.begin(), active.end());
+  } else {
+    ids = wall.Ids(wall.groups[group_index - kGallerySystemGroupCount]);
   }
   ids = wall.OrderIds(ids);
+  std::stable_partition(ids.begin(), ids.end(), [&](const std::string& id) {
+    return wall.IsFavorite(id);
+  });
   ui_->gallery_ids = ids;
   std::erase_if(wall.selected, [&](const auto& id) {
     return std::find(ids.begin(), ids.end(), id) == ids.end();
@@ -10365,6 +10621,7 @@ void GuiApplication::SyncGallery() {
     tile.name = UiText(name(id));
     tile.group_names = UiText(group_labels[id]);
     tile.selected = wall.selected.count(id);
+    tile.favorite = wall.IsFavorite(id);
     auto props = FindRemoteSession(id);
     tile.endpoint = UiText(endpoint(id, props));
     for (const auto& [_, recent] : recent_connections_) {
