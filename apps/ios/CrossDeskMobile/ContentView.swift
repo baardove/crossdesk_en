@@ -207,6 +207,7 @@ private struct ConnectionHomeView: View {
     @State private var groupFilter: String?
     @State private var groupDevice: RecentConnection?
     @State private var groupToDelete: (name: String, history: ConnectionHistory)?
+    @State private var gatewaySheetVisible = false
 
     private let connectionAccent = Color(red: 0.18, green: 0.48, blue: 0.86)
     private let connectionAccentEnd = Color(red: 0.12, green: 0.38, blue: 0.78)
@@ -354,6 +355,11 @@ private struct ConnectionHomeView: View {
             }
             .presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $gatewaySheetVisible) {
+            GatewayPickerSheet(session: session)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .onValueChange(of: session.history) { _ in
             passwordPromptVisible = false
             promptRemoteID = ""
@@ -407,6 +413,32 @@ private struct ConnectionHomeView: View {
             .disabled(session.isConnecting)
         }
         ToolbarItem(placement: .navigationBarTrailing) {
+            Button {
+                remoteIDFocused = false
+                gatewaySheetVisible = true
+            } label: {
+                Image(systemName: "network")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 40, height: 40)
+                    .background(Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 10,
+                                                     style: .continuous))
+                    .overlay(alignment: .topTrailing) {
+                        if session.activeGatewaySelection != .official {
+                            Circle()
+                                .fill(session.activeGatewaySelection == .none ? Color.orange : Color.accentColor)
+                                .frame(width: 10, height: 10)
+                                .offset(x: 3, y: -2)
+                                .accessibilityHidden(true)
+                        }
+                    }
+            }
+            .foregroundStyle(.primary)
+            .disabled(session.isConnecting)
+            .accessibilityLabel(NSLocalizedString("Gateways", comment: ""))
+            .accessibilityValue(session.activeGatewayDisplayName)
+        }
+        ToolbarItem(placement: .navigationBarTrailing) {
             NavigationLink(value: HomeDestination.settings) {
                 Image(systemName: "gearshape")
                     .font(.system(size: 18, weight: .semibold))
@@ -449,8 +481,8 @@ private struct ConnectionHomeView: View {
         }
         .foregroundStyle(signalTint)
         .padding(.horizontal, 11)
-        // Leave room for both toolbar actions even when the status is an error.
-        .frame(maxWidth: 160, minHeight: 34, maxHeight: 34, alignment: .leading)
+        // Leave room for trailing toolbar actions even when the status is an error.
+        .frame(maxWidth: 136, minHeight: 34, maxHeight: 34, alignment: .leading)
         .background(signalTint.opacity(0.11), in: Capsule())
         .overlay {
             Capsule()
@@ -461,10 +493,33 @@ private struct ConnectionHomeView: View {
 
     private var remoteConnectionPanel: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
+            HStack(spacing: 8) {
                 Text(NSLocalizedString("远程桌面", comment: ""))
                     .font(.title3.weight(.bold))
                 Spacer()
+                Button {
+                    remoteIDFocused = false
+                    gatewaySheetVisible = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "network")
+                            .font(.caption.weight(.semibold))
+                        Text(session.activeGatewayDisplayName)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(session.activeGatewaySelection == .none ? Color.orange : Color.accentColor)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 30)
+                    .background((session.activeGatewaySelection == .none ? Color.orange : Color.accentColor).opacity(0.11),
+                                in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(session.isConnecting)
+                .accessibilityLabel(NSLocalizedString("Gateways", comment: ""))
+                .accessibilityValue(session.activeGatewayDisplayName)
             }
 
             HStack(spacing: 10) {
@@ -1139,6 +1194,170 @@ private struct GatewayEditorSheet: View {
     }
 }
 
+private struct GatewayListSection: View {
+    @ObservedObject var session: RemoteSessionModel
+    @Binding var gatewayDraft: GatewayEditorDraft?
+    var includeIdentityFooter: Bool = false
+
+    var body: some View {
+        Section {
+            HStack(spacing: 10) {
+                Button {
+                    session.selectGateway(id: GatewayManager.officialGatewayID)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: session.activeGatewaySelection == .official ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(session.activeGatewaySelection == .official ? Color.accentColor : .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(NSLocalizedString("Official", comment: ""))
+                                .foregroundStyle(.primary)
+                            Text("\(GatewayManager.officialHost):\(GatewayManager.officialPort)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!session.officialGatewayEnabled)
+
+                Toggle("", isOn: Binding(
+                    get: { session.officialGatewayEnabled },
+                    set: { session.setOfficialGatewayEnabled($0) }
+                ))
+                .labelsHidden()
+                .accessibilityLabel(NSLocalizedString("Enable Official Gateway", comment: ""))
+            }
+
+            ForEach(session.savedGateways) { gateway in
+                let isActive = session.activeGatewaySelection == .custom(gateway)
+                HStack(spacing: 10) {
+                    Button {
+                        session.selectGateway(id: gateway.id)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(gateway.name)
+                                    .foregroundStyle(gateway.enabled ? .primary : .secondary)
+                                Text("\(gateway.host):\(gateway.port)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!gateway.enabled)
+
+                    Toggle("", isOn: Binding(
+                        get: { gateway.enabled },
+                        set: { session.setGatewayEnabled(id: gateway.id, enabled: $0) }
+                    ))
+                    .labelsHidden()
+                    .accessibilityLabel(gateway.name)
+                }
+                .swipeActions {
+                    Button(NSLocalizedString("删除", comment: ""), role: .destructive) {
+                        session.deleteGateway(id: gateway.id)
+                    }
+                    Button(NSLocalizedString("Edit", comment: "")) {
+                        gatewayDraft = GatewayEditorDraft(
+                            id: gateway.id,
+                            name: gateway.name,
+                            host: gateway.host,
+                            port: String(gateway.port)
+                        )
+                    }
+                    .tint(.blue)
+                }
+                .contextMenu {
+                    Button {
+                        gatewayDraft = GatewayEditorDraft(
+                            id: gateway.id,
+                            name: gateway.name,
+                            host: gateway.host,
+                            port: String(gateway.port)
+                        )
+                    } label: {
+                        Label(NSLocalizedString("Edit", comment: ""), systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        session.deleteGateway(id: gateway.id)
+                    } label: {
+                        Label(NSLocalizedString("删除", comment: ""), systemImage: "trash")
+                    }
+                }
+            }
+
+            Button {
+                gatewayDraft = GatewayEditorDraft(id: nil, name: "", host: "", port: "9099")
+            } label: {
+                Label(NSLocalizedString("Add Gateway", comment: ""), systemImage: "plus.circle")
+            }
+        } header: {
+            Text(NSLocalizedString("Gateways", comment: ""))
+        } footer: {
+            if session.activeGatewaySelection == .none {
+                Text(NSLocalizedString("No gateway is enabled. Direct IP connections still work.", comment: ""))
+                    .foregroundStyle(.orange)
+            }
+            if includeIdentityFooter {
+                if let warning = session.identityStorageWarning {
+                    Text(warning)
+                        .foregroundStyle(.orange)
+                }
+                VStack(spacing: 4) {
+                    Text(!session.hasNetworkConsent ? NSLocalizedString("完成隐私授权后登记本机身份", comment: "") : session.activeGatewaySelection == .none ? NSLocalizedString("No Gateway", comment: "") : session.localIdentity.isEmpty
+                         ? NSLocalizedString("正在获取本机 ID…", comment: "")
+                         : String(format: NSLocalizedString("本机 ID  %1$@", comment: ""), String(describing: session.localIdentity)))
+                        .monospacedDigit()
+                        .textSelection(.enabled)
+                    Text(NSLocalizedString("本机仅用于发起连接，没有访问密码。", comment: ""))
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 16)
+            }
+        }
+    }
+}
+
+private struct GatewayPickerSheet: View {
+    @ObservedObject var session: RemoteSessionModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var gatewayDraft: GatewayEditorDraft?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                GatewayListSection(session: session, gatewayDraft: $gatewayDraft)
+            }
+            .navigationTitle(NSLocalizedString("Gateways", comment: ""))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(NSLocalizedString("完成", comment: "")) { dismiss() }
+                }
+            }
+            .sheet(item: $gatewayDraft) { draft in
+                GatewayEditorSheet(draft: draft) { name, host, port in
+                    if let id = draft.id {
+                        return session.updateGateway(id: id, name: name, host: host, port: port)
+                    }
+                    return session.addGateway(name: name, host: host, port: port)
+                }
+                .presentationDetents([.medium])
+            }
+        }
+    }
+}
+
 private struct ServerSettingsView: View {
     @EnvironmentObject private var appUpdates: AppUpdateChecker
     @ObservedObject var session: RemoteSessionModel
@@ -1169,129 +1388,7 @@ private struct ServerSettingsView: View {
             } footer: {
                 Text(NSLocalizedString("默认关闭。开启后，iPhone 连接时进入并保持横屏；关闭时跟随设备方向。iPad 不受影响。", comment: ""))
             }
-            Section {
-                HStack(spacing: 10) {
-                    Button {
-                        session.selectGateway(id: GatewayManager.officialGatewayID)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: session.activeGatewaySelection == .official ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(session.activeGatewaySelection == .official ? Color.accentColor : .secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(NSLocalizedString("Official", comment: ""))
-                                    .foregroundStyle(.primary)
-                                Text("\(GatewayManager.officialHost):\(GatewayManager.officialPort)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 8)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!session.officialGatewayEnabled)
-
-                    Toggle("", isOn: Binding(
-                        get: { session.officialGatewayEnabled },
-                        set: { session.setOfficialGatewayEnabled($0) }
-                    ))
-                    .labelsHidden()
-                    .accessibilityLabel(NSLocalizedString("Enable Official Gateway", comment: ""))
-                }
-
-                ForEach(session.savedGateways) { gateway in
-                    let isActive = session.activeGatewaySelection == .custom(gateway)
-                    HStack(spacing: 10) {
-                        Button {
-                            session.selectGateway(id: gateway.id)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(gateway.name)
-                                        .foregroundStyle(gateway.enabled ? .primary : .secondary)
-                                    Text("\(gateway.host):\(gateway.port)")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 8)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!gateway.enabled)
-
-                        Toggle("", isOn: Binding(
-                            get: { gateway.enabled },
-                            set: { session.setGatewayEnabled(id: gateway.id, enabled: $0) }
-                        ))
-                        .labelsHidden()
-                        .accessibilityLabel(gateway.name)
-                    }
-                    .swipeActions {
-                        Button(NSLocalizedString("删除", comment: ""), role: .destructive) {
-                            session.deleteGateway(id: gateway.id)
-                        }
-                        Button(NSLocalizedString("Edit", comment: "")) {
-                            gatewayDraft = GatewayEditorDraft(
-                                id: gateway.id,
-                                name: gateway.name,
-                                host: gateway.host,
-                                port: String(gateway.port)
-                            )
-                        }
-                        .tint(.blue)
-                    }
-                    .contextMenu {
-                        Button {
-                            gatewayDraft = GatewayEditorDraft(
-                                id: gateway.id,
-                                name: gateway.name,
-                                host: gateway.host,
-                                port: String(gateway.port)
-                            )
-                        } label: {
-                            Label(NSLocalizedString("Edit", comment: ""), systemImage: "pencil")
-                        }
-                        Button(role: .destructive) {
-                            session.deleteGateway(id: gateway.id)
-                        } label: {
-                            Label(NSLocalizedString("删除", comment: ""), systemImage: "trash")
-                        }
-                    }
-                }
-
-                Button {
-                    gatewayDraft = GatewayEditorDraft(id: nil, name: "", host: "", port: "9099")
-                } label: {
-                    Label(NSLocalizedString("Add Gateway", comment: ""), systemImage: "plus.circle")
-                }
-            } header: {
-                Text(NSLocalizedString("Gateways", comment: ""))
-            } footer: {
-                if session.activeGatewaySelection == .none {
-                    Text(NSLocalizedString("No gateway is enabled. Direct IP connections still work.", comment: ""))
-                        .foregroundStyle(.orange)
-                }
-                if let warning = session.identityStorageWarning {
-                    Text(warning)
-                        .foregroundStyle(.orange)
-                }
-                VStack(spacing: 4) {
-                    Text(!session.hasNetworkConsent ? NSLocalizedString("完成隐私授权后登记本机身份", comment: "") : session.activeGatewaySelection == .none ? NSLocalizedString("No Gateway", comment: "") : session.localIdentity.isEmpty
-                         ? NSLocalizedString("正在获取本机 ID…", comment: "")
-                         : String(format: NSLocalizedString("本机 ID  %1$@", comment: ""), String(describing: session.localIdentity)))
-                        .monospacedDigit()
-                        .textSelection(.enabled)
-                    Text(NSLocalizedString("本机仅用于发起连接，没有访问密码。", comment: ""))
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 16)
-            }
+            GatewayListSection(session: session, gatewayDraft: $gatewayDraft, includeIdentityFooter: true)
             PrivacySettingsSection(session: session)
             Section {
                 NavigationLink(NSLocalizedString("本机配对信息", comment: "")) {

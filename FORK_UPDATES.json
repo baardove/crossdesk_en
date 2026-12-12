@@ -3,6 +3,27 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.8-bom-0.18",
+      "version": "1.7.8-BOM-branch-0.18",
+      "title": "1.7.8-BOM-branch-0.18: Remove Compact Button from DeskHub",
+      "date": "2026-12-06",
+      "body": "Highlights in this fork release:\n\n- DeskHub Toolbar Cleanup: Removed the Compact mode toggle button from the DeskHub toolbar while keeping fullscreen controls and layout spacing intact.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.17",
+      "version": "1.7.8-BOM-branch-0.17",
+      "title": "1.7.8-BOM-branch-0.17: Parallel SSH Terminal Tabs, AI Process Surveillance & Ctrl Controls, and Standalone Settings Dialog",
+      "date": "2026-12-06",
+      "body": "Highlights in this fork release:\n\n- Left-Sidebar Parallel SSH Terminal Tabs: Added a collapsible session sidebar in the SSH Terminal window supporting multiple independent SSH tabs in parallel, each with its own PTY and Terminal AI session.\n- Inter-Session AI Communication & Dual Focus Switching: Added tools for AI sessions to list/create tabs, send/read internal messages across sessions, switch their own working tab without changing what the user sees, or explicitly switch the user's visible tab.\n- Live Process Surveillance & Ctrl/Keyboard Interruption: Added crossdesk_terminal_watch for live incremental process monitoring and crossdesk_terminal_control supporting Ctrl+A..Z (Ctrl+C, Ctrl+Z, Ctrl+D, Ctrl+\\, etc.), Esc, arrows, function keys, and key sequences.\n- Standalone Tools & AI Settings Window: Hosted the Tools & AI Settings dialog in a dedicated foreground window so every gear button in the stream toolbar, floating control bar, and AI sidebars opens Settings reliably.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.8-bom-0.16",
+      "version": "1.7.8-BOM-branch-0.16",
+      "title": "1.7.8-BOM-branch-0.16: iOS Connection Screen Gateway Selector Button",
+      "date": "2026-12-05",
+      "body": "Highlights in this fork release:\n\n- iOS Connection Window Gateway Selector: Added a dedicated Gateways button next to the Settings gear in the iOS connection window toolbar and an active gateway pill in the Remote Desktop card, opening a Gateways sheet to select, enable/disable, add, edit, or delete gateways directly from the home screen.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.8-bom-0.15",
       "version": "1.7.8-BOM-branch-0.15",
       "title": "1.7.8-BOM-branch-0.15: Fix Windows Service Elevation Path Conversion",

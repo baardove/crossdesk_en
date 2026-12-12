@@ -398,6 +398,16 @@ function setup_targets()
         add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
         add_files("apps/desktop/tests/connection_auth_state_test.cpp")
 
+    target("ssh_terminal_session_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src/gui")
+        add_files("apps/desktop/src/gui/features/settings/ssh_terminal_session.cpp",
+                  "apps/desktop/tests/ssh_terminal_session_test.cpp")
+        if is_os("linux") then
+            add_syslinks("util")
+        end
+
     target("privacy")
         set_kind("object")
         add_deps("rd_log", "crossdesk_wire")

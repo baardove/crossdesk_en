@@ -30,6 +30,13 @@
 namespace crossdesk {
 
 struct AiToolResult;
+struct TerminalTabSession;
+struct AiToolExecContext {
+  std::string owner_tab_id;
+  std::shared_ptr<std::atomic<bool>> cancel_flag;
+  std::function<void(const std::string&)> on_status;
+  int inter_session_depth = 0;
+};
 class UpdateChecker;
 namespace updater { class Controller; }
 
@@ -118,25 +125,45 @@ private:
   void SyncStreamWindow(StreamView& view);
   std::string ResolveRemoteHostAddress(const RemoteSession& session) const;
   void SyncStreamToolsState(StreamView& view);
+  void EnsureStreamToolsSettingsWindow(StreamView& view);
+  void OpenStreamToolsSettings(StreamView& view, int tab);
   void PrepareStreamToolsSettings(StreamView& view, int tab);
   void ApplyAiModelList(StreamView& view, std::vector<std::string> models,
                         const std::string& preferred_model);
   void FetchStreamAiModels(StreamView& view, bool force_refresh);
   void SaveStreamToolsSettings(StreamView& view);
   void OpenStreamSshTerminal(StreamView& view);
+  std::shared_ptr<TerminalTabSession> FindTerminalTab(StreamView& view,
+                                                      const std::string& tab_id);
+  std::shared_ptr<TerminalTabSession> ActiveHumanTerminalTab(StreamView& view);
+  std::shared_ptr<TerminalTabSession> CreateTerminalTab(
+      StreamView& view, const std::string& title = "",
+      const std::string& user_override = "", int port_override = 0,
+      bool inherit_ai_control = false, bool select_for_human = true,
+      bool show_window = true, std::string* error_out = nullptr);
+  bool SelectHumanTerminalTab(StreamView& view, const std::string& tab_id,
+                              const std::string& notice = "");
+  void CloseTerminalTab(StreamView& view, const std::string& tab_id);
+  void ReapRetiringTerminalTabs(StreamView& view);
+  void SyncTerminalTabsModel(StreamView& view);
+  void SyncActiveTerminalAiUi(StreamView& view);
+  void EnsureStreamTerminalWindow(StreamView& view, bool show_window);
   bool EnsureStreamTerminalStarted(StreamView& view, bool show_window,
                                    const std::string& user_override = "",
                                    int port_override = 0,
                                    std::string* error_out = nullptr);
   void SyncStreamTerminalWindow(StreamView& view);
-  void StartTerminalAiChatTurn(StreamView& view, const std::string& prompt);
-  void StopTerminalAiChatTurn(StreamView& view);
+  void StartTerminalAiChatTurn(StreamView& view, const std::string& tab_id,
+                               const std::string& prompt,
+                               int inter_session_depth = 0);
+  void StopTerminalAiChatTurn(StreamView& view, const std::string& tab_id);
   void OpenStreamBrowserBookmark(StreamView& view, int index);
   void StartAiChatTurn(StreamView& view, const std::string& prompt);
   void StopAiChatTurn(StreamView& view);
   AiToolResult ExecuteAiTool(const std::string& remote_id,
                              const std::string& tool_name,
-                             const std::string& args_json);
+                             const std::string& args_json,
+                             const AiToolExecContext& ctx = {});
 #if defined(__APPLE__)
   void SyncMacStreamTitlebar(StreamView& view);
 #endif

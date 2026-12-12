@@ -76,14 +76,22 @@ class SshTerminalSession {
 
   bool IsRunning() const { return running_.load(); }
   uint64_t Revision() const { return revision_.load(); }
+  int64_t IdleMs() const;
   std::string Target() const;
+  std::string CurrentLine() const;
+  bool ContainsRecentOutputCaseInsensitive(uint64_t since_line_exclusive,
+                                           const std::string& needle) const;
 
   static bool HasGhosttyVtSupport();
+  static std::string ResolveControlSequence(
+      const std::string& control, std::string* canonical_name_out = nullptr);
   void SetUseGhosttyVt(bool enabled);
   bool IsUsingGhosttyVt() const;
 
   bool WriteInput(const std::string& text, bool press_enter = true);
   bool SendControl(const std::string& control);
+  bool SendKeyOrChar(const std::string& token,
+                     std::string* canonical_name_out = nullptr);
   void Resize(int cols, int rows);
   void ScrollViewport(int delta_rows);
   void ScrollToBottom();
@@ -149,6 +157,7 @@ class SshTerminalSession {
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
   std::atomic<uint64_t> revision_{0};
+  std::atomic<int64_t> last_output_steady_ms_{0};
 
 #ifdef _WIN32
   void* child_process_ = nullptr;

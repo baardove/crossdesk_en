@@ -56,6 +56,33 @@ bool IsSafeHostOrUser(const std::string& value) {
   return true;
 }
 
+int64_t NowSteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string ToLowerAsciiStr(std::string s) {
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c - 'A' + 'a');
+    }
+  }
+  return s;
+}
+
+bool ContainsCaseInsensitive(const std::string& haystack,
+                             const std::string& needle) {
+  if (needle.empty()) return true;
+  if (haystack.size() < needle.size()) return false;
+  auto it = std::search(
+      haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+      [](unsigned char a, unsigned char b) {
+        return std::tolower(a) == std::tolower(b);
+      });
+  return it != haystack.end();
+}
+
 }  // namespace
 
 SshTerminalSession::~SshTerminalSession() { Stop(); }
@@ -162,6 +189,32 @@ std::string SshTerminalSession::Target() const {
   return target_;
 }
 
+int64_t SshTerminalSession::IdleMs() const {
+  const int64_t last = last_output_steady_ms_.load();
+  if (last <= 0) return 0;
+  return std::max<int64_t>(0, NowSteadyMs() - last);
+}
+
+std::string SshTerminalSession::CurrentLine() const {
+  std::lock_guard lock(mutex_);
+  return current_line_;
+}
+
+bool SshTerminalSession::ContainsRecentOutputCaseInsensitive(
+    uint64_t since_line_exclusive, const std::string& needle) const {
+  if (needle.empty()) return false;
+  std::lock_guard lock(mutex_);
+  for (auto it = history_.rbegin(); it != history_.rend(); ++it) {
+    if (it->number <= since_line_exclusive) break;
+    if (ContainsCaseInsensitive(it->text, needle)) return true;
+  }
+  if (!current_line_.empty() &&
+      ContainsCaseInsensitive(current_line_, needle)) {
+    return true;
+  }
+  return false;
+}
+
 uint64_t SshTerminalSession::TotalLines() const {
   std::lock_guard lock(mutex_);
   return next_line_number_ > 0 ? next_line_number_ - 1 : 0;
@@ -209,6 +262,7 @@ bool SshTerminalSession::Start(const std::string& host, const std::string& user,
     }
     PushLineLocked("[CrossDesk SSH] Connecting to " + display_target + " …");
   }
+  last_output_steady_ms_.store(NowSteadyMs());
   stop_requested_.store(false);
 
 #ifdef _WIN32
@@ -375,11 +429,247 @@ bool SshTerminalSession::WriteInput(const std::string& text, bool press_enter) {
 #endif
 }
 
+std::string SshTerminalSession::ResolveControlSequence(
+    const std::string& control, std::string* canonical_name_out) {
+  std::string raw = TrimToken(control);
+  if (raw.empty()) return "";
+
+  auto set_name = [&](const std::string& name) {
+    if (canonical_name_out) *canonical_name_out = name;
+  };
+
+  // Caret notation: ^C, ^Z, ^\, ^[, ^], ^^, ^_, ^@
+  if (raw.size() == 2 && raw[0] == '^') {
+    const unsigned char ch = static_cast<unsigned char>(raw[1]);
+    if (ch >= 'a' && ch <= 'z') {
+      set_name(std::string("ctrl_") + static_cast<char>(ch));
+      return std::string(1, static_cast<char>(ch - 'a' + 1));
+    }
+    if (ch >= 'A' && ch <= 'Z') {
+      const char lc = static_cast<char>(ch - 'A' + 'a');
+      set_name(std::string("ctrl_") + lc);
+      return std::string(1, static_cast<char>(ch - 'A' + 1));
+    }
+    if (ch == '\\') {
+      set_name("ctrl_backslash");
+      return "\x1c";
+    }
+    if (ch == '[') {
+      set_name("esc");
+      return "\x1b";
+    }
+    if (ch == ']') {
+      set_name("ctrl_close_bracket");
+      return "\x1d";
+    }
+    if (ch == '^') {
+      set_name("ctrl_caret");
+      return "\x1e";
+    }
+    if (ch == '_') {
+      set_name("ctrl_underscore");
+      return "\x1f";
+    }
+    if (ch == '@') {
+      set_name("ctrl_space");
+      return std::string(1, '\0');
+    }
+  }
+
+  std::string norm = ToLowerAsciiStr(raw);
+  for (char& c : norm) {
+    if (c == '+' || c == '-') c = '_';
+  }
+  while (!norm.empty() && norm.front() == '_') norm.erase(norm.begin());
+  while (!norm.empty() && norm.back() == '_') norm.pop_back();
+
+  if (norm == "none") return "";
+
+  // Aliases for signals / common Ctrl keys
+  if (norm == "sigint" || norm == "interrupt" || norm == "intr") {
+    norm = "ctrl_c";
+  } else if (norm == "eof") {
+    norm = "ctrl_d";
+  } else if (norm == "sigtstp" || norm == "suspend" || norm == "tstp") {
+    norm = "ctrl_z";
+  } else if (norm == "sigquit" || norm == "quit" || norm == "ctrl_\\") {
+    norm = "ctrl_backslash";
+  } else if (norm == "ctrl_]") {
+    norm = "ctrl_close_bracket";
+  } else if (norm == "ctrl_[" || norm == "ctrl_open_bracket") {
+    norm = "esc";
+  } else if (norm == "ctrl_^") {
+    norm = "ctrl_caret";
+  } else if (norm == "ctrl__") {
+    norm = "ctrl_underscore";
+  } else if (norm == "ctrl_@" || norm == "ctrl_at") {
+    norm = "ctrl_space";
+  }
+
+  // ctrl_a .. ctrl_z (including control_a .. control_z)
+  if (norm.rfind("control_", 0) == 0) {
+    norm = "ctrl_" + norm.substr(8);
+  }
+  if (norm.size() == 6 && norm.rfind("ctrl_", 0) == 0) {
+    const char ch = norm[5];
+    if (ch >= 'a' && ch <= 'z') {
+      set_name(norm);
+      return std::string(1, static_cast<char>(ch - 'a' + 1));
+    }
+    if (ch == '2') {
+      set_name("ctrl_space");
+      return std::string(1, '\0');
+    }
+    if (ch == '3') {
+      set_name("esc");
+      return "\x1b";
+    }
+    if (ch == '4') {
+      set_name("ctrl_backslash");
+      return "\x1c";
+    }
+    if (ch == '5') {
+      set_name("ctrl_close_bracket");
+      return "\x1d";
+    }
+    if (ch == '6') {
+      set_name("ctrl_caret");
+      return "\x1e";
+    }
+    if (ch == '7') {
+      set_name("ctrl_underscore");
+      return "\x1f";
+    }
+  }
+
+  if (norm == "ctrl_backslash") {
+    set_name(norm);
+    return "\x1c";
+  }
+  if (norm == "ctrl_close_bracket" || norm == "ctrl_bracket") {
+    set_name("ctrl_close_bracket");
+    return "\x1d";
+  }
+  if (norm == "ctrl_caret") {
+    set_name(norm);
+    return "\x1e";
+  }
+  if (norm == "ctrl_underscore") {
+    set_name(norm);
+    return "\x1f";
+  }
+  if (norm == "ctrl_space") {
+    set_name(norm);
+    return std::string(1, '\0');
+  }
+
+  // Special & navigation keys
+  if (norm == "esc" || norm == "escape") {
+    set_name("esc");
+    return "\x1b";
+  }
+  if (norm == "enter" || norm == "return" || norm == "cr") {
+    set_name("enter");
+    return "\r";
+  }
+  if (norm == "tab") {
+    set_name("tab");
+    return "\t";
+  }
+  if (norm == "shift_tab" || norm == "backtab") {
+    set_name("shift_tab");
+    return "\x1b[Z";
+  }
+  if (norm == "backspace" || norm == "bs") {
+    set_name("backspace");
+    return "\x7f";
+  }
+  if (norm == "delete" || norm == "del") {
+    set_name("delete");
+    return "\x1b[3~";
+  }
+  if (norm == "space") {
+    set_name("space");
+    return " ";
+  }
+  if (norm == "up" || norm == "arrow_up") {
+    set_name("up");
+    return "\x1b[A";
+  }
+  if (norm == "down" || norm == "arrow_down") {
+    set_name("down");
+    return "\x1b[B";
+  }
+  if (norm == "right" || norm == "arrow_right") {
+    set_name("right");
+    return "\x1b[C";
+  }
+  if (norm == "left" || norm == "arrow_left") {
+    set_name("left");
+    return "\x1b[D";
+  }
+  if (norm == "home") {
+    set_name("home");
+    return "\x1b[H";
+  }
+  if (norm == "end") {
+    set_name("end");
+    return "\x1b[F";
+  }
+  if (norm == "page_up" || norm == "pgup") {
+    set_name("page_up");
+    return "\x1b[5~";
+  }
+  if (norm == "page_down" || norm == "pgdn") {
+    set_name("page_down");
+    return "\x1b[6~";
+  }
+
+  // Function keys F1..F12
+  if (norm == "f1") { set_name("f1"); return "\x1bOP"; }
+  if (norm == "f2") { set_name("f2"); return "\x1bOQ"; }
+  if (norm == "f3") { set_name("f3"); return "\x1bOR"; }
+  if (norm == "f4") { set_name("f4"); return "\x1bOS"; }
+  if (norm == "f5") { set_name("f5"); return "\x1b[15~"; }
+  if (norm == "f6") { set_name("f6"); return "\x1b[17~"; }
+  if (norm == "f7") { set_name("f7"); return "\x1b[18~"; }
+  if (norm == "f8") { set_name("f8"); return "\x1b[19~"; }
+  if (norm == "f9") { set_name("f9"); return "\x1b[20~"; }
+  if (norm == "f10") { set_name("f10"); return "\x1b[21~"; }
+  if (norm == "f11") { set_name("f11"); return "\x1b[23~"; }
+  if (norm == "f12") { set_name("f12"); return "\x1b[24~"; }
+
+  // alt_<char>
+  if (norm.size() == 5 && norm.rfind("alt_", 0) == 0) {
+    const unsigned char c = static_cast<unsigned char>(norm[4]);
+    if (c >= 0x20 && c <= 0x7e) {
+      set_name(norm);
+      return std::string("\x1b") + static_cast<char>(c);
+    }
+  }
+
+  return "";
+}
+
 bool SshTerminalSession::SendControl(const std::string& control) {
-  if (control == "ctrl_c") return WriteInput("\x03", false);
-  if (control == "ctrl_d") return WriteInput("\x04", false);
-  if (control == "ctrl_l") return WriteInput("\x0c", false);
-  if (control == "tab") return WriteInput("\t", false);
+  const std::string seq = ResolveControlSequence(control);
+  if (seq.empty()) return false;
+  return WriteInput(seq, false);
+}
+
+bool SshTerminalSession::SendKeyOrChar(const std::string& token,
+                                       std::string* canonical_name_out) {
+  const std::string seq = ResolveControlSequence(token, canonical_name_out);
+  if (!seq.empty()) {
+    return WriteInput(seq, false);
+  }
+  if (token.size() == 1) {
+    const unsigned char c = static_cast<unsigned char>(token[0]);
+    if (c >= 0x20 && c <= 0x7e) {
+      if (canonical_name_out) *canonical_name_out = token;
+      return WriteInput(token, false);
+    }
+  }
   return false;
 }
 
@@ -521,6 +811,7 @@ void SshTerminalSession::AppendBytesLocked(const char* data, size_t len) {
         break;
     }
   }
+  last_output_steady_ms_.store(NowSteadyMs());
   revision_.fetch_add(1);
 }
 

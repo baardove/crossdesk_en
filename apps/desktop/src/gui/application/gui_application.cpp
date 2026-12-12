@@ -1134,6 +1134,49 @@ void DragWindow(WindowHandle& component, int phase, float mouse_x,
 
 }  // namespace
 
+  struct AiContinueWaiter {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool decided = false;
+    bool should_continue = false;
+  };
+
+  struct TerminalInboxMessage {
+    uint64_t id = 0;
+    std::string from_tab_id;
+    std::string from_title;
+    std::string body;
+    bool read = false;
+  };
+
+  struct TerminalTabSession {
+    std::string id;
+    std::string title;
+    std::string user_override;
+    int port_override = 0;
+    std::shared_ptr<SshTerminalSession> session =
+        std::make_shared<SshTerminalSession>();
+    bool ai_control = false;
+    bool ai_handover_requested = false;
+    std::string ai_handover_reason;
+    std::vector<AiChatMessage> ai_history;
+    bool ai_busy = false;
+    std::string ai_status_text;
+    bool ai_continue_prompt_open = false;
+    std::string ai_continue_prompt_text;
+    std::string ai_draft_text;
+    std::shared_ptr<std::atomic<bool>> ai_cancel =
+        std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<AiContinueWaiter> ai_continue_waiter;
+    std::thread ai_worker;
+    std::atomic<bool> worker_finished{false};
+    std::string ai_focus_tab_id;
+
+    mutable std::mutex inbox_mutex;
+    std::vector<TerminalInboxMessage> inbox;
+    uint64_t next_inbox_seq = 1;
+  };
+
 struct GuiApplication::StreamView {
   explicit StreamView(std::shared_ptr<RemoteSession> props)
       : session(std::move(props)), renderer(CreateVideoRenderer()),
@@ -1168,31 +1211,29 @@ struct GuiApplication::StreamView {
   ConfigCenter::AiLlmConfig ai_draft_config;
   std::shared_ptr<std::atomic<bool>> ai_cancel =
       std::make_shared<std::atomic<bool>>(false);
-  struct AiContinueWaiter {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool decided = false;
-    bool should_continue = false;
-  };
+  using AiContinueWaiter = crossdesk::AiContinueWaiter;
   std::shared_ptr<AiContinueWaiter> ai_continue_waiter;
   std::thread ai_worker;
   int ai_last_screenshot_width = 0;
   int ai_last_screenshot_height = 0;
   bool last_ai_sidebar_open = false;
-  std::shared_ptr<SshTerminalSession> terminal_session;
+  std::optional<slint::ComponentHandle<ui::StreamToolsSettingsWindow>>
+      tools_settings_window;
   std::optional<slint::ComponentHandle<ui::StreamTerminalWindow>> terminal_window;
   std::shared_ptr<slint::VectorModel<ui::TerminalSpanItem>> terminal_spans_model =
       std::make_shared<slint::VectorModel<ui::TerminalSpanItem>>();
-  uint64_t terminal_last_revision = 0;
-  bool terminal_last_running = false;
-  bool terminal_ai_control = false;
+  std::shared_ptr<slint::VectorModel<ui::TerminalTabItem>> terminal_tabs_model =
+      std::make_shared<slint::VectorModel<ui::TerminalTabItem>>();
   std::shared_ptr<slint::VectorModel<ui::AiChatItem>> terminal_ai_messages_model =
       std::make_shared<slint::VectorModel<ui::AiChatItem>>();
-  std::vector<AiChatMessage> terminal_ai_history;
-  std::shared_ptr<std::atomic<bool>> terminal_ai_cancel =
-      std::make_shared<std::atomic<bool>>(false);
-  std::shared_ptr<AiContinueWaiter> terminal_ai_continue_waiter;
-  std::thread terminal_ai_worker;
+  std::vector<std::shared_ptr<TerminalTabSession>> terminal_tabs;
+  std::vector<std::shared_ptr<TerminalTabSession>> retiring_terminal_tabs;
+  std::string human_active_terminal_tab_id;
+  std::string stream_ai_focus_tab_id;
+  uint64_t next_terminal_tab_seq = 1;
+  uint64_t terminal_last_revision = 0;
+  bool terminal_last_running = false;
+  std::string terminal_last_rendered_tab_id;
   WindowDragState drag;
   std::string endpoint;
   unsigned endpoint_window_number = 1;
@@ -1252,19 +1293,25 @@ struct GuiApplication::StreamView {
       ai_continue_waiter->cv.notify_all();
     }
     if (ai_worker.joinable()) ai_worker.join();
-    if (terminal_ai_cancel) terminal_ai_cancel->store(true);
-    if (terminal_ai_continue_waiter) {
-      std::lock_guard lock(terminal_ai_continue_waiter->mutex);
-      terminal_ai_continue_waiter->decided = true;
-      terminal_ai_continue_waiter->should_continue = false;
-      terminal_ai_continue_waiter->cv.notify_all();
-    }
-    if (terminal_ai_worker.joinable()) terminal_ai_worker.join();
-    if (terminal_session) {
-      terminal_session->SetOnOutputCallback(nullptr);
-      terminal_session->Stop();
-    }
+    auto stop_tab = [](const std::shared_ptr<TerminalTabSession>& tab) {
+      if (!tab) return;
+      if (tab->ai_cancel) tab->ai_cancel->store(true);
+      if (tab->ai_continue_waiter) {
+        std::lock_guard lock(tab->ai_continue_waiter->mutex);
+        tab->ai_continue_waiter->decided = true;
+        tab->ai_continue_waiter->should_continue = false;
+        tab->ai_continue_waiter->cv.notify_all();
+      }
+      if (tab->ai_worker.joinable()) tab->ai_worker.join();
+      if (tab->session) {
+        tab->session->SetOnOutputCallback(nullptr);
+        tab->session->Stop();
+      }
+    };
+    for (const auto& tab : terminal_tabs) stop_tab(tab);
+    for (const auto& tab : retiring_terminal_tabs) stop_tab(tab);
     if (terminal_window) (*terminal_window)->hide();
+    if (tools_settings_window) (*tools_settings_window)->hide();
 #if defined(__APPLE__)
     if (titlebar_toolbar_attached) {
       DetachMacStreamTitlebarToolbar(window->window().appkit_view());
@@ -3171,7 +3218,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_open_browser_bookmark(
       [this, &view](int index) { OpenStreamBrowserBookmark(view, index); });
   stream->on_prepare_tools_settings([this, &view](int tab) {
-    PrepareStreamToolsSettings(view, tab);
+    OpenStreamToolsSettings(view, tab);
   });
   stream->on_terminal_option_changed([&view](int index) {
     if (index >= 0 && index < static_cast<int>(view.detected_terminals.size())) {
@@ -5262,6 +5309,10 @@ void GuiApplication::SyncStreamToolsState(StreamView& view) {
   const auto key_it = ai.api_keys.find(ai.provider);
   const bool has_key = key_it != ai.api_keys.end() && !key_it->second.empty();
   stream->set_ai_has_api_key(has_key);
+  if (view.tools_settings_window) {
+    (*view.tools_settings_window)
+        ->set_resolved_host_address(UiText(resolved_host));
+  }
   if (view.terminal_window) {
     (*view.terminal_window)->set_ai_provider_label(UiText(provider_name));
     (*view.terminal_window)->set_ai_model_label(UiText(ai.model));
@@ -5269,11 +5320,151 @@ void GuiApplication::SyncStreamToolsState(StreamView& view) {
   }
 }
 
+void GuiApplication::EnsureStreamToolsSettingsWindow(StreamView& view) {
+  if (view.tools_settings_window) return;
+  auto sw = ui::StreamToolsSettingsWindow::create();
+  RegisterFontAwesome(sw->window());
+  ConfigurePlatformUiFont(sw);
+  sw->set_terminal_options(view.terminal_option_model);
+  sw->set_browser_options(view.browser_option_model);
+  sw->set_ai_model_options(view.ai_model_option_model);
+  sw->set_browser_bookmarks(view.bookmark_model);
+
+  const std::string remote_id = view.session->remote_id_;
+  sw->on_terminal_option_changed([this, remote_id](int index) {
+    if (auto* v = FindStreamView(remote_id);
+        v && v->tools_settings_window && index >= 0 &&
+        index < static_cast<int>(v->detected_terminals.size())) {
+      (*v->tools_settings_window)
+          ->set_show_custom_terminal(v->detected_terminals[index].id ==
+                                     "custom");
+    }
+  });
+  sw->on_browser_option_changed([this, remote_id](int index) {
+    if (auto* v = FindStreamView(remote_id);
+        v && v->tools_settings_window && index >= 0 &&
+        index < static_cast<int>(v->detected_browsers.size())) {
+      (*v->tools_settings_window)
+          ->set_show_custom_browser(v->detected_browsers[index].id == "custom");
+    }
+  });
+  sw->on_ai_provider_changed([this, remote_id](int index) {
+    auto* v = FindStreamView(remote_id);
+    if (!v || !v->tools_settings_window) return;
+    const auto providers = GetAiProviders();
+    if (index < 0 || index >= static_cast<int>(providers.size())) return;
+    const std::string prev_provider = v->ai_draft_config.provider;
+    const std::string prev_key((*v->tools_settings_window)->get_ai_api_key());
+    if (!prev_provider.empty()) {
+      v->ai_draft_config.api_keys[prev_provider] = prev_key;
+    }
+    const auto& next = providers[index];
+    v->ai_draft_config.provider = next.id;
+    const auto it = v->ai_draft_config.api_keys.find(next.id);
+    (*v->tools_settings_window)
+        ->set_ai_api_key(
+            UiText(it != v->ai_draft_config.api_keys.end() ? it->second : ""));
+    ApplyAiModelList(*v, next.models, next.models.empty() ? "" : next.models[0]);
+    FetchStreamAiModels(*v, false);
+  });
+  sw->on_ai_model_changed([this, remote_id](int index) {
+    if (auto* v = FindStreamView(remote_id);
+        v && v->tools_settings_window && index >= 0 &&
+        index < static_cast<int>(v->ai_available_models.size())) {
+      (*v->tools_settings_window)
+          ->set_ai_custom_model(UiText(v->ai_available_models[index]));
+    }
+  });
+  sw->on_ai_refresh_models([this, remote_id] {
+    if (auto* v = FindStreamView(remote_id)) FetchStreamAiModels(*v, true);
+  });
+  sw->on_add_browser_bookmark(
+      [this](slint::SharedString name, slint::SharedString scheme,
+             slint::SharedString host, slint::SharedString port_str,
+             slint::SharedString path) {
+        if (!config_center_) return;
+        auto bookmarks = config_center_->GetBrowserBookmarks();
+        ConfigCenter::BrowserBookmark bm;
+        bm.name = std::string(name);
+        bm.id = bm.name + "_" + std::to_string(bookmarks.size() + 1);
+        bm.scheme = std::string(scheme) == "https" ? "https" : "http";
+        bm.host = std::string(host);
+        int parsed_port = 0;
+        try {
+          const std::string ps(port_str);
+          if (!ps.empty()) parsed_port = std::stoi(ps);
+        } catch (...) {
+          parsed_port = 0;
+        }
+        bm.port = (parsed_port >= 1 && parsed_port <= 65535) ? parsed_port : 0;
+        bm.path = std::string(path);
+        if (bm.path.empty()) bm.path = "/";
+        bookmarks.push_back(std::move(bm));
+        config_center_->SetBrowserBookmarks(bookmarks);
+        for (auto& [_, other] : ui_->streams) SyncStreamToolsState(other);
+      });
+  sw->on_delete_browser_bookmark([this](int index) {
+    if (!config_center_) return;
+    auto bookmarks = config_center_->GetBrowserBookmarks();
+    if (index < 0 || index >= static_cast<int>(bookmarks.size())) return;
+    bookmarks.erase(bookmarks.begin() + index);
+    config_center_->SetBrowserBookmarks(bookmarks);
+    for (auto& [_, other] : ui_->streams) SyncStreamToolsState(other);
+  });
+  sw->on_open_browser_bookmark([this, remote_id](int index) {
+    if (auto* v = FindStreamView(remote_id)) {
+      OpenStreamBrowserBookmark(*v, index);
+    }
+  });
+  sw->on_save_tools_settings([this, remote_id] {
+    if (auto* v = FindStreamView(remote_id)) SaveStreamToolsSettings(*v);
+  });
+  sw->on_close_settings([this, remote_id] {
+    if (auto* v = FindStreamView(remote_id); v && v->tools_settings_window) {
+      (*v->tools_settings_window)->hide();
+    }
+  });
+  sw->window().on_close_requested(
+      [weak = slint::ComponentWeakHandle(sw)] {
+        if (auto handle = weak.lock()) {
+          (*handle)->hide();
+        }
+        return slint::CloseRequestResponse::HideWindow;
+      });
+  view.tools_settings_window = std::move(sw);
+}
+
+void GuiApplication::OpenStreamToolsSettings(StreamView& view, int tab) {
+  EnsureStreamToolsSettingsWindow(view);
+  PrepareStreamToolsSettings(view, tab);
+  if (!view.tools_settings_window) return;
+  auto& win = (*view.tools_settings_window)->window();
+  win.set_minimized(false);
+  (*view.tools_settings_window)->show();
+  win.request_redraw();
+#if defined(__APPLE__)
+  MacActivateWindow(win.appkit_view());
+#elif defined(_WIN32)
+  SetForegroundWindow(win.win32_hwnd());
+#elif defined(__linux__) && !defined(__OHOS__)
+  if (win.wayland_surface()) {
+    platform::ActivateWaylandWindow(win.wayland_display(),
+                                    win.wayland_surface(), {});
+  } else {
+    if (!ui_->x11_focus_display) ui_->x11_focus_display = XOpenDisplay(nullptr);
+    X11ActivateWindow(ui_->x11_focus_display, "Tools & AI Settings");
+  }
+#endif
+}
+
 void GuiApplication::PrepareStreamToolsSettings(StreamView& view, int tab) {
   if (!config_center_) return;
-  auto& stream = view.window;
-  stream->set_tools_settings_tab(tab);
-  stream->set_tools_settings_feedback("");
+  EnsureStreamToolsSettingsWindow(view);
+  auto& sw = *view.tools_settings_window;
+  sw->set_active_tab(tab);
+  sw->set_tools_settings_feedback("");
+  view.window->set_tools_settings_tab(tab);
+  view.window->set_tools_settings_feedback("");
 
   // Detect installed terminal clients & browsers dynamically.
   view.detected_terminals = DetectTerminalClients();
@@ -5290,10 +5481,10 @@ void GuiApplication::PrepareStreamToolsSettings(StreamView& view, int tab) {
     if (opt.id == cur_term) selected_term = static_cast<int>(i);
   }
   ui::UpdateModelRows(*view.terminal_option_model, std::move(term_labels));
-  stream->set_terminal_index(selected_term);
-  stream->set_custom_terminal_command(
+  sw->set_terminal_index(selected_term);
+  sw->set_custom_terminal_command(
       UiText(config_center_->GetCustomTerminalCommand()));
-  stream->set_show_custom_terminal(cur_term == "custom");
+  sw->set_show_custom_terminal(cur_term == "custom");
 
   view.detected_browsers = DetectBrowsers();
   std::vector<slint::SharedString> browser_labels;
@@ -5309,19 +5500,19 @@ void GuiApplication::PrepareStreamToolsSettings(StreamView& view, int tab) {
     if (opt.id == cur_browser) selected_browser = static_cast<int>(i);
   }
   ui::UpdateModelRows(*view.browser_option_model, std::move(browser_labels));
-  stream->set_browser_index(selected_browser);
-  stream->set_custom_browser_command(
+  sw->set_browser_index(selected_browser);
+  sw->set_custom_browser_command(
       UiText(config_center_->GetCustomBrowserCommand()));
-  stream->set_show_custom_browser(cur_browser == "custom");
+  sw->set_show_custom_browser(cur_browser == "custom");
 
-  stream->set_ssh_default_user(UiText(config_center_->GetSshDefaultUser()));
-  stream->set_ssh_default_port(
+  sw->set_ssh_default_user(UiText(config_center_->GetSshDefaultUser()));
+  sw->set_ssh_default_port(
       UiText(std::to_string(config_center_->GetSshDefaultPort())));
   const auto ov = config_center_->GetDeviceHostOverride(
       view.session->device_preference_key_);
-  stream->set_device_host_override(UiText(ov.host));
-  stream->set_device_ssh_user_override(UiText(ov.ssh_user));
-  stream->set_device_ssh_port_override(
+  sw->set_device_host_override(UiText(ov.host));
+  sw->set_device_ssh_user_override(UiText(ov.ssh_user));
+  sw->set_device_ssh_port_override(
       UiText(ov.ssh_port > 0 ? std::to_string(ov.ssh_port) : ""));
 
   // AI settings
@@ -5334,16 +5525,16 @@ void GuiApplication::PrepareStreamToolsSettings(StreamView& view, int tab) {
       break;
     }
   }
-  stream->set_ai_provider_index(provider_idx);
+  sw->set_ai_provider_index(provider_idx);
   const auto key_it =
       view.ai_draft_config.api_keys.find(view.ai_draft_config.provider);
-  stream->set_ai_api_key(
+  sw->set_ai_api_key(
       UiText(key_it != view.ai_draft_config.api_keys.end() ? key_it->second
                                                            : ""));
-  stream->set_ai_base_url(UiText(view.ai_draft_config.base_url));
-  stream->set_ai_allow_control(view.ai_draft_config.allow_control);
-  stream->set_ai_show_tool_windows(view.ai_draft_config.show_tool_windows);
-  stream->set_ai_max_tool_steps(
+  sw->set_ai_base_url(UiText(view.ai_draft_config.base_url));
+  sw->set_ai_allow_control(view.ai_draft_config.allow_control);
+  sw->set_ai_show_tool_windows(view.ai_draft_config.show_tool_windows);
+  sw->set_ai_max_tool_steps(
       UiText(std::to_string(std::clamp(view.ai_draft_config.max_tool_steps, 1, 100))));
   ApplyAiModelList(view, providers[provider_idx].models,
                    view.ai_draft_config.model);
@@ -5354,7 +5545,6 @@ void GuiApplication::PrepareStreamToolsSettings(StreamView& view, int tab) {
 void GuiApplication::ApplyAiModelList(StreamView& view,
                                       std::vector<std::string> models,
                                       const std::string& preferred_model) {
-  auto& stream = view.window;
   view.ai_available_models = std::move(models);
   std::vector<slint::SharedString> labels;
   labels.reserve(view.ai_available_models.size());
@@ -5369,32 +5559,35 @@ void GuiApplication::ApplyAiModelList(StreamView& view,
     }
   }
   ui::UpdateModelRows(*view.ai_model_option_model, std::move(labels));
-  stream->set_ai_model_index(model_idx);
-  if (!preferred_model.empty()) {
-    stream->set_ai_custom_model(UiText(preferred_model));
-  } else if (!view.ai_available_models.empty() && !found) {
-    stream->set_ai_custom_model(UiText(view.ai_available_models[0]));
+  if (view.tools_settings_window) {
+    auto& sw = *view.tools_settings_window;
+    sw->set_ai_model_index(model_idx);
+    if (!preferred_model.empty()) {
+      sw->set_ai_custom_model(UiText(preferred_model));
+    } else if (!view.ai_available_models.empty() && !found) {
+      sw->set_ai_custom_model(UiText(view.ai_available_models[0]));
+    }
   }
 }
 
 void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
-  if (!ui_) return;
-  auto& stream = view.window;
+  if (!ui_ || !view.tools_settings_window) return;
+  auto& sw = *view.tools_settings_window;
   const auto providers = GetAiProviders();
-  const int p_idx = stream->get_ai_provider_index();
+  const int p_idx = sw->get_ai_provider_index();
   if (p_idx < 0 || p_idx >= static_cast<int>(providers.size())) return;
   const std::string provider_id = providers[p_idx].id;
-  const std::string api_key(stream->get_ai_api_key());
-  const std::string base_url(stream->get_ai_base_url());
-  const std::string current_model(stream->get_ai_custom_model());
+  const std::string api_key(sw->get_ai_api_key());
+  const std::string base_url(sw->get_ai_base_url());
+  const std::string current_model(sw->get_ai_custom_model());
   const std::string cache_key = provider_id + "|" + base_url;
 
   if (!force_refresh) {
     const auto cached = ui_->ai_cached_models.find(cache_key);
     if (cached != ui_->ai_cached_models.end() && !cached->second.empty()) {
       ApplyAiModelList(view, cached->second, current_model);
-      stream->set_ai_models_loading(false);
-      stream->set_ai_models_status(
+      sw->set_ai_models_loading(false);
+      sw->set_ai_models_status(
           UiText("Loaded " + std::to_string(cached->second.size()) +
                  " live models (cached). Click Refresh to update."));
       return;
@@ -5402,8 +5595,8 @@ void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
   }
 
   if (api_key.empty() && base_url.empty()) {
-    stream->set_ai_models_loading(false);
-    stream->set_ai_models_status(
+    sw->set_ai_models_loading(false);
+    sw->set_ai_models_status(
         "Enter an API key and click Refresh to fetch live models (showing fallback presets).");
     return;
   }
@@ -5411,8 +5604,8 @@ void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
   const uint64_t gen = ++view.ai_model_fetch_gen;
   const std::string remote_id = view.session->remote_id_;
   auto alive = ui_->alive;
-  stream->set_ai_models_loading(true);
-  stream->set_ai_models_status("Fetching latest models from API…");
+  sw->set_ai_models_loading(true);
+  sw->set_ai_models_status("Fetching latest models from API…");
 
   std::thread([this, alive, remote_id, gen, provider_id, api_key, base_url,
                cache_key]() {
@@ -5422,18 +5615,19 @@ void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
          res = std::move(res)]() mutable {
           if (!alive || !alive->load() || !ui_) return;
           auto* v = FindStreamView(remote_id);
-          if (!v || v->ai_model_fetch_gen != gen) return;
-          v->window->set_ai_models_loading(false);
+          if (!v || v->ai_model_fetch_gen != gen || !v->tools_settings_window) {
+            return;
+          }
+          auto& w = *v->tools_settings_window;
+          w->set_ai_models_loading(false);
           if (!res.ok || res.models.empty()) {
-            v->window->set_ai_models_status(UiText(
+            w->set_ai_models_status(UiText(
                 "Could not fetch models: " + res.error +
                 " (showing fallback presets)"));
             return;
           }
           ui_->ai_cached_models[cache_key] = res.models;
-          const std::string cur_model(v->window->get_ai_custom_model());
-          // If the currently displayed model is not in the live list and was a
-          // static fallback default, switch cleanly to the newest fetched model.
+          const std::string cur_model(w->get_ai_custom_model());
           std::string preferred = cur_model;
           const bool in_live =
               std::find(res.models.begin(), res.models.end(), cur_model) !=
@@ -5443,7 +5637,7 @@ void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
           }
           const size_t count = res.models.size();
           ApplyAiModelList(*v, std::move(res.models), preferred);
-          v->window->set_ai_models_status(
+          w->set_ai_models_status(
               UiText("Loaded " + std::to_string(count) +
                      " models from " + provider_id + " API."));
         });
@@ -5451,39 +5645,39 @@ void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
 }
 
 void GuiApplication::SaveStreamToolsSettings(StreamView& view) {
-  if (!config_center_) return;
-  auto& stream = view.window;
-  const int term_idx = stream->get_terminal_index();
+  if (!config_center_ || !view.tools_settings_window) return;
+  auto& sw = *view.tools_settings_window;
+  const int term_idx = sw->get_terminal_index();
   if (term_idx >= 0 &&
       term_idx < static_cast<int>(view.detected_terminals.size())) {
     config_center_->SetDefaultTerminal(view.detected_terminals[term_idx].id);
   }
   config_center_->SetCustomTerminalCommand(
-      std::string(stream->get_custom_terminal_command()));
+      std::string(sw->get_custom_terminal_command()));
 
-  const int browser_idx = stream->get_browser_index();
+  const int browser_idx = sw->get_browser_index();
   if (browser_idx >= 0 &&
       browser_idx < static_cast<int>(view.detected_browsers.size())) {
     config_center_->SetDefaultBrowser(view.detected_browsers[browser_idx].id);
   }
   config_center_->SetCustomBrowserCommand(
-      std::string(stream->get_custom_browser_command()));
+      std::string(sw->get_custom_browser_command()));
 
   int ssh_port = 22;
   try {
-    const std::string ps(stream->get_ssh_default_port());
+    const std::string ps(sw->get_ssh_default_port());
     if (!ps.empty()) ssh_port = std::stoi(ps);
   } catch (...) {
     ssh_port = 22;
   }
-  config_center_->SetSshDefaults(std::string(stream->get_ssh_default_user()),
+  config_center_->SetSshDefaults(std::string(sw->get_ssh_default_user()),
                                  ssh_port);
 
   ConfigCenter::DeviceHostOverride ov;
-  ov.host = std::string(stream->get_device_host_override());
-  ov.ssh_user = std::string(stream->get_device_ssh_user_override());
+  ov.host = std::string(sw->get_device_host_override());
+  ov.ssh_user = std::string(sw->get_device_ssh_user_override());
   try {
-    const std::string ps(stream->get_device_ssh_port_override());
+    const std::string ps(sw->get_device_ssh_port_override());
     if (!ps.empty()) ov.ssh_port = std::stoi(ps);
   } catch (...) {
     ov.ssh_port = 0;
@@ -5492,16 +5686,16 @@ void GuiApplication::SaveStreamToolsSettings(StreamView& view) {
                                         ov);
 
   const auto providers = GetAiProviders();
-  const int p_idx = stream->get_ai_provider_index();
+  const int p_idx = sw->get_ai_provider_index();
   if (p_idx >= 0 && p_idx < static_cast<int>(providers.size())) {
     view.ai_draft_config.provider = providers[p_idx].id;
   }
-  view.ai_draft_config.model = std::string(stream->get_ai_custom_model());
-  view.ai_draft_config.base_url = std::string(stream->get_ai_base_url());
-  view.ai_draft_config.allow_control = stream->get_ai_allow_control();
-  view.ai_draft_config.show_tool_windows = stream->get_ai_show_tool_windows();
+  view.ai_draft_config.model = std::string(sw->get_ai_custom_model());
+  view.ai_draft_config.base_url = std::string(sw->get_ai_base_url());
+  view.ai_draft_config.allow_control = sw->get_ai_allow_control();
+  view.ai_draft_config.show_tool_windows = sw->get_ai_show_tool_windows();
   try {
-    const std::string ms(stream->get_ai_max_tool_steps());
+    const std::string ms(sw->get_ai_max_tool_steps());
     if (!ms.empty()) {
       view.ai_draft_config.max_tool_steps = std::clamp(std::stoi(ms), 1, 100);
     }
@@ -5509,7 +5703,7 @@ void GuiApplication::SaveStreamToolsSettings(StreamView& view) {
     view.ai_draft_config.max_tool_steps = 12;
   }
   view.ai_draft_config.api_keys[view.ai_draft_config.provider] =
-      std::string(stream->get_ai_api_key());
+      std::string(sw->get_ai_api_key());
   config_center_->SetAiLlmConfig(view.ai_draft_config);
 
   for (auto& [_, other] : ui_->streams) {
@@ -5518,17 +5712,195 @@ void GuiApplication::SaveStreamToolsSettings(StreamView& view) {
     SyncMacStreamTitlebar(other);
 #endif
   }
-  stream->set_tools_settings_feedback("Saved");
-  stream->set_tools_settings_open(false);
+  sw->set_tools_settings_feedback("Saved");
+  sw->hide();
+  view.window->set_tools_settings_open(false);
 }
 
-bool GuiApplication::EnsureStreamTerminalStarted(
-    StreamView& view, bool show_window, const std::string& user_override,
-    int port_override, std::string* error_out) {
+std::shared_ptr<TerminalTabSession> GuiApplication::FindTerminalTab(
+    StreamView& view, const std::string& tab_id) {
+  if (tab_id.empty()) return nullptr;
+  for (const auto& tab : view.terminal_tabs) {
+    if (tab && tab->id == tab_id) return tab;
+  }
+  return nullptr;
+}
+
+std::shared_ptr<TerminalTabSession> GuiApplication::ActiveHumanTerminalTab(
+    StreamView& view) {
+  if (auto tab = FindTerminalTab(view, view.human_active_terminal_tab_id)) {
+    return tab;
+  }
+  if (!view.terminal_tabs.empty()) {
+    view.human_active_terminal_tab_id = view.terminal_tabs.front()->id;
+    return view.terminal_tabs.front();
+  }
+  return nullptr;
+}
+
+void GuiApplication::ReapRetiringTerminalTabs(StreamView& view) {
+  for (auto it = view.retiring_terminal_tabs.begin();
+       it != view.retiring_terminal_tabs.end();) {
+    auto& tab = *it;
+    if (!tab || !tab->ai_worker.joinable() || tab->worker_finished.load()) {
+      if (tab && tab->ai_worker.joinable()) {
+        tab->ai_worker.join();
+      }
+      it = view.retiring_terminal_tabs.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void GuiApplication::SyncTerminalTabsModel(StreamView& view) {
+  if (!view.terminal_window) return;
+  std::vector<ui::TerminalTabItem> items;
+  items.reserve(view.terminal_tabs.size());
+  for (const auto& tab : view.terminal_tabs) {
+    if (!tab) continue;
+    ui::TerminalTabItem item;
+    item.id = UiText(tab->id);
+    item.title = UiText(tab->title);
+    const bool running = tab->session && tab->session->IsRunning();
+    const std::string target = tab->session ? tab->session->Target() : "";
+    item.subtitle = UiText(
+        running ? (target.empty() ? "Connected" : target) : "Disconnected");
+    item.running = running;
+    item.active = (tab->id == view.human_active_terminal_tab_id);
+    item.ai_control = tab->ai_control;
+    item.ai_busy = tab->ai_busy;
+    item.ai_status = UiText(tab->ai_status_text);
+    item.ai_handover_requested = tab->ai_handover_requested;
+    item.ai_focused_other =
+        !tab->ai_focus_tab_id.empty() && tab->ai_focus_tab_id != tab->id;
+
+    bool targeted_by_peer = (view.stream_ai_focus_tab_id == tab->id);
+    if (!targeted_by_peer) {
+      for (const auto& other : view.terminal_tabs) {
+        if (other && other->id != tab->id && other->ai_focus_tab_id == tab->id) {
+          targeted_by_peer = true;
+          break;
+        }
+      }
+    }
+    item.ai_targeted_by_peer = targeted_by_peer;
+
+    int unread = 0;
+    {
+      std::lock_guard lock(tab->inbox_mutex);
+      for (const auto& m : tab->inbox) {
+        if (!m.read) ++unread;
+      }
+    }
+    item.unread_messages = unread;
+    items.push_back(std::move(item));
+  }
+  ui::UpdateModelRows(*view.terminal_tabs_model, std::move(items));
+}
+
+void GuiApplication::SyncActiveTerminalAiUi(StreamView& view) {
+  if (!view.terminal_window) return;
+  auto& tw = *view.terminal_window;
+  auto tab = ActiveHumanTerminalTab(view);
+  if (!tab) {
+    tw->set_active_tab_id("");
+    tw->set_active_tab_title("Shell");
+    tw->set_active_tab_ai_focus_label("");
+    tw->set_ai_control_active(false);
+    tw->set_ai_handover_requested(false);
+    tw->set_ai_handover_reason("");
+    tw->set_ai_busy(false);
+    tw->set_ai_status_text("");
+    tw->set_ai_continue_prompt_open(false);
+    tw->set_ai_continue_prompt_text("");
+    ui::UpdateModelRows(*view.terminal_ai_messages_model,
+                        std::vector<ui::AiChatItem>{});
+    return;
+  }
+
+  tw->set_active_tab_id(UiText(tab->id));
+  tw->set_active_tab_title(UiText(tab->title));
+  std::string focus_label;
+  if (!tab->ai_focus_tab_id.empty() && tab->ai_focus_tab_id != tab->id) {
+    if (auto focused = FindTerminalTab(view, tab->ai_focus_tab_id)) {
+      focus_label = focused->title + " (" + focused->id + ")";
+    }
+  }
+  tw->set_active_tab_ai_focus_label(UiText(focus_label));
+  tw->set_ai_control_active(tab->ai_control);
+  tw->set_ai_handover_requested(tab->ai_handover_requested);
+  tw->set_ai_handover_reason(UiText(tab->ai_handover_reason));
+  tw->set_ai_busy(tab->ai_busy);
+  tw->set_ai_status_text(UiText(tab->ai_status_text));
+  tw->set_ai_continue_prompt_open(tab->ai_continue_prompt_open);
+  tw->set_ai_continue_prompt_text(UiText(tab->ai_continue_prompt_text));
+
+  std::vector<ui::AiChatItem> rows;
+  rows.reserve(tab->ai_history.size());
+  for (const auto& m : tab->ai_history) {
+    rows.push_back({UiText(m.role), UiText(m.content), UiText(m.tool_name)});
+  }
+  ui::UpdateModelRows(*view.terminal_ai_messages_model, std::move(rows));
+}
+
+bool GuiApplication::SelectHumanTerminalTab(StreamView& view,
+                                            const std::string& tab_id,
+                                            const std::string& notice) {
+  auto next = FindTerminalTab(view, tab_id);
+  if (!next) return false;
+  if (view.terminal_window) {
+    if (auto prev = FindTerminalTab(view, view.human_active_terminal_tab_id)) {
+      prev->ai_draft_text =
+          std::string((*view.terminal_window)->get_ai_draft_text());
+    }
+  }
+  view.human_active_terminal_tab_id = next->id;
+  view.terminal_last_rendered_tab_id.clear();
+  if (view.terminal_window) {
+    (*view.terminal_window)->set_ai_draft_text(UiText(next->ai_draft_text));
+    (*view.terminal_window)->set_view_switch_notice(UiText(notice));
+  }
+  SyncActiveTerminalAiUi(view);
+  SyncTerminalTabsModel(view);
+  SyncStreamTerminalWindow(view);
+  return true;
+}
+
+std::shared_ptr<TerminalTabSession> GuiApplication::CreateTerminalTab(
+    StreamView& view, const std::string& title,
+    const std::string& user_override, int port_override,
+    bool inherit_ai_control, bool select_for_human, bool show_window,
+    std::string* error_out) {
   if (!config_center_) {
     if (error_out) *error_out = "Configuration not available.";
-    return false;
+    return nullptr;
   }
+  EnsureStreamTerminalWindow(view, show_window);
+
+  const uint64_t seq = view.next_terminal_tab_seq++;
+  auto tab = std::make_shared<TerminalTabSession>();
+  tab->id = "tab-" + std::to_string(seq);
+  tab->title = title.empty() ? ("Shell " + std::to_string(seq)) : title;
+  tab->user_override = user_override;
+  tab->port_override = port_override;
+  tab->ai_control = inherit_ai_control;
+  tab->ai_focus_tab_id = tab->id;
+
+  const std::string remote_id = view.session->remote_id_;
+  auto alive = ui_->alive;
+  tab->session->SetOnOutputCallback([this, alive, remote_id] {
+    slint::invoke_from_event_loop([this, alive, remote_id] {
+      if (!alive || !alive->load() || !ui_) return;
+      if (auto* v = FindStreamView(remote_id)) {
+        SyncStreamTerminalWindow(*v);
+      }
+    });
+  });
+  const bool use_ghostty_vt =
+      config_center_->GetDefaultTerminal() == "ghostty_vt";
+  tab->session->SetUseGhosttyVt(use_ghostty_vt);
+
   const std::string host = ResolveRemoteHostAddress(*view.session);
   const auto ov = config_center_->GetDeviceHostOverride(
       view.session->device_preference_key_);
@@ -5542,63 +5914,162 @@ bool GuiApplication::EnsureStreamTerminalStarted(
           ? port_override
           : (ov.ssh_port > 0 ? ov.ssh_port : config_center_->GetSshDefaultPort());
 
-  const std::string remote_id = view.session->remote_id_;
-  if (!view.terminal_session) {
-    view.terminal_session = std::make_shared<SshTerminalSession>();
-    auto alive = ui_->alive;
-    view.terminal_session->SetOnOutputCallback([this, alive, remote_id] {
-      slint::invoke_from_event_loop([this, alive, remote_id] {
-        if (!alive || !alive->load() || !ui_) return;
-        if (auto* v = FindStreamView(remote_id)) {
-          SyncStreamTerminalWindow(*v);
-        }
-      });
-    });
-  }
-  const bool use_ghostty_vt =
-      config_center_->GetDefaultTerminal() == "ghostty_vt";
-  view.terminal_session->SetUseGhosttyVt(use_ghostty_vt);
+  std::string err;
+  const bool ok = tab->session->Start(host, user, port, 100, 30, &err);
+  if (!ok && error_out) *error_out = err;
 
+  view.terminal_tabs.push_back(tab);
+  if (view.human_active_terminal_tab_id.empty() || select_for_human) {
+    if (view.terminal_window) {
+      if (auto prev = FindTerminalTab(view, view.human_active_terminal_tab_id)) {
+        prev->ai_draft_text =
+            std::string((*view.terminal_window)->get_ai_draft_text());
+      }
+      (*view.terminal_window)->set_ai_draft_text(UiText(tab->ai_draft_text));
+      (*view.terminal_window)->set_view_switch_notice("");
+      (*view.terminal_window)->set_status_banner(ok ? UiText("") : UiText(err));
+    }
+    view.human_active_terminal_tab_id = tab->id;
+    view.terminal_last_rendered_tab_id.clear();
+  }
+  SyncActiveTerminalAiUi(view);
+  SyncTerminalTabsModel(view);
+  SyncStreamTerminalWindow(view);
+  if (show_window) {
+    EnsureStreamTerminalWindow(view, true);
+  }
+  return tab;
+}
+
+void GuiApplication::CloseTerminalTab(StreamView& view,
+                                      const std::string& tab_id) {
+  if (view.terminal_tabs.size() <= 1) return;
+  auto it = std::find_if(view.terminal_tabs.begin(), view.terminal_tabs.end(),
+                         [&](const auto& t) { return t && t->id == tab_id; });
+  if (it == view.terminal_tabs.end()) return;
+  auto tab = *it;
+  const size_t removed_idx =
+      static_cast<size_t>(std::distance(view.terminal_tabs.begin(), it));
+  view.terminal_tabs.erase(it);
+
+  if (tab->ai_cancel) tab->ai_cancel->store(true);
+  if (tab->ai_continue_waiter) {
+    std::lock_guard lock(tab->ai_continue_waiter->mutex);
+    tab->ai_continue_waiter->decided = true;
+    tab->ai_continue_waiter->should_continue = false;
+    tab->ai_continue_waiter->cv.notify_all();
+  }
+  if (tab->session) {
+    tab->session->SetOnOutputCallback(nullptr);
+    tab->session->Stop();
+  }
+  if (tab->ai_worker.joinable()) {
+    view.retiring_terminal_tabs.push_back(tab);
+  }
+
+  for (auto& other : view.terminal_tabs) {
+    if (other && other->ai_focus_tab_id == tab_id) {
+      other->ai_focus_tab_id = other->id;
+    }
+  }
+  if (view.stream_ai_focus_tab_id == tab_id) {
+    view.stream_ai_focus_tab_id.clear();
+  }
+
+  if (view.human_active_terminal_tab_id == tab_id) {
+    const size_t next_idx =
+        std::min(removed_idx, view.terminal_tabs.size() - 1);
+    view.human_active_terminal_tab_id = view.terminal_tabs[next_idx]->id;
+    view.terminal_last_rendered_tab_id.clear();
+    if (view.terminal_window) {
+      (*view.terminal_window)
+          ->set_ai_draft_text(
+              UiText(view.terminal_tabs[next_idx]->ai_draft_text));
+      (*view.terminal_window)->set_view_switch_notice("");
+    }
+  }
+  ReapRetiringTerminalTabs(view);
+  SyncActiveTerminalAiUi(view);
+  SyncTerminalTabsModel(view);
+  SyncStreamTerminalWindow(view);
+}
+
+void GuiApplication::EnsureStreamTerminalWindow(StreamView& view,
+                                                bool show_window) {
+  const std::string remote_id = view.session->remote_id_;
   if (!view.terminal_window) {
     auto tw = ui::StreamTerminalWindow::create();
     RegisterFontAwesome(tw->window());
     ConfigurePlatformUiFont(tw);
     tw->set_terminal_spans(view.terminal_spans_model);
-    tw->set_ai_control_active(view.terminal_ai_control);
+    tw->set_terminal_tabs(view.terminal_tabs_model);
     tw->set_ai_messages(view.terminal_ai_messages_model);
+
+    tw->on_select_terminal_tab([this, remote_id](slint::SharedString id) {
+      if (auto* v = FindStreamView(remote_id)) {
+        SelectHumanTerminalTab(*v, std::string(id), "");
+      }
+    });
+    tw->on_new_terminal_tab([this, remote_id] {
+      if (auto* v = FindStreamView(remote_id)) {
+        std::string err;
+        auto tab = CreateTerminalTab(*v, "", "", 0, false, true, true, &err);
+        if (!err.empty() && v->terminal_window) {
+          (*v->terminal_window)->set_status_banner(UiText(err));
+        }
+        (void)tab;
+      }
+    });
+    tw->on_close_terminal_tab([this, remote_id](slint::SharedString id) {
+      if (auto* v = FindStreamView(remote_id)) {
+        CloseTerminalTab(*v, std::string(id));
+      }
+    });
+    tw->on_dismiss_view_switch_notice([this, remote_id] {
+      if (auto* v = FindStreamView(remote_id); v && v->terminal_window) {
+        (*v->terminal_window)->set_view_switch_notice("");
+      }
+    });
+
     tw->on_set_ai_control([this, remote_id](bool ai_active) {
       if (auto* v = FindStreamView(remote_id)) {
-        v->terminal_ai_control = ai_active;
-        if (v->terminal_window) {
-          (*v->terminal_window)->set_ai_control_active(ai_active);
-          (*v->terminal_window)->set_ai_handover_requested(false);
-          (*v->terminal_window)->set_ai_handover_reason("");
+        if (auto tab = ActiveHumanTerminalTab(*v)) {
+          tab->ai_control = ai_active;
+          tab->ai_handover_requested = false;
+          tab->ai_handover_reason.clear();
+          SyncActiveTerminalAiUi(*v);
+          SyncTerminalTabsModel(*v);
         }
       }
     });
     tw->on_send_command([this, remote_id](slint::SharedString cmd) {
       if (auto* v = FindStreamView(remote_id)) {
-        if (v->terminal_ai_control) return;
-        if (v->terminal_session && v->terminal_session->IsRunning()) {
-          v->terminal_session->ScrollToBottom();
-          v->terminal_session->WriteInput(std::string(cmd), true);
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (!tab || tab->ai_control) return;
+        if (tab->session && tab->session->IsRunning()) {
+          tab->session->ScrollToBottom();
+          tab->session->WriteInput(std::string(cmd), true);
         }
       }
     });
     tw->on_send_raw_input([this, remote_id](slint::SharedString raw) {
       if (auto* v = FindStreamView(remote_id)) {
-        if (v->terminal_ai_control) return;
-        if (v->terminal_session && v->terminal_session->IsRunning()) {
-          v->terminal_session->ScrollToBottom();
-          v->terminal_session->WriteInput(std::string(raw), false);
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (!tab || tab->ai_control) return;
+        if (tab->session && tab->session->IsRunning()) {
+          tab->session->ScrollToBottom();
+          tab->session->WriteInput(std::string(raw), false);
         }
       }
     });
     tw->on_send_terminal_key([this, remote_id](slint::SharedString text,
                                                bool ctrl, bool alt) {
       if (auto* v = FindStreamView(remote_id)) {
-        if (v->terminal_ai_control) return;
-        if (!v->terminal_session || !v->terminal_session->IsRunning()) return;
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (!tab || tab->ai_control || !tab->session ||
+            !tab->session->IsRunning()) {
+          return;
+        }
         const std::string s(text);
         if (s.empty()) return;
         std::string payload;
@@ -5629,29 +6100,33 @@ bool GuiApplication::EnsureStreamTerminalStarted(
         } else {
           payload = s;
         }
-        v->terminal_session->ScrollToBottom();
-        v->terminal_session->WriteInput(payload, false);
+        tab->session->ScrollToBottom();
+        tab->session->WriteInput(payload, false);
       }
     });
     tw->on_paste_clipboard([this, remote_id] {
       if (auto* v = FindStreamView(remote_id)) {
-        if (v->terminal_ai_control) return;
-        if (!v->terminal_session || !v->terminal_session->IsRunning()) return;
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (!tab || tab->ai_control || !tab->session ||
+            !tab->session->IsRunning()) {
+          return;
+        }
         if (char* clip = SDL_GetClipboardText()) {
           std::string text(clip);
           SDL_free(clip);
           if (!text.empty()) {
-            v->terminal_session->ScrollToBottom();
-            v->terminal_session->WriteInput(text, false);
+            tab->session->ScrollToBottom();
+            tab->session->WriteInput(text, false);
           }
         }
       }
     });
     tw->on_copy_selection([this, remote_id](int r1, int c1, int r2, int c2) {
       if (auto* v = FindStreamView(remote_id)) {
-        if (!v->terminal_session) return;
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (!tab || !tab->session) return;
         const std::string text =
-            v->terminal_session->ExtractSelection(r1, c1, r2, c2);
+            tab->session->ExtractSelection(r1, c1, r2, c2);
         if (!text.empty()) {
           SDL_SetClipboardText(text.c_str());
         }
@@ -5659,23 +6134,26 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     });
     tw->on_resize_terminal([this, remote_id](int cols, int rows) {
       if (auto* v = FindStreamView(remote_id)) {
-        if (!v->terminal_session) return;
-        v->terminal_session->Resize(cols, rows);
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (!tab || !tab->session) return;
+        tab->session->Resize(cols, rows);
         SyncStreamTerminalWindow(*v);
       }
     });
     tw->on_scroll_terminal([this, remote_id](int delta_rows) {
       if (auto* v = FindStreamView(remote_id)) {
-        if (!v->terminal_session) return;
-        v->terminal_session->ScrollViewport(delta_rows);
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (!tab || !tab->session) return;
+        tab->session->ScrollViewport(delta_rows);
         SyncStreamTerminalWindow(*v);
       }
     });
     tw->on_send_control([this, remote_id](slint::SharedString ctrl) {
       if (auto* v = FindStreamView(remote_id)) {
-        if (v->terminal_session && v->terminal_session->IsRunning()) {
-          v->terminal_session->ScrollToBottom();
-          v->terminal_session->SendControl(std::string(ctrl));
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (tab && tab->session && tab->session->IsRunning()) {
+          tab->session->ScrollToBottom();
+          tab->session->SendControl(std::string(ctrl));
         }
       }
     });
@@ -5684,20 +6162,52 @@ bool GuiApplication::EnsureStreamTerminalStarted(
         if (v->terminal_window) (*v->terminal_window)->hide();
       }
     });
+    tw->window().on_close_requested(
+        [weak = slint::ComponentWeakHandle(tw)] {
+          if (auto handle = weak.lock()) {
+            (*handle)->hide();
+          }
+          return slint::CloseRequestResponse::HideWindow;
+        });
     tw->on_reconnect_terminal([this, remote_id] {
-      if (auto* v = FindStreamView(remote_id)) {
-        if (v->terminal_session) v->terminal_session->Stop();
-        std::string err;
-        if (!EnsureStreamTerminalStarted(*v, true, "", 0, &err) &&
-            v->terminal_window) {
-          (*v->terminal_window)->set_status_banner(UiText(err));
+      if (auto* v = FindStreamView(remote_id); v && config_center_) {
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (!tab) {
+          std::string err;
+          EnsureStreamTerminalStarted(*v, true, "", 0, &err);
+          return;
         }
+        tab->session->Stop();
+        const std::string host = ResolveRemoteHostAddress(*v->session);
+        const auto ov = config_center_->GetDeviceHostOverride(
+            v->session->device_preference_key_);
+        const std::string user =
+            !tab->user_override.empty()
+                ? tab->user_override
+                : (ov.ssh_user.empty() ? config_center_->GetSshDefaultUser()
+                                       : ov.ssh_user);
+        const int port =
+            tab->port_override > 0
+                ? tab->port_override
+                : (ov.ssh_port > 0 ? ov.ssh_port
+                                   : config_center_->GetSshDefaultPort());
+        std::string err;
+        const bool ok = tab->session->Start(host, user, port, 100, 30, &err);
+        if (v->terminal_window) {
+          (*v->terminal_window)
+              ->set_status_banner(ok ? UiText("") : UiText(err));
+        }
+        v->terminal_last_rendered_tab_id.clear();
+        SyncTerminalTabsModel(*v);
+        SyncStreamTerminalWindow(*v);
       }
     });
     tw->on_clear_terminal([this, remote_id] {
       if (auto* v = FindStreamView(remote_id)) {
-        if (v->terminal_session) {
-          v->terminal_session->Clear();
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (tab && tab->session) {
+          tab->session->Clear();
+          v->terminal_last_rendered_tab_id.clear();
           SyncStreamTerminalWindow(*v);
         }
       }
@@ -5708,11 +6218,17 @@ bool GuiApplication::EnsureStreamTerminalStarted(
         const std::string h = ResolveRemoteHostAddress(*v->session);
         const auto dev_ov = config_center_->GetDeviceHostOverride(
             v->session->device_preference_key_);
-        const std::string u = dev_ov.ssh_user.empty()
-                                  ? config_center_->GetSshDefaultUser()
-                                  : dev_ov.ssh_user;
-        const int p = dev_ov.ssh_port > 0 ? dev_ov.ssh_port
-                                          : config_center_->GetSshDefaultPort();
+        auto tab = ActiveHumanTerminalTab(*v);
+        const std::string u =
+            (tab && !tab->user_override.empty())
+                ? tab->user_override
+                : (dev_ov.ssh_user.empty() ? config_center_->GetSshDefaultUser()
+                                           : dev_ov.ssh_user);
+        const int p =
+            (tab && tab->port_override > 0)
+                ? tab->port_override
+                : (dev_ov.ssh_port > 0 ? dev_ov.ssh_port
+                                       : config_center_->GetSshDefaultPort());
         std::string err;
         if (!LaunchSshTerminal(config_center_->GetDefaultTerminal(),
                                config_center_->GetCustomTerminalCommand(), h, u,
@@ -5724,49 +6240,119 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     });
     tw->on_ai_send_message([this, remote_id](slint::SharedString text) {
       if (auto* v = FindStreamView(remote_id)) {
-        StartTerminalAiChatTurn(*v, std::string(text));
+        if (auto tab = ActiveHumanTerminalTab(*v)) {
+          StartTerminalAiChatTurn(*v, tab->id, std::string(text), 0);
+        }
       }
     });
     tw->on_ai_stop_generation([this, remote_id] {
-      if (auto* v = FindStreamView(remote_id)) StopTerminalAiChatTurn(*v);
+      if (auto* v = FindStreamView(remote_id)) {
+        if (auto tab = ActiveHumanTerminalTab(*v)) {
+          StopTerminalAiChatTurn(*v, tab->id);
+        }
+      }
     });
     tw->on_ai_respond_continue([this, remote_id](bool accepted) {
       if (auto* v = FindStreamView(remote_id)) {
-        if (v->terminal_window) {
-          (*v->terminal_window)->set_ai_continue_prompt_open(false);
-          if (accepted) (*v->terminal_window)->set_ai_status_text("Continuing…");
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (!tab) return;
+        tab->ai_continue_prompt_open = false;
+        if (accepted) tab->ai_status_text = "Continuing…";
+        if (tab->ai_continue_waiter) {
+          std::lock_guard lock(tab->ai_continue_waiter->mutex);
+          tab->ai_continue_waiter->decided = true;
+          tab->ai_continue_waiter->should_continue = accepted;
+          tab->ai_continue_waiter->cv.notify_all();
         }
-        if (v->terminal_ai_continue_waiter) {
-          std::lock_guard lock(v->terminal_ai_continue_waiter->mutex);
-          v->terminal_ai_continue_waiter->decided = true;
-          v->terminal_ai_continue_waiter->should_continue = accepted;
-          v->terminal_ai_continue_waiter->cv.notify_all();
-        }
+        SyncActiveTerminalAiUi(*v);
+        SyncTerminalTabsModel(*v);
       }
     });
     tw->on_ai_clear_chat([this, remote_id] {
       if (auto* v = FindStreamView(remote_id)) {
-        if (v->terminal_window && (*v->terminal_window)->get_ai_busy()) return;
-        v->terminal_ai_history.clear();
-        ui::UpdateModelRows(*v->terminal_ai_messages_model,
-                            std::vector<ui::AiChatItem>{});
-        if (v->terminal_window) (*v->terminal_window)->set_ai_status_text("");
+        auto tab = ActiveHumanTerminalTab(*v);
+        if (!tab || tab->ai_busy) return;
+        tab->ai_history.clear();
+        tab->ai_status_text.clear();
+        SyncActiveTerminalAiUi(*v);
+        SyncTerminalTabsModel(*v);
       }
     });
     tw->on_open_ai_settings([this, remote_id] {
       if (auto* v = FindStreamView(remote_id)) {
-        v->window->show();
-        v->window->invoke_open_tools_settings_tab(1);
+        OpenStreamToolsSettings(*v, 1);
       }
     });
     view.terminal_window = std::move(tw);
     SyncStreamToolsState(view);
+    SyncActiveTerminalAiUi(view);
+    SyncTerminalTabsModel(view);
   }
 
+  if (show_window && view.terminal_window) {
+    auto& win = (*view.terminal_window)->window();
+    win.set_minimized(false);
+    (*view.terminal_window)->show();
+    win.request_redraw();
+#if defined(__APPLE__)
+    view.terminal_mac_chrome_configured =
+        ConfigureDarkWindowChrome(win.appkit_view());
+    MacActivateWindow(win.appkit_view());
+#elif defined(_WIN32)
+    SetForegroundWindow(win.win32_hwnd());
+#elif defined(__linux__) && !defined(__OHOS__)
+    if (win.wayland_surface()) {
+      platform::ActivateWaylandWindow(win.wayland_display(),
+                                      win.wayland_surface(), {});
+    } else {
+      if (!ui_->x11_focus_display) ui_->x11_focus_display = XOpenDisplay(nullptr);
+      X11ActivateWindow(ui_->x11_focus_display,
+                        std::string((*view.terminal_window)->get_target_label()));
+    }
+#endif
+  }
+}
+
+bool GuiApplication::EnsureStreamTerminalStarted(
+    StreamView& view, bool show_window, const std::string& user_override,
+    int port_override, std::string* error_out) {
+  if (!config_center_) {
+    if (error_out) *error_out = "Configuration not available.";
+    return false;
+  }
+  EnsureStreamTerminalWindow(view, show_window);
+  if (view.terminal_tabs.empty()) {
+    auto tab = CreateTerminalTab(view, "", user_override, port_override, false,
+                                 true, show_window, error_out);
+    return tab && tab->session && tab->session->IsRunning();
+  }
+  auto tab = ActiveHumanTerminalTab(view);
+  if (!tab) return false;
+  const bool use_ghostty_vt =
+      config_center_->GetDefaultTerminal() == "ghostty_vt";
+  tab->session->SetUseGhosttyVt(use_ghostty_vt);
+
   bool ok = true;
-  if (!view.terminal_session->IsRunning()) {
+  if (!tab->session->IsRunning()) {
+    const std::string host = ResolveRemoteHostAddress(*view.session);
+    const auto ov = config_center_->GetDeviceHostOverride(
+        view.session->device_preference_key_);
+    const std::string eff_user =
+        !user_override.empty()
+            ? user_override
+            : (!tab->user_override.empty()
+                   ? tab->user_override
+                   : (ov.ssh_user.empty() ? config_center_->GetSshDefaultUser()
+                                          : ov.ssh_user));
+    const int eff_port =
+        port_override > 0
+            ? port_override
+            : (tab->port_override > 0
+                   ? tab->port_override
+                   : (ov.ssh_port > 0 ? ov.ssh_port
+                                      : config_center_->GetSshDefaultPort()));
     std::string err;
-    ok = view.terminal_session->Start(host, user, port, 100, 30, &err);
+    ok = tab->session->Start(host, eff_user, eff_port, 100, 30, &err);
     if (!ok) {
       if (error_out) *error_out = err;
       if (view.terminal_window) {
@@ -5777,19 +6363,19 @@ bool GuiApplication::EnsureStreamTerminalStarted(
     }
   }
 
+  SyncActiveTerminalAiUi(view);
+  SyncTerminalTabsModel(view);
   SyncStreamTerminalWindow(view);
-  if (show_window && view.terminal_window) {
-    (*view.terminal_window)->show();
-#if defined(__APPLE__)
-    view.terminal_mac_chrome_configured = ConfigureDarkWindowChrome(
-        (*view.terminal_window)->window().appkit_view());
-#endif
+  if (show_window) {
+    EnsureStreamTerminalWindow(view, true);
   }
   return ok;
 }
 
 void GuiApplication::SyncStreamTerminalWindow(StreamView& view) {
-  if (!view.terminal_window || !view.terminal_session) return;
+  ReapRetiringTerminalTabs(view);
+  auto tab = ActiveHumanTerminalTab(view);
+  if (!view.terminal_window || !tab || !tab->session) return;
 #if defined(__APPLE__)
   if (!view.terminal_mac_chrome_configured &&
       (*view.terminal_window)->window().is_visible()) {
@@ -5797,18 +6383,23 @@ void GuiApplication::SyncStreamTerminalWindow(StreamView& view) {
         (*view.terminal_window)->window().appkit_view());
   }
 #endif
-  const uint64_t rev = view.terminal_session->Revision();
-  const bool running = view.terminal_session->IsRunning();
-  if (rev == view.terminal_last_revision && running == view.terminal_last_running) {
+  const uint64_t rev = tab->session->Revision();
+  const bool running = tab->session->IsRunning();
+  if (tab->id == view.terminal_last_rendered_tab_id &&
+      rev == view.terminal_last_revision &&
+      running == view.terminal_last_running) {
     return;
   }
+  view.terminal_last_rendered_tab_id = tab->id;
   view.terminal_last_revision = rev;
   view.terminal_last_running = running;
   auto& tw = *view.terminal_window;
-  tw->set_target_label(UiText(view.terminal_session->Target()));
+  tw->set_active_tab_id(UiText(tab->id));
+  tw->set_active_tab_title(UiText(tab->title));
+  tw->set_target_label(UiText(tab->session->Target()));
   tw->set_running(running);
-  tw->set_using_ghostty_vt(view.terminal_session->IsUsingGhosttyVt());
-  const auto snap = view.terminal_session->SnapshotViewport();
+  tw->set_using_ghostty_vt(tab->session->IsUsingGhosttyVt());
+  const auto snap = tab->session->SnapshotViewport();
   std::vector<ui::TerminalSpanItem> ui_spans;
   ui_spans.reserve(snap.spans.size());
   for (const auto& sp : snap.spans) {
@@ -5834,135 +6425,214 @@ void GuiApplication::SyncStreamTerminalWindow(StreamView& view) {
   tw->set_cursor_visible(snap.cursor_visible);
   tw->set_cursor_blinking(snap.cursor_blinking);
   tw->set_output_revision(static_cast<int>(rev & 0x7fffffff));
+  SyncTerminalTabsModel(view);
 }
 
-void GuiApplication::StopTerminalAiChatTurn(StreamView& view) {
-  if (view.terminal_ai_cancel) view.terminal_ai_cancel->store(true);
-  if (view.terminal_ai_continue_waiter) {
-    std::lock_guard lock(view.terminal_ai_continue_waiter->mutex);
-    view.terminal_ai_continue_waiter->decided = true;
-    view.terminal_ai_continue_waiter->should_continue = false;
-    view.terminal_ai_continue_waiter->cv.notify_all();
+void GuiApplication::StopTerminalAiChatTurn(StreamView& view,
+                                            const std::string& tab_id) {
+  auto tab = FindTerminalTab(view, tab_id);
+  if (!tab) return;
+  if (tab->ai_cancel) tab->ai_cancel->store(true);
+  if (tab->ai_continue_waiter) {
+    std::lock_guard lock(tab->ai_continue_waiter->mutex);
+    tab->ai_continue_waiter->decided = true;
+    tab->ai_continue_waiter->should_continue = false;
+    tab->ai_continue_waiter->cv.notify_all();
   }
-  if (view.terminal_window) {
-    (*view.terminal_window)->set_ai_continue_prompt_open(false);
-    (*view.terminal_window)->set_ai_status_text("Stopping…");
-  }
+  tab->ai_continue_prompt_open = false;
+  tab->ai_status_text = "Stopping…";
+  SyncActiveTerminalAiUi(view);
+  SyncTerminalTabsModel(view);
 }
 
 void GuiApplication::StartTerminalAiChatTurn(StreamView& view,
-                                             const std::string& prompt) {
-  if (!config_center_ || prompt.empty() || !view.terminal_window ||
-      (*view.terminal_window)->get_ai_busy()) {
+                                             const std::string& tab_id,
+                                             const std::string& prompt,
+                                             int inter_session_depth) {
+  auto tab = FindTerminalTab(view, tab_id);
+  if (!config_center_ || prompt.empty() || !tab || tab->ai_busy) {
     return;
   }
-  if (view.terminal_ai_worker.joinable()) view.terminal_ai_worker.join();
+  if (tab->ai_worker.joinable()) tab->ai_worker.join();
 
-  view.terminal_ai_history.push_back({"user", prompt, ""});
-  {
-    std::vector<ui::AiChatItem> rows;
-    rows.reserve(view.terminal_ai_history.size());
-    for (const auto& m : view.terminal_ai_history) {
-      rows.push_back({UiText(m.role), UiText(m.content), UiText(m.tool_name)});
-    }
-    ui::UpdateModelRows(*view.terminal_ai_messages_model, std::move(rows));
-  }
-
+  tab->ai_history.push_back({"user", prompt, ""});
   const auto ai_cfg = config_center_->GetAiLlmConfig();
   const std::string remote_id = view.session->remote_id_;
   const std::string resolved_host = ResolveRemoteHostAddress(*view.session);
+
+  std::shared_ptr<TerminalTabSession> target_tab =
+      FindTerminalTab(view, tab->ai_focus_tab_id);
+  if (!target_tab) {
+    target_tab = tab;
+    tab->ai_focus_tab_id = tab->id;
+  }
+
   std::string terminal_snapshot;
   std::string terminal_target;
   bool terminal_running = false;
   uint64_t total_lines = 0;
-  if (view.terminal_session) {
-    terminal_target = view.terminal_session->Target();
-    terminal_running = view.terminal_session->IsRunning();
-    total_lines = view.terminal_session->TotalLines();
-    // Provide incremental/recent context snapshot using a dedicated cursor so
-    // the chat is immediately aware of what is on the attached terminal screen.
-    const auto read_res =
-        view.terminal_session->Read("last_lines", 30, "terminal_chat_ctx");
+  if (target_tab->session) {
+    terminal_target = target_tab->session->Target();
+    terminal_running = target_tab->session->IsRunning();
+    total_lines = target_tab->session->TotalLines();
+    const auto read_res = target_tab->session->Read(
+        "last_lines", 30, "terminal_chat_ctx:" + tab->id);
     terminal_snapshot = read_res.output;
   }
 
+  std::string tabs_summary;
+  for (const auto& t : view.terminal_tabs) {
+    if (!t) continue;
+    int unread = 0;
+    {
+      std::lock_guard lock(t->inbox_mutex);
+      for (const auto& m : t->inbox) {
+        if (!m.read) ++unread;
+      }
+    }
+    tabs_summary += "\n  - " + t->id + " (\"" + t->title + "\")" +
+                    (t->id == tab->id ? " [YOU]" : "") +
+                    (t->id == view.human_active_terminal_tab_id
+                         ? " [USER_SEES]"
+                         : "") +
+                    (t->id == target_tab->id ? " [AI_TARGET]" : "") +
+                    " running=" + ((t->session && t->session->IsRunning()) ? "yes" : "no") +
+                    " owner=" + (t->ai_control ? "ai" : "human") +
+                    " ai_busy=" + (t->ai_busy ? "yes" : "no") +
+                    " unread_msgs=" + std::to_string(unread);
+  }
+
+  int self_unread = 0;
+  std::string self_unread_preview;
+  {
+    std::lock_guard lock(tab->inbox_mutex);
+    for (const auto& m : tab->inbox) {
+      if (!m.read) {
+        ++self_unread;
+        self_unread_preview += "\n  * From " + m.from_title + " (" +
+                               m.from_tab_id + "): " + m.body.substr(0, 160);
+      }
+    }
+  }
+
+  std::string human_title = "(none)";
+  if (auto ht = ActiveHumanTerminalTab(view)) human_title = ht->title;
+
   std::string session_ctx =
       "ATTACHED TERMINAL CONTEXT (Primary Focus):\n"
-      "- You are attached directly to the live interactive SSH terminal window for this remote host.\n"
-      "- Target: " + (terminal_target.empty() ? "(not started yet)" : terminal_target) +
-      "\n- Terminal Running: " + (terminal_running ? "yes" : "no") +
-      "\n- Terminal Input Owner (Handover State): " +
-      (view.terminal_ai_control
-           ? "AI (write access GRANTED; human inline input is locked)"
-           : "HUMAN (READ-ONLY for AI — human is in control; crossdesk_terminal_write is blocked until the user switches the You|AI handover toggle to AI)") +
-      "\n- Total History Lines: " + std::to_string(total_lines) +
-      "\n- Focus on this attached terminal: use crossdesk_terminal_read with mode='since_last_pull' (or mode='last_lines' with last_lines=N) to read output incrementally. Only call crossdesk_terminal_write when Terminal Input Owner is AI; if you need to run a command while Human owns the terminal, ask the user to hand over control with the You|AI toggle."
-      "\n- You ALSO have full access to all CrossDesk MCP tools (screenshots, remote desktop click/type, files, clipboard, browser, display switch, system commands) whenever helpful.\n"
+      "- Your Own Tab Session ID: " + tab->id + " (Title: \"" + tab->title + "\")\n"
+      "- Your Current Working Target Tab: " + target_tab->id + " (Title: \"" + target_tab->title + "\")\n"
+      "- Tab User Currently Sees: " +
+      (view.human_active_terminal_tab_id.empty() ? "(none)" : view.human_active_terminal_tab_id) +
+      " (\"" + human_title + "\")\n"
+      "- Parallel Terminal Sessions:" + tabs_summary +
+      "\n- Target SSH: " + (terminal_target.empty() ? "(not started yet)" : terminal_target) +
+      "\n- Target Terminal Running: " + (terminal_running ? "yes" : "no") +
+      "\n- Target Input Owner (Handover State): " +
+      (target_tab->ai_control
+           ? "AI (write/control access GRANTED; human inline input locked)"
+           : "HUMAN (READ-ONLY for AI — human is in control; crossdesk_terminal_write and crossdesk_terminal_control are blocked until the user switches that tab's You|AI handover toggle to AI)") +
+      "\n- Target Total History Lines: " + std::to_string(total_lines) +
+      "\n- Process Surveillance & Interruption: Use crossdesk_terminal_watch to monitor running processes live (never crossdesk_ssh_exec('sleep ...')) and crossdesk_terminal_control to send Ctrl+C / Ctrl+Z / Ctrl+D / Ctrl+\\ / Esc / arrow keys.\n"
+      "- Multi-Session Coordination: Use crossdesk_terminal_switch_session to change YOUR working target tab silently without changing what the human sees, crossdesk_terminal_set_user_view to explicitly switch what tab the human user sees, and crossdesk_terminal_send_message / crossdesk_terminal_read_messages to communicate internally with peer tab AI sessions.\n"
+      "- You ALSO have full access to all CrossDesk MCP tools whenever helpful.\n"
       "\nRemote Session:\n"
       "- Remote ID: " + remote_id +
       "\n- Device Name: " + SessionDisplayName(remote_id) +
       "\n- Resolved Host Address: " +
       (resolved_host.empty() ? "(unknown)" : resolved_host);
+  if (self_unread > 0) {
+    session_ctx += "\n\nUnread Internal Messages (" +
+                   std::to_string(self_unread) +
+                   " — call crossdesk_terminal_read_messages to read/mark read):" +
+                   self_unread_preview;
+  }
   if (!terminal_snapshot.empty()) {
-    session_ctx += "\n\nLatest Terminal Screen Snapshot (last <=30 lines):\n```\n" +
+    session_ctx += "\n\nLatest Target Screen Snapshot (last <=30 lines):\n```\n" +
                    terminal_snapshot + "\n```";
   }
 
-  std::vector<AiChatMessage> prior_history(view.terminal_ai_history.begin(),
-                                           view.terminal_ai_history.end() - 1);
+  std::vector<AiChatMessage> prior_history(tab->ai_history.begin(),
+                                           tab->ai_history.end() - 1);
   auto cancel = std::make_shared<std::atomic<bool>>(false);
-  view.terminal_ai_cancel = cancel;
-  (*view.terminal_window)->set_ai_busy(true);
-  (*view.terminal_window)->set_ai_status_text("Thinking…");
+  tab->ai_cancel = cancel;
+  tab->ai_busy = true;
+  tab->ai_status_text = "Thinking…";
+  tab->worker_finished.store(false);
+  SyncActiveTerminalAiUi(view);
+  SyncTerminalTabsModel(view);
 
-  view.terminal_ai_worker = std::thread(
-      [this, remote_id, ai_cfg, session_ctx,
-       prior_history = std::move(prior_history), prompt, cancel]() {
-        auto on_message = [this, remote_id](const AiChatMessage& msg) {
-          slint::invoke_from_event_loop([this, remote_id, msg] {
+  tab->ai_worker = std::thread(
+      [this, remote_id, tab, tab_id, ai_cfg, session_ctx,
+       prior_history = std::move(prior_history), prompt, cancel,
+       inter_session_depth]() {
+        auto on_message = [this, remote_id, tab_id](const AiChatMessage& msg) {
+          slint::invoke_from_event_loop([this, remote_id, tab_id, msg] {
             auto* v = FindStreamView(remote_id);
             if (!v) return;
-            v->terminal_ai_history.push_back(msg);
-            std::vector<ui::AiChatItem> rows;
-            rows.reserve(v->terminal_ai_history.size());
-            for (const auto& m : v->terminal_ai_history) {
-              rows.push_back(
-                  {UiText(m.role), UiText(m.content), UiText(m.tool_name)});
+            auto t = FindTerminalTab(*v, tab_id);
+            if (!t) return;
+            t->ai_history.push_back(msg);
+            if (msg.role == "tool") {
+              t->ai_status_text = "Ran " + msg.tool_name;
             }
-            ui::UpdateModelRows(*v->terminal_ai_messages_model, std::move(rows));
-            if (v->terminal_window && msg.role == "tool") {
-              (*v->terminal_window)
-                  ->set_ai_status_text(UiText("Ran " + msg.tool_name));
+            if (v->human_active_terminal_tab_id == tab_id) {
+              SyncActiveTerminalAiUi(*v);
             }
+            SyncTerminalTabsModel(*v);
           });
         };
 
-        auto exec_tool = [this, remote_id](const std::string& name,
-                                           const nlohmann::json& args) {
-          return ExecuteAiTool(remote_id, name, args.dump());
+        auto on_status = [this, remote_id, tab_id](const std::string& status) {
+          slint::invoke_from_event_loop([this, remote_id, tab_id, status] {
+            auto* v = FindStreamView(remote_id);
+            if (!v) return;
+            auto t = FindTerminalTab(*v, tab_id);
+            if (!t) return;
+            t->ai_status_text = status;
+            if (v->terminal_window &&
+                v->human_active_terminal_tab_id == tab_id) {
+              (*v->terminal_window)->set_ai_status_text(UiText(status));
+            }
+            SyncTerminalTabsModel(*v);
+          });
         };
 
-        auto ask_continue = [this, remote_id, cancel](int completed_steps,
-                                                      int max_steps) -> bool {
-          auto waiter = std::make_shared<StreamView::AiContinueWaiter>();
-          slint::invoke_from_event_loop([this, remote_id, waiter,
+        auto exec_tool = [this, remote_id, tab_id, cancel, on_status,
+                          inter_session_depth](const std::string& name,
+                                               const nlohmann::json& args) {
+          AiToolExecContext ctx;
+          ctx.owner_tab_id = tab_id;
+          ctx.cancel_flag = cancel;
+          ctx.on_status = on_status;
+          ctx.inter_session_depth = inter_session_depth;
+          return ExecuteAiTool(remote_id, name, args.dump(), ctx);
+        };
+
+        auto ask_continue = [this, remote_id, tab_id, cancel](
+                                int completed_steps, int max_steps) -> bool {
+          auto waiter = std::make_shared<AiContinueWaiter>();
+          slint::invoke_from_event_loop([this, remote_id, tab_id, waiter,
                                          completed_steps, max_steps] {
             auto* v = FindStreamView(remote_id);
-            if (!v || !v->terminal_window) {
+            auto t = v ? FindTerminalTab(*v, tab_id) : nullptr;
+            if (!v || !t || !v->terminal_window) {
               std::lock_guard lock(waiter->mutex);
               waiter->decided = true;
               waiter->should_continue = false;
               waiter->cv.notify_all();
               return;
             }
-            v->terminal_ai_continue_waiter = waiter;
-            (*v->terminal_window)
-                ->set_ai_continue_prompt_text(UiText(
-                    "Reached " + std::to_string(max_steps) + " tool calls (" +
-                    std::to_string(completed_steps) + " total). Continue?"));
-            (*v->terminal_window)->set_ai_continue_prompt_open(true);
-            (*v->terminal_window)
-                ->set_ai_status_text("Waiting to continue…");
+            t->ai_continue_waiter = waiter;
+            t->ai_continue_prompt_text =
+                "Reached " + std::to_string(max_steps) + " tool calls (" +
+                std::to_string(completed_steps) + " total). Continue?";
+            t->ai_continue_prompt_open = true;
+            t->ai_status_text = "Waiting to continue…";
+            if (v->human_active_terminal_tab_id == tab_id) {
+              SyncActiveTerminalAiUi(*v);
+            }
+            SyncTerminalTabsModel(*v);
           });
           std::unique_lock lock(waiter->mutex);
           while (!waiter->decided && !(cancel && cancel->load())) {
@@ -5970,9 +6640,15 @@ void GuiApplication::StartTerminalAiChatTurn(StreamView& view,
           }
           const bool ok = waiter->decided && waiter->should_continue &&
                           !(cancel && cancel->load());
-          slint::invoke_from_event_loop([this, remote_id] {
-            if (auto* v = FindStreamView(remote_id); v && v->terminal_window) {
-              (*v->terminal_window)->set_ai_continue_prompt_open(false);
+          slint::invoke_from_event_loop([this, remote_id, tab_id] {
+            if (auto* v = FindStreamView(remote_id)) {
+              if (auto t = FindTerminalTab(*v, tab_id)) {
+                t->ai_continue_prompt_open = false;
+                if (v->human_active_terminal_tab_id == tab_id) {
+                  SyncActiveTerminalAiUi(*v);
+                }
+                SyncTerminalTabsModel(*v);
+              }
             }
           });
           return ok;
@@ -5983,12 +6659,19 @@ void GuiApplication::StartTerminalAiChatTurn(StreamView& view,
                            std::clamp(ai_cfg.max_tool_steps, 1, 100),
                            ask_continue);
 
-        slint::invoke_from_event_loop([this, remote_id] {
+        tab->worker_finished.store(true);
+        slint::invoke_from_event_loop([this, remote_id, tab_id] {
           auto* v = FindStreamView(remote_id);
-          if (!v || !v->terminal_window) return;
-          (*v->terminal_window)->set_ai_continue_prompt_open(false);
-          (*v->terminal_window)->set_ai_busy(false);
-          (*v->terminal_window)->set_ai_status_text("");
+          if (!v) return;
+          if (auto t = FindTerminalTab(*v, tab_id)) {
+            t->ai_continue_prompt_open = false;
+            t->ai_busy = false;
+            t->ai_status_text.clear();
+            if (v->human_active_terminal_tab_id == tab_id) {
+              SyncActiveTerminalAiUi(*v);
+            }
+            SyncTerminalTabsModel(*v);
+          }
         });
       });
 }
@@ -6026,7 +6709,7 @@ void GuiApplication::OpenStreamBrowserBookmark(StreamView& view, int index) {
   if (!config_center_) return;
   const auto bookmarks = config_center_->GetBrowserBookmarks();
   if (index < 0 || index >= static_cast<int>(bookmarks.size())) {
-    view.window->invoke_open_tools_settings_tab(0);
+    OpenStreamToolsSettings(view, 0);
     return;
   }
   const std::string host = ResolveRemoteHostAddress(*view.session);
@@ -6108,9 +6791,20 @@ void GuiApplication::StartAiChatTurn(StreamView& view,
       });
     };
 
-    auto exec_tool = [this, remote_id](const std::string& name,
-                                       const nlohmann::json& args) {
-      return ExecuteAiTool(remote_id, name, args.dump());
+    auto on_status = [this, remote_id](const std::string& status) {
+      slint::invoke_from_event_loop([this, remote_id, status] {
+        if (auto* v = FindStreamView(remote_id)) {
+          v->window->set_ai_status_text(UiText(status));
+        }
+      });
+    };
+
+    auto exec_tool = [this, remote_id, cancel, on_status](
+                         const std::string& name, const nlohmann::json& args) {
+      AiToolExecContext ctx;
+      ctx.cancel_flag = cancel;
+      ctx.on_status = on_status;
+      return ExecuteAiTool(remote_id, name, args.dump(), ctx);
     };
 
     auto ask_continue = [this, remote_id, cancel](int completed_steps,
@@ -6164,7 +6858,8 @@ void GuiApplication::StartAiChatTurn(StreamView& view,
 
 AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
                                            const std::string& tool_name,
-                                           const std::string& args_json) {
+                                           const std::string& args_json,
+                                           const AiToolExecContext& ctx) {
   using json = nlohmann::json;
   const json args = json::parse(args_json, nullptr, false);
   const json safe_args = args.is_object() ? args : json::object();
@@ -6184,97 +6879,608 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
     return future.get();
   };
 
-  // --- Interactive Built-in Terminal MCP tools (incremental pull & live write) ---
+  const std::string caller_cursor_prefix =
+      ctx.owner_tab_id.empty() ? std::string("stream") : ctx.owner_tab_id;
+
+  // --- Multi-session management & internal AI communication tools ---
+  if (tool_name == "crossdesk_terminal_list_sessions") {
+    return on_ui([this, &remote_id, &ctx]() {
+      AiToolResult res;
+      auto* v = FindStreamView(remote_id);
+      if (!v) {
+        res.ok = false;
+        res.data = {{"error", "Remote session is no longer active."}};
+        res.summary = "Session closed";
+        return res;
+      }
+      std::string working_target_id = v->stream_ai_focus_tab_id;
+      if (!ctx.owner_tab_id.empty()) {
+        if (auto owner = FindTerminalTab(*v, ctx.owner_tab_id)) {
+          working_target_id = owner->ai_focus_tab_id.empty()
+                                  ? owner->id
+                                  : owner->ai_focus_tab_id;
+        }
+      }
+      if (working_target_id.empty()) {
+        working_target_id = v->human_active_terminal_tab_id;
+      }
+      json arr = json::array();
+      for (const auto& tab : v->terminal_tabs) {
+        if (!tab) continue;
+        int unread = 0;
+        {
+          std::lock_guard lock(tab->inbox_mutex);
+          for (const auto& m : tab->inbox) {
+            if (!m.read) ++unread;
+          }
+        }
+        const bool running = tab->session && tab->session->IsRunning();
+        const std::string target = tab->session ? tab->session->Target() : "";
+        const uint64_t total_lines =
+            tab->session ? tab->session->TotalLines() : 0;
+        const int64_t idle_ms = tab->session ? tab->session->IdleMs() : 0;
+        const std::string cur_line =
+            tab->session ? tab->session->CurrentLine() : "";
+        arr.push_back({
+            {"session_id", tab->id},
+            {"title", tab->title},
+            {"running", running},
+            {"target", target},
+            {"terminal_owner", tab->ai_control ? "ai" : "human"},
+            {"ai_write_allowed", tab->ai_control},
+            {"ai_busy", tab->ai_busy},
+            {"ai_status", tab->ai_status_text},
+            {"ai_focus_tab_id", tab->ai_focus_tab_id},
+            {"is_your_current_tab", tab->id == ctx.owner_tab_id},
+            {"is_your_working_target", tab->id == working_target_id},
+            {"is_user_visible", tab->id == v->human_active_terminal_tab_id},
+            {"total_lines", total_lines},
+            {"idle_ms", idle_ms},
+            {"unread_inbox_count", unread},
+            {"current_prompt", cur_line},
+        });
+      }
+      res.ok = true;
+      res.data = {
+          {"sessions", arr},
+          {"count", v->terminal_tabs.size()},
+          {"your_tab_id", ctx.owner_tab_id},
+          {"your_working_target_id", working_target_id},
+          {"user_visible_tab_id", v->human_active_terminal_tab_id},
+      };
+      res.summary = "Listed " + std::to_string(v->terminal_tabs.size()) +
+                    " terminal session(s)";
+      return res;
+    });
+  }
+
+  if (tool_name == "crossdesk_terminal_create_session") {
+    const std::string title = safe_args.value("title", "");
+    const std::string user = safe_args.value("user", "");
+    const int port = safe_args.value("port", 0);
+    const bool switch_ai_focus = safe_args.value("switch_ai_focus", true);
+    const bool switch_user_view = safe_args.value("switch_user_view", false);
+    return on_ui([this, &remote_id, &ctx, &title, &user, port, switch_ai_focus,
+                  switch_user_view]() {
+      AiToolResult res;
+      auto* v = FindStreamView(remote_id);
+      if (!v) {
+        res.ok = false;
+        res.data = {{"error", "Remote session is no longer active."}};
+        res.summary = "Session closed";
+        return res;
+      }
+      std::string err;
+      const bool open_win = switch_user_view || !v->terminal_window;
+      auto tab = CreateTerminalTab(*v, title, user, port, false,
+                                   switch_user_view, open_win, &err);
+      if (!tab) {
+        res.ok = false;
+        res.data = {{"error", err.empty() ? "Failed to create terminal tab." : err}};
+        res.summary = "Create session failed";
+        return res;
+      }
+      if (switch_ai_focus) {
+        if (!ctx.owner_tab_id.empty()) {
+          if (auto owner = FindTerminalTab(*v, ctx.owner_tab_id)) {
+            owner->ai_focus_tab_id = tab->id;
+          }
+        } else {
+          v->stream_ai_focus_tab_id = tab->id;
+        }
+        SyncActiveTerminalAiUi(*v);
+        SyncTerminalTabsModel(*v);
+      }
+      const bool running = tab->session && tab->session->IsRunning();
+      res.ok = running || err.empty();
+      res.data = {
+          {"created", true},
+          {"session_id", tab->id},
+          {"title", tab->title},
+          {"running", running},
+          {"target", tab->session ? tab->session->Target() : ""},
+          {"terminal_owner", tab->ai_control ? "ai" : "human"},
+          {"switched_ai_focus", switch_ai_focus},
+          {"switched_user_view",
+           v->human_active_terminal_tab_id == tab->id},
+          {"user_visible_tab_id", v->human_active_terminal_tab_id},
+          {"error", err},
+      };
+      res.summary = "Created session " + tab->title + " (" + tab->id + ")";
+      return res;
+    });
+  }
+
+  if (tool_name == "crossdesk_terminal_switch_session") {
+    const std::string target_id = safe_args.value("session_id", "");
+    const int tail_lines =
+        std::clamp(safe_args.value("read_tail_lines", 20), 0, 200);
+    return on_ui([this, &remote_id, &ctx, &caller_cursor_prefix, &target_id,
+                  tail_lines]() {
+      AiToolResult res;
+      auto* v = FindStreamView(remote_id);
+      if (!v) {
+        res.ok = false;
+        res.data = {{"error", "Remote session is no longer active."}};
+        res.summary = "Session closed";
+        return res;
+      }
+      auto target = FindTerminalTab(*v, target_id);
+      if (!target) {
+        res.ok = false;
+        res.data = {{"error", "Terminal session not found: " + target_id}};
+        res.summary = "Session not found";
+        return res;
+      }
+      if (!ctx.owner_tab_id.empty()) {
+        if (auto owner = FindTerminalTab(*v, ctx.owner_tab_id)) {
+          owner->ai_focus_tab_id = target->id;
+        }
+      } else {
+        v->stream_ai_focus_tab_id = target->id;
+      }
+      SyncActiveTerminalAiUi(*v);
+      SyncTerminalTabsModel(*v);
+
+      std::string output;
+      std::string prompt;
+      if (target->session && tail_lines > 0) {
+        const auto r = target->session->Read(
+            "last_lines", tail_lines, caller_cursor_prefix + ":default");
+        output = r.output;
+        prompt = r.current_prompt;
+      } else if (target->session) {
+        prompt = target->session->CurrentLine();
+      }
+      res.ok = true;
+      res.data = {
+          {"switched_ai_focus", true},
+          {"user_view_changed", false},
+          {"your_working_target_id", target->id},
+          {"your_working_target_title", target->title},
+          {"user_visible_tab_id", v->human_active_terminal_tab_id},
+          {"running", target->session && target->session->IsRunning()},
+          {"terminal_owner", target->ai_control ? "ai" : "human"},
+          {"ai_write_allowed", target->ai_control},
+          {"idle_ms", target->session ? target->session->IdleMs() : 0},
+          {"current_prompt", prompt},
+          {"output", output},
+      };
+      res.summary = "AI working target -> " + target->title + " (" +
+                    target->id + ", user view unchanged)";
+      return res;
+    });
+  }
+
+  if (tool_name == "crossdesk_terminal_set_user_view") {
+    const std::string target_id = safe_args.value("session_id", "");
+    const std::string reason = safe_args.value("reason", "");
+    const bool also_switch_ai =
+        safe_args.value("also_switch_ai_focus", false);
+    return on_ui([this, &remote_id, &ctx, &target_id, &reason,
+                  also_switch_ai]() {
+      AiToolResult res;
+      auto* v = FindStreamView(remote_id);
+      if (!v) {
+        res.ok = false;
+        res.data = {{"error", "Remote session is no longer active."}};
+        res.summary = "Session closed";
+        return res;
+      }
+      auto target = FindTerminalTab(*v, target_id);
+      if (!target) {
+        res.ok = false;
+        res.data = {{"error", "Terminal session not found: " + target_id}};
+        res.summary = "Session not found";
+        return res;
+      }
+      std::string from_label = "AI";
+      if (!ctx.owner_tab_id.empty()) {
+        if (auto owner = FindTerminalTab(*v, ctx.owner_tab_id)) {
+          from_label = owner->title;
+          if (also_switch_ai) {
+            owner->ai_focus_tab_id = target->id;
+          }
+        }
+      } else if (also_switch_ai) {
+        v->stream_ai_focus_tab_id = target->id;
+      }
+      EnsureStreamTerminalWindow(*v, true);
+      std::string notice = from_label + " switched your view to " +
+                           target->title +
+                           (reason.empty() ? "" : (": " + reason));
+      SelectHumanTerminalTab(*v, target->id, notice);
+
+      std::string ai_target = v->stream_ai_focus_tab_id;
+      if (!ctx.owner_tab_id.empty()) {
+        if (auto owner = FindTerminalTab(*v, ctx.owner_tab_id)) {
+          ai_target = owner->ai_focus_tab_id;
+        }
+      }
+      res.ok = true;
+      res.data = {
+          {"user_view_switched", true},
+          {"user_visible_tab_id", target->id},
+          {"user_visible_tab_title", target->title},
+          {"also_switched_ai_focus", also_switch_ai},
+          {"your_working_target_id", ai_target},
+          {"notice", notice},
+      };
+      res.summary = "Switched user view -> " + target->title + " (" +
+                    target->id + ")";
+      return res;
+    });
+  }
+
+  if (tool_name == "crossdesk_terminal_send_message") {
+    const std::string to_id = safe_args.value("to_session_id", "");
+    const std::string body = safe_args.value("message", "");
+    const bool trigger_ai = safe_args.value("trigger_ai", false);
+    return on_ui([this, &remote_id, &ctx, &to_id, &body, trigger_ai]() {
+      AiToolResult res;
+      auto* v = FindStreamView(remote_id);
+      if (!v) {
+        res.ok = false;
+        res.data = {{"error", "Remote session is no longer active."}};
+        res.summary = "Session closed";
+        return res;
+      }
+      if (to_id.empty() || body.empty()) {
+        res.ok = false;
+        res.data = {{"error", "Both to_session_id and message are required."}};
+        res.summary = "Invalid message arguments";
+        return res;
+      }
+      const std::string from_id =
+          ctx.owner_tab_id.empty() ? std::string("stream_ai") : ctx.owner_tab_id;
+      std::string from_title = "Stream AI";
+      if (!ctx.owner_tab_id.empty()) {
+        if (auto owner = FindTerminalTab(*v, ctx.owner_tab_id)) {
+          from_title = owner->title;
+        }
+      }
+
+      std::vector<std::shared_ptr<TerminalTabSession>> targets;
+      if (to_id == "all") {
+        for (const auto& t : v->terminal_tabs) {
+          if (t && t->id != ctx.owner_tab_id) targets.push_back(t);
+        }
+      } else if (auto t = FindTerminalTab(*v, to_id)) {
+        targets.push_back(t);
+      }
+      if (targets.empty()) {
+        res.ok = false;
+        res.data = {{"error", "No matching target terminal session: " + to_id}};
+        res.summary = "Recipient not found";
+        return res;
+      }
+
+      json delivered = json::array();
+      for (const auto& target : targets) {
+        uint64_t msg_id = 0;
+        {
+          std::lock_guard lock(target->inbox_mutex);
+          msg_id = target->next_inbox_seq++;
+          target->inbox.push_back({msg_id, from_id, from_title, body, false});
+        }
+        target->ai_history.push_back(
+            {"tool", "From " + from_title + " (" + from_id + "): " + body,
+             "internal_message"});
+
+        bool woken = false;
+        std::string wake_note;
+        if (trigger_ai) {
+          if (target->id == ctx.owner_tab_id) {
+            wake_note = "same_session";
+          } else if (target->ai_busy) {
+            wake_note = "peer_busy";
+          } else if (ctx.inter_session_depth >= 4) {
+            wake_note = "max_depth_reached";
+          } else {
+            const std::string wake_prompt =
+                "[Internal message from " + from_title + " (" + from_id +
+                ")]: " + body;
+            StartTerminalAiChatTurn(*v, target->id, wake_prompt,
+                                    ctx.inter_session_depth + 1);
+            woken = true;
+          }
+        }
+        delivered.push_back({
+            {"session_id", target->id},
+            {"title", target->title},
+            {"message_id", msg_id},
+            {"triggered_ai", woken},
+            {"trigger_note", wake_note},
+        });
+      }
+      SyncActiveTerminalAiUi(*v);
+      SyncTerminalTabsModel(*v);
+      res.ok = true;
+      res.data = {{"delivered", delivered}, {"count", delivered.size()}};
+      res.summary = "Sent internal message to " +
+                    std::to_string(delivered.size()) + " session(s)";
+      return res;
+    });
+  }
+
+  if (tool_name == "crossdesk_terminal_read_messages") {
+    const std::string req_id = safe_args.value("session_id", "");
+    const bool unread_only = safe_args.value("unread_only", false);
+    const bool mark_read = safe_args.value("mark_read", true);
+    return on_ui([this, &remote_id, &ctx, &req_id, unread_only, mark_read]() {
+      AiToolResult res;
+      auto* v = FindStreamView(remote_id);
+      if (!v) {
+        res.ok = false;
+        res.data = {{"error", "Remote session is no longer active."}};
+        res.summary = "Session closed";
+        return res;
+      }
+      std::shared_ptr<TerminalTabSession> target =
+          req_id.empty()
+              ? (ctx.owner_tab_id.empty() ? ActiveHumanTerminalTab(*v)
+                                          : FindTerminalTab(*v, ctx.owner_tab_id))
+              : FindTerminalTab(*v, req_id);
+      if (!target) {
+        res.ok = false;
+        res.data = {{"error", "No matching terminal session found."}};
+        res.summary = "Session not found";
+        return res;
+      }
+      json msgs = json::array();
+      int unread_remaining = 0;
+      bool changed = false;
+      {
+        std::lock_guard lock(target->inbox_mutex);
+        for (auto& m : target->inbox) {
+          const bool was_read = m.read;
+          if (!unread_only || !was_read) {
+            msgs.push_back({
+                {"id", m.id},
+                {"from_session_id", m.from_tab_id},
+                {"from_title", m.from_title},
+                {"message", m.body},
+                {"was_read", was_read},
+            });
+          }
+          if (mark_read && !m.read) {
+            m.read = true;
+            changed = true;
+          }
+          if (!m.read) ++unread_remaining;
+        }
+      }
+      if (changed) SyncTerminalTabsModel(*v);
+      res.ok = true;
+      res.data = {
+          {"session_id", target->id},
+          {"title", target->title},
+          {"messages", msgs},
+          {"count", msgs.size()},
+          {"unread_remaining", unread_remaining},
+      };
+      res.summary = "Read " + std::to_string(msgs.size()) +
+                    " internal message(s)";
+      return res;
+    });
+  }
+
+  // --- Interactive Built-in Terminal MCP tools (read, watch, write, control) ---
   if (tool_name == "crossdesk_terminal_read" ||
-      tool_name == "crossdesk_terminal_write") {
-    const bool is_write = (tool_name == "crossdesk_terminal_write");
+      tool_name == "crossdesk_terminal_watch" ||
+      tool_name == "crossdesk_terminal_write" ||
+      tool_name == "crossdesk_terminal_control") {
+    const bool is_write = (tool_name == "crossdesk_terminal_write" ||
+                           tool_name == "crossdesk_terminal_control");
     const bool open_win = safe_args.value("open_window", is_write);
+    const std::string req_session_id = safe_args.value("session_id", "");
     const std::string cursor_id = safe_args.value("cursor_id", "default");
-    const std::string req_cmd = safe_args.value("command", "");
-    const std::string req_ctrl = safe_args.value("control", "none");
+    const std::string effective_cursor =
+        caller_cursor_prefix + ":" + (cursor_id.empty() ? "default" : cursor_id);
+    const bool include_screen = safe_args.value("include_screen", false);
+
+    std::string handover_reason;
+    if (tool_name == "crossdesk_terminal_write") {
+      const std::string req_cmd = safe_args.value("command", "");
+      const std::string req_ctrl = safe_args.value("control", "none");
+      handover_reason =
+          (req_ctrl != "none" && !req_ctrl.empty()) ? req_ctrl : req_cmd.substr(0, 48);
+    } else if (tool_name == "crossdesk_terminal_control") {
+      if (safe_args.contains("keys") && safe_args["keys"].is_array() &&
+          !safe_args["keys"].empty()) {
+        for (const auto& k : safe_args["keys"]) {
+          if (k.is_string()) {
+            if (!handover_reason.empty()) handover_reason += " ";
+            handover_reason += k.get<std::string>();
+          }
+        }
+      } else {
+        handover_reason = safe_args.value("key", "ctrl");
+      }
+      if (handover_reason.size() > 48) handover_reason.resize(48);
+    }
+
     struct TermHandle {
       bool valid = false;
       bool ai_control = false;
       bool handover_blocked = false;
+      int unread_inbox_count = 0;
+      std::string tab_id;
+      std::string tab_title;
       std::shared_ptr<SshTerminalSession> session;
       std::string error;
     };
-    const TermHandle handle = on_ui(
-        [this, &remote_id, is_write, open_win, &req_cmd, &req_ctrl]() {
-          TermHandle out;
-          auto* v = FindStreamView(remote_id);
-          if (!v) {
-            out.error = "Remote session is no longer active.";
-            return out;
-          }
-          out.ai_control = v->terminal_ai_control;
-          if (is_write && !v->terminal_ai_control) {
-            std::string err;
-            EnsureStreamTerminalStarted(*v, true, "", 0, &err);
-            if (v->terminal_window) {
-              std::string reason = (req_ctrl != "none" && !req_ctrl.empty())
-                                       ? req_ctrl
-                                       : req_cmd.substr(0, 48);
-              (*v->terminal_window)->set_ai_handover_reason(UiText(reason));
-              (*v->terminal_window)->set_ai_handover_requested(true);
-            }
-            out.valid = true;
-            out.handover_blocked = true;
-            out.session = v->terminal_session;
-            return out;
-          }
-          if (is_write || open_win) {
-            std::string err;
-            if (!EnsureStreamTerminalStarted(*v, open_win, "", 0, &err) &&
-                !err.empty()) {
-              out.error = err;
-            }
-          }
-          out.valid = true;
-          out.session = v->terminal_session;
+
+    const TermHandle handle = on_ui([this, &remote_id, &ctx, &req_session_id,
+                                     is_write, open_win, &handover_reason]() {
+      TermHandle out;
+      auto* v = FindStreamView(remote_id);
+      if (!v) {
+        out.error = "Remote session is no longer active.";
+        return out;
+      }
+      std::shared_ptr<TerminalTabSession> target;
+      if (!req_session_id.empty()) {
+        target = FindTerminalTab(*v, req_session_id);
+        if (!target) {
+          out.error = "Terminal session not found: " + req_session_id;
           return out;
-        });
+        }
+      } else {
+        std::string focus_id;
+        if (!ctx.owner_tab_id.empty()) {
+          if (auto owner = FindTerminalTab(*v, ctx.owner_tab_id)) {
+            focus_id = owner->ai_focus_tab_id.empty() ? owner->id
+                                                      : owner->ai_focus_tab_id;
+          }
+        } else {
+          focus_id = v->stream_ai_focus_tab_id;
+        }
+        if (!focus_id.empty()) {
+          target = FindTerminalTab(*v, focus_id);
+        }
+        if (!target) {
+          target = ActiveHumanTerminalTab(*v);
+        }
+      }
+
+      if (!target && (is_write || open_win)) {
+        std::string err;
+        target = CreateTerminalTab(*v, "", "", 0, false, true, open_win, &err);
+        if (!err.empty()) out.error = err;
+      } else if (target && (is_write || open_win) &&
+                 (!target->session || !target->session->IsRunning())) {
+        // Start disconnected target tab if requested to write/open.
+        if (target->id == v->human_active_terminal_tab_id) {
+          std::string err;
+          if (!EnsureStreamTerminalStarted(*v, open_win, target->user_override,
+                                           target->port_override, &err) &&
+              !err.empty()) {
+            out.error = err;
+          }
+        } else if (config_center_ && target->session) {
+          const std::string host = ResolveRemoteHostAddress(*v->session);
+          const auto ov = config_center_->GetDeviceHostOverride(
+              v->session->device_preference_key_);
+          const std::string u =
+              !target->user_override.empty()
+                  ? target->user_override
+                  : (ov.ssh_user.empty() ? config_center_->GetSshDefaultUser()
+                                         : ov.ssh_user);
+          const int p =
+              target->port_override > 0
+                  ? target->port_override
+                  : (ov.ssh_port > 0 ? ov.ssh_port
+                                     : config_center_->GetSshDefaultPort());
+          std::string err;
+          if (!target->session->Start(host, u, p, 100, 30, &err) && !err.empty()) {
+            out.error = err;
+          }
+          SyncTerminalTabsModel(*v);
+        }
+      } else if (target && open_win) {
+        EnsureStreamTerminalWindow(*v, true);
+      }
+
+      if (!target) {
+        out.valid = true;
+        return out;
+      }
+
+      out.valid = true;
+      out.tab_id = target->id;
+      out.tab_title = target->title;
+      out.ai_control = target->ai_control;
+      out.session = target->session;
+      {
+        std::lock_guard lock(target->inbox_mutex);
+        for (const auto& m : target->inbox) {
+          if (!m.read) ++out.unread_inbox_count;
+        }
+      }
+
+      if (is_write && !target->ai_control) {
+        EnsureStreamTerminalWindow(*v, true);
+        target->ai_handover_reason = handover_reason;
+        target->ai_handover_requested = true;
+        if (v->human_active_terminal_tab_id == target->id) {
+          SyncActiveTerminalAiUi(*v);
+        }
+        SyncTerminalTabsModel(*v);
+        out.handover_blocked = true;
+        return out;
+      }
+      return out;
+    });
 
     AiToolResult res;
     if (!handle.valid) {
       res.ok = false;
       res.data = {{"error", handle.error}};
-      res.summary = "Session closed";
+      res.summary = "Terminal lookup failed";
       return res;
     }
     if (handle.handover_blocked) {
       res.ok = false;
       res.data = {
           {"handover_required", true},
+          {"session_id", handle.tab_id},
+          {"title", handle.tab_title},
           {"terminal_owner", "human"},
           {"ai_write_allowed", false},
           {"error",
-           "Terminal handover required: Human currently owns terminal input "
-           "(inline mode). Ask the user to switch the terminal toolbar's "
-           "You|AI handover toggle to AI (or click 'Hand Over to AI' in the "
-           "terminal banner), then retry."}};
-      res.summary = "Handover required (Human owns terminal)";
+           "Terminal handover required on " + handle.tab_title + " (" +
+               handle.tab_id +
+               "): Human currently owns terminal input. Ask the user to switch "
+               "that tab's You|AI handover toggle to AI (or click 'Hand Over "
+               "to AI' in the terminal banner), then retry."}};
+      res.summary = "Handover required (" + handle.tab_title + ")";
       return res;
     }
     if (!handle.session) {
       res.ok = false;
       res.data = {
           {"error",
-           "No active terminal session yet. Call crossdesk_terminal_write or "
-           "crossdesk_ssh_open to start the interactive terminal."}};
+           "No active terminal session yet. Call crossdesk_terminal_write, "
+           "crossdesk_terminal_create_session, or crossdesk_ssh_open to start "
+           "the interactive terminal."}};
       res.summary = "Terminal not started";
       return res;
     }
 
-    if (!is_write) {
+    if (tool_name == "crossdesk_terminal_read") {
       const std::string mode = safe_args.value("mode", "since_last_pull");
       const int last_lines = safe_args.value("last_lines", 0);
-      const auto r = handle.session->Read(mode, last_lines, cursor_id);
+      const auto r = handle.session->Read(mode, last_lines, effective_cursor);
       res.ok = true;
       res.data = {
+          {"session_id", handle.tab_id},
+          {"title", handle.tab_title},
           {"running", r.running},
           {"terminal_owner", handle.ai_control ? "ai" : "human"},
           {"ai_write_allowed", handle.ai_control},
+          {"idle_ms", handle.session->IdleMs()},
+          {"unread_inbox_count", handle.unread_inbox_count},
           {"target", r.target},
           {"mode", r.mode},
           {"total_lines", r.total_lines},
@@ -6285,28 +7491,235 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
           {"current_prompt", r.current_prompt},
           {"output", r.output},
       };
+      if (include_screen) {
+        res.data["screen_tail"] = handle.session->ScreenText(40);
+      }
       res.summary = "Read " + std::to_string(r.new_lines_count) +
-                    " terminal lines (" + r.mode + ")";
+                    " lines [" + handle.tab_title + "]";
       return res;
     }
 
-    // Write command or control sequence to the live PTY and wait for incremental output.
+    if (tool_name == "crossdesk_terminal_watch") {
+      const int timeout_ms =
+          std::clamp(safe_args.value("timeout_ms", 10000), 200, 60000);
+      const int idle_ms =
+          std::clamp(safe_args.value("idle_ms", 1500), 0, 30000);
+      const std::string until_pattern =
+          safe_args.value("until_pattern", "");
+
+      const uint64_t base_rev = handle.session->Revision();
+      const uint64_t base_lines = handle.session->TotalLines();
+      bool saw_output = false;
+      bool matched_pattern = false;
+      std::string stop_reason = "timeout";
+
+      const auto start_tp = std::chrono::steady_clock::now();
+      const auto deadline = start_tp + std::chrono::milliseconds(timeout_ms);
+      auto last_status_tp = start_tp;
+
+      while (true) {
+        if (ctx.cancel_flag && ctx.cancel_flag->load()) {
+          stop_reason = "cancelled";
+          break;
+        }
+        const uint64_t cur_rev = handle.session->Revision();
+        if (cur_rev != base_rev) {
+          saw_output = true;
+        }
+        if (!until_pattern.empty() &&
+            handle.session->ContainsRecentOutputCaseInsensitive(base_lines,
+                                                                until_pattern)) {
+          matched_pattern = true;
+          stop_reason = "pattern_matched";
+          break;
+        }
+        if (!handle.session->IsRunning()) {
+          stop_reason = "session_ended";
+          break;
+        }
+        const int64_t cur_idle = handle.session->IdleMs();
+        if (saw_output && cur_idle >= idle_ms) {
+          stop_reason = "idle";
+          break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          stop_reason = "timeout";
+          break;
+        }
+        if (ctx.on_status &&
+            now - last_status_tp >= std::chrono::milliseconds(1000)) {
+          last_status_tp = now;
+          const auto secs =
+              std::chrono::duration_cast<std::chrono::seconds>(now - start_tp)
+                  .count();
+          ctx.on_status("Watching " + handle.tab_title + " (" +
+                        std::to_string(secs) + "s)…");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+
+      const auto elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - start_tp)
+              .count();
+      const bool output_changed = (handle.session->Revision() != base_rev);
+      const auto r =
+          handle.session->Read("since_last_pull", 500, effective_cursor);
+      res.ok = (stop_reason != "cancelled");
+      res.data = {
+          {"session_id", handle.tab_id},
+          {"title", handle.tab_title},
+          {"running", r.running},
+          {"terminal_owner", handle.ai_control ? "ai" : "human"},
+          {"ai_write_allowed", handle.ai_control},
+          {"stop_reason", stop_reason},
+          {"matched_pattern", matched_pattern},
+          {"elapsed_ms", elapsed_ms},
+          {"idle_ms", handle.session->IdleMs()},
+          {"output_changed", output_changed},
+          {"unread_inbox_count", handle.unread_inbox_count},
+          {"target", r.target},
+          {"total_lines", r.total_lines},
+          {"returned_from_line", r.returned_from_line},
+          {"returned_to_line", r.returned_to_line},
+          {"new_lines_count", r.new_lines_count},
+          {"truncated", r.truncated},
+          {"current_prompt", r.current_prompt},
+          {"output", r.output},
+      };
+      if (include_screen || (output_changed && r.new_lines_count == 0)) {
+        res.data["screen_tail"] = handle.session->ScreenText(40);
+      }
+      res.summary = "Watched " + handle.tab_title + " (" + stop_reason +
+                    ", " + std::to_string(r.new_lines_count) + " lines)";
+      return res;
+    }
+
+    // Write / Control require a running PTY session.
     if (!handle.session->IsRunning()) {
       res.ok = false;
-      res.data = {{"error", handle.error.empty()
+      res.data = {{"session_id", handle.tab_id},
+                  {"title", handle.tab_title},
+                  {"error", handle.error.empty()
                                 ? "SSH terminal session is not running."
                                 : handle.error}};
       res.summary = "Terminal disconnected";
       return res;
     }
 
-    // Advance cursor up to right before our input so we return only output caused
-    // by this command (unless there is unread output, which we leave cleanly).
+    if (tool_name == "crossdesk_terminal_control") {
+      std::vector<std::string> tokens;
+      if (safe_args.contains("keys") && safe_args["keys"].is_array() &&
+          !safe_args["keys"].empty()) {
+        for (const auto& k : safe_args["keys"]) {
+          if (k.is_string() && !k.get<std::string>().empty()) {
+            tokens.push_back(k.get<std::string>());
+          }
+        }
+      } else {
+        const std::string single_key = safe_args.value("key", "");
+        const int repeat = std::clamp(safe_args.value("repeat", 1), 1, 10);
+        if (!single_key.empty()) {
+          for (int i = 0; i < repeat; ++i) tokens.push_back(single_key);
+        }
+      }
+
+      if (tokens.empty()) {
+        res.ok = false;
+        res.data = {
+            {"error",
+             "Provide 'key' (e.g. ctrl_c, ctrl_z, ctrl_d, ctrl_backslash, "
+             "esc, up, down, enter) or non-empty 'keys' array."}};
+        res.summary = "No control key specified";
+        return res;
+      }
+
+      const int delay_ms = std::clamp(safe_args.value("delay_ms", 60), 0, 2000);
+      const int wait_ms = std::clamp(safe_args.value("wait_ms", 1000), 0, 15000);
+
+      handle.session->ScrollToBottom();
+      const uint64_t rev_before = handle.session->Revision();
+      json sent_keys = json::array();
+      for (size_t i = 0; i < tokens.size(); ++i) {
+        if (ctx.cancel_flag && ctx.cancel_flag->load()) {
+          res.ok = false;
+          res.data = {{"error", "Cancelled."}, {"sent_keys", sent_keys}};
+          res.summary = "Control cancelled";
+          return res;
+        }
+        std::string canonical;
+        if (!handle.session->SendKeyOrChar(tokens[i], &canonical)) {
+          res.ok = false;
+          res.data = {
+              {"sent_keys", sent_keys},
+              {"error",
+               "Unsupported or failed control key '" + tokens[i] +
+                   "'. Supported: ctrl_a..ctrl_z (ctrl_c, ctrl_z, ctrl_d, "
+                   "ctrl_l, ...), ctrl_backslash, ctrl_close_bracket, "
+                   "ctrl_space, esc, tab, shift_tab, enter, backspace, delete, "
+                   "up, down, left, right, home, end, page_up, page_down, "
+                   "f1..f12, alt_<key>, or a single printable character."}};
+          res.summary = "Invalid control key: " + tokens[i];
+          return res;
+        }
+        sent_keys.push_back(canonical.empty() ? tokens[i] : canonical);
+        if (i + 1 < tokens.size() && delay_ms > 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        }
+      }
+
+      const auto start_tp = std::chrono::steady_clock::now();
+      const auto deadline = start_tp + std::chrono::milliseconds(wait_ms);
+      uint64_t last_rev = rev_before;
+      auto last_change = start_tp;
+      while (std::chrono::steady_clock::now() < deadline) {
+        if (ctx.cancel_flag && ctx.cancel_flag->load()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const uint64_t cur_rev = handle.session->Revision();
+        if (cur_rev != last_rev) {
+          last_rev = cur_rev;
+          last_change = std::chrono::steady_clock::now();
+        } else if (last_rev != rev_before &&
+                   std::chrono::steady_clock::now() - last_change >=
+                       std::chrono::milliseconds(250)) {
+          break;
+        }
+      }
+
+      const auto r =
+          handle.session->Read("since_last_pull", 200, effective_cursor);
+      res.ok = true;
+      res.data = {
+          {"session_id", handle.tab_id},
+          {"title", handle.tab_title},
+          {"sent_keys", sent_keys},
+          {"running", r.running},
+          {"idle_ms", handle.session->IdleMs()},
+          {"unread_inbox_count", handle.unread_inbox_count},
+          {"target", r.target},
+          {"total_lines", r.total_lines},
+          {"returned_from_line", r.returned_from_line},
+          {"returned_to_line", r.returned_to_line},
+          {"new_lines_count", r.new_lines_count},
+          {"truncated", r.truncated},
+          {"current_prompt", r.current_prompt},
+          {"output", r.output},
+      };
+      if (include_screen) {
+        res.data["screen_tail"] = handle.session->ScreenText(40);
+      }
+      res.summary = "Sent " + sent_keys.dump() + " [" + handle.tab_title + "]";
+      return res;
+    }
+
+    // crossdesk_terminal_write
     const std::string command = safe_args.value("command", "");
     const bool press_enter = safe_args.value("press_enter", true);
     const std::string control = safe_args.value("control", "none");
     const int wait_ms = std::clamp(safe_args.value("wait_ms", 1200), 0, 15000);
 
+    handle.session->ScrollToBottom();
     const uint64_t rev_before = handle.session->Revision();
     bool wrote = false;
     if (control != "none" && !control.empty()) {
@@ -6316,7 +7729,8 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
     }
     if (!wrote) {
       res.ok = false;
-      res.data = {{"error", "Failed to write to terminal PTY."}};
+      res.data = {{"session_id", handle.tab_id},
+                  {"error", "Failed to write to terminal PTY."}};
       res.summary = "Terminal write failed";
       return res;
     }
@@ -6327,6 +7741,7 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
     uint64_t last_rev = rev_before;
     auto last_change = start_tp;
     while (std::chrono::steady_clock::now() < deadline) {
+      if (ctx.cancel_flag && ctx.cancel_flag->load()) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
       const uint64_t cur_rev = handle.session->Revision();
       if (cur_rev != last_rev) {
@@ -6339,13 +7754,18 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
       }
     }
 
-    const auto r = handle.session->Read("since_last_pull", 200, cursor_id);
+    const auto r =
+        handle.session->Read("since_last_pull", 200, effective_cursor);
     res.ok = true;
     res.data = {
         {"written", true},
+        {"session_id", handle.tab_id},
+        {"title", handle.tab_title},
         {"command", command},
         {"control", control},
         {"running", r.running},
+        {"idle_ms", handle.session->IdleMs()},
+        {"unread_inbox_count", handle.unread_inbox_count},
         {"target", r.target},
         {"total_lines", r.total_lines},
         {"returned_from_line", r.returned_from_line},
@@ -6355,9 +7775,12 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
         {"current_prompt", r.current_prompt},
         {"output", r.output},
     };
+    if (include_screen) {
+      res.data["screen_tail"] = handle.session->ScreenText(40);
+    }
     const std::string label =
         (control != "none" && !control.empty()) ? control : command.substr(0, 40);
-    res.summary = "Terminal `" + label + "` (" +
+    res.summary = "Terminal `" + label + "` [" + handle.tab_title + "] (" +
                   std::to_string(r.new_lines_count) + " new lines)";
     return res;
   }
@@ -6410,8 +7833,9 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
           p.terminal_id == "builtin" || p.terminal_id == "ghostty_vt") {
         std::string err;
         bool handover_blocked = false;
+        std::string tab_id;
         const bool started = on_ui([this, &remote_id, &p, &cmd, &err,
-                                    &handover_blocked]() {
+                                    &handover_blocked, &tab_id]() {
           auto* v = FindStreamView(remote_id);
           if (!v) {
             err = "Remote session is no longer active.";
@@ -6419,16 +7843,17 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
           }
           const bool ok =
               EnsureStreamTerminalStarted(*v, true, p.user, p.port, &err);
-          if (ok && !cmd.empty() && v->terminal_session) {
-            if (!v->terminal_ai_control) {
+          auto tab = ActiveHumanTerminalTab(*v);
+          if (tab) tab_id = tab->id;
+          if (ok && !cmd.empty() && tab && tab->session) {
+            if (!tab->ai_control) {
               handover_blocked = true;
-              if (v->terminal_window) {
-                (*v->terminal_window)
-                    ->set_ai_handover_reason(UiText(cmd.substr(0, 48)));
-                (*v->terminal_window)->set_ai_handover_requested(true);
-              }
+              tab->ai_handover_reason = cmd.substr(0, 48);
+              tab->ai_handover_requested = true;
+              SyncActiveTerminalAiUi(*v);
+              SyncTerminalTabsModel(*v);
             } else {
-              v->terminal_session->WriteInput(cmd, true);
+              tab->session->WriteInput(cmd, true);
             }
           }
           return ok;
@@ -6438,6 +7863,7 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
           res.data = {
               {"launched", true},
               {"builtin_terminal", true},
+              {"session_id", tab_id},
               {"handover_required", true},
               {"terminal_owner", "human"},
               {"host", p.host},
@@ -6452,6 +7878,7 @@ AiToolResult GuiApplication::ExecuteAiTool(const std::string& remote_id,
         res.data = started
                        ? json{{"launched", true},
                               {"builtin_terminal", true},
+                              {"session_id", tab_id},
                               {"host", p.host},
                               {"command", cmd}}
                        : json{{"error", err}};
@@ -6989,9 +8416,11 @@ void GuiApplication::SyncMacStreamTitlebar(StreamView& view) {
       }
     };
     cbs.on_tools_settings = [this, remote_id] {
-      if (auto* v = FindStreamView(remote_id)) {
-        v->window->invoke_open_tools_settings_tab(0);
-      }
+      slint::invoke_from_event_loop([this, remote_id] {
+        if (auto* v = FindStreamView(remote_id)) {
+          OpenStreamToolsSettings(*v, 0);
+        }
+      });
     };
     cbs.on_fullscreen = [this, remote_id] {
       if (auto* v = FindStreamView(remote_id)) {
@@ -7907,8 +9336,10 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
                        : (term_choice == 2 ? "ghostty" : "builtin");
   config_center_->SetDefaultTerminal(chosen_terminal);
   for (auto& [_, view] : ui_->streams) {
-    if (view.terminal_session) {
-      view.terminal_session->SetUseGhosttyVt(chosen_terminal == "ghostty_vt");
+    for (const auto& tab : view.terminal_tabs) {
+      if (tab && tab->session) {
+        tab->session->SetUseGhosttyVt(chosen_terminal == "ghostty_vt");
+      }
     }
     SyncStreamToolsState(view);
   }

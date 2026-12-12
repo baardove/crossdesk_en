@@ -85,17 +85,65 @@ const std::vector<ToolSpec>& GetToolSpecs() {
        "output.",
        R"({"type":"object","properties":{"user":{"type":"string"},"port":{"type":"integer"}},"additionalProperties":false})"},
       {"crossdesk_terminal_read",
-       "Read output from the live attached SSH terminal without pulling full "
+       "Read output from a live attached SSH terminal tab without pulling full "
        "history every time. Use mode='since_last_pull' (default) to fetch only "
        "new lines since your last pull, mode='last_lines' with last_lines=N to "
-       "pull the last N lines, or mode='history' for older history.",
-       R"({"type":"object","properties":{"mode":{"type":"string","enum":["since_last_pull","last_lines","history"]},"last_lines":{"type":"integer","minimum":1,"maximum":2000},"cursor_id":{"type":"string"},"open_window":{"type":"boolean"}},"additionalProperties":false})"},
+       "pull the last N lines, or mode='history' for older history. Optional "
+       "session_id targets a specific tab (defaults to this AI's focused tab).",
+       R"({"type":"object","properties":{"session_id":{"type":"string"},"mode":{"type":"string","enum":["since_last_pull","last_lines","history"]},"last_lines":{"type":"integer","minimum":1,"maximum":2000},"include_screen":{"type":"boolean"},"cursor_id":{"type":"string"},"open_window":{"type":"boolean"}},"additionalProperties":false})"},
+      {"crossdesk_terminal_watch",
+       "Surveil / monitor a running terminal process live without using "
+       "crossdesk_ssh_exec('sleep ...'). Waits until output settles for "
+       "idle_ms after new output, matches until_pattern, hits timeout_ms, the "
+       "session ends, or the user cancels. Read-only (always allowed regardless "
+       "of Human/AI handover).",
+       R"({"type":"object","properties":{"session_id":{"type":"string"},"timeout_ms":{"type":"integer","minimum":200,"maximum":60000},"idle_ms":{"type":"integer","minimum":0,"maximum":30000},"until_pattern":{"type":"string"},"include_screen":{"type":"boolean"},"cursor_id":{"type":"string"}},"additionalProperties":false})"},
       {"crossdesk_terminal_write",
-       "Enter a command or control sequence into the live attached SSH "
-       "terminal so it runs and displays live output on screen. Automatically "
-       "waits briefly and returns only the new output lines produced since "
-       "before the command.",
-       R"({"type":"object","properties":{"command":{"type":"string"},"press_enter":{"type":"boolean"},"control":{"type":"string","enum":["none","ctrl_c","ctrl_d","ctrl_l","tab"]},"wait_ms":{"type":"integer","minimum":0,"maximum":15000},"cursor_id":{"type":"string"},"open_window":{"type":"boolean"}},"additionalProperties":false})"},
+       "Enter a command or control sequence into a live attached SSH terminal "
+       "tab so it runs and displays live output on screen. Automatically waits "
+       "briefly and returns only the new output lines produced since before the "
+       "command.",
+       R"json({"type":"object","properties":{"session_id":{"type":"string"},"command":{"type":"string"},"press_enter":{"type":"boolean"},"control":{"type":"string","description":"Optional control/special key instead of text (e.g. none, ctrl_c, ctrl_z, ctrl_d, ctrl_backslash, ctrl_a..ctrl_z, esc, tab, enter, up, down, left, right)"},"wait_ms":{"type":"integer","minimum":0,"maximum":15000},"include_screen":{"type":"boolean"},"cursor_id":{"type":"string"},"open_window":{"type":"boolean"}},"additionalProperties":false})json"},
+      {"crossdesk_terminal_control",
+       "Interrupt or control a running terminal process with Ctrl keyboard "
+       "commands (ctrl_c, ctrl_z, ctrl_d, ctrl_backslash, ctrl_a..ctrl_z, "
+       "ctrl_l, ctrl_u, ctrl_k, ctrl_w, ctrl_x, ctrl_o, ctrl_s, ctrl_q, etc.) "
+       "or special keys (esc, tab, shift_tab, enter, backspace, delete, up, "
+       "down, left, right, home, end, page_up, page_down, f1..f12, alt_<key>), "
+       "or a keys sequence (which can include single characters like 'y', 'n', "
+       "'q'). Respects Human/AI handover lock.",
+       R"({"type":"object","properties":{"session_id":{"type":"string"},"key":{"type":"string"},"keys":{"type":"array","items":{"type":"string"}},"repeat":{"type":"integer","minimum":1,"maximum":10},"delay_ms":{"type":"integer","minimum":0,"maximum":2000},"wait_ms":{"type":"integer","minimum":0,"maximum":15000},"include_screen":{"type":"boolean"},"cursor_id":{"type":"string"}},"additionalProperties":false})"},
+      {"crossdesk_terminal_list_sessions",
+       "List all parallel SSH terminal tabs/sessions in the terminal window "
+       "with status, running state, AI busy/control state, which tab this AI "
+       "is focused on, which tab the human user currently sees, idle time, "
+       "unread internal messages, and recent output preview.",
+       R"({"type":"object","properties":{},"additionalProperties":false})"},
+      {"crossdesk_terminal_create_session",
+       "Open a new parallel SSH terminal tab with its own independent PTY and "
+       "AI session.",
+       R"({"type":"object","properties":{"title":{"type":"string"},"user":{"type":"string"},"port":{"type":"integer"},"switch_ai_focus":{"type":"boolean"},"switch_user_view":{"type":"boolean"}},"additionalProperties":false})"},
+      {"crossdesk_terminal_switch_session",
+       "Switch THIS AI session's active working terminal tab to session_id "
+       "WITHOUT changing which tab the human user sees on screen. Subsequent "
+       "read/watch/write/control calls without an explicit session_id target "
+       "this tab.",
+       R"({"type":"object","properties":{"session_id":{"type":"string"},"read_tail_lines":{"type":"integer","minimum":0,"maximum":200}},"required":["session_id"],"additionalProperties":false})"},
+      {"crossdesk_terminal_set_user_view",
+       "Switch which terminal tab the human user currently sees on screen "
+       "(separate from the AI's own working session). Optionally set "
+       "also_switch_ai_focus=true to also target it yourself.",
+       R"({"type":"object","properties":{"session_id":{"type":"string"},"reason":{"type":"string"},"also_switch_ai_focus":{"type":"boolean"}},"required":["session_id"],"additionalProperties":false})"},
+      {"crossdesk_terminal_send_message",
+       "Send an internal message from this terminal's AI session to another "
+       "terminal tab's AI session (or 'all' to broadcast). Set trigger_ai=true "
+       "to wake an idle peer AI session so parallel sessions can actively "
+       "coordinate.",
+       R"({"type":"object","properties":{"to_session_id":{"type":"string"},"message":{"type":"string"},"trigger_ai":{"type":"boolean"}},"required":["to_session_id","message"],"additionalProperties":false})"},
+      {"crossdesk_terminal_read_messages",
+       "Read internal messages sent to this terminal AI session (or a "
+       "specified session_id) by other parallel terminal AI sessions.",
+       R"({"type":"object","properties":{"session_id":{"type":"string"},"unread_only":{"type":"boolean"},"mark_read":{"type":"boolean"}},"additionalProperties":false})"},
       {"crossdesk_browser_open",
        "Open an HTTP/HTTPS URL on the remote host in the user's configured "
        "browser. Supports {host} placeholder (e.g. http://{host}:8080).",
@@ -365,7 +413,9 @@ std::string BuildSystemPrompt(const std::string& session_context,
       "browser.\n"
       "Guidelines:\n"
       "- Inspect the screen with crossdesk_screenshot before clicking UI coordinates.\n"
-      "- For interactive shell work, prefer crossdesk_terminal_read (with mode='since_last_pull' or mode='last_lines') to inspect output and crossdesk_terminal_write to run commands. Note the Human/AI terminal handover lock: reading is always allowed, while writing requires the user to switch the terminal's You|AI handover toggle to AI. If a write returns handover_required=true, ask the user to hand over terminal control rather than retrying in a loop.\n"
+      "- For interactive shell work, prefer crossdesk_terminal_read (with mode='since_last_pull' or mode='last_lines') and crossdesk_terminal_watch (to surveil long-running commands live until output settles or matches a pattern — NEVER use crossdesk_ssh_exec('sleep ...') to poll). Use crossdesk_terminal_write to run commands and crossdesk_terminal_control (ctrl_c, ctrl_z, ctrl_d, ctrl_backslash, esc, arrows, etc.) to interrupt or steer stuck/interactive processes.\n"
+      "- Note the Human/AI terminal handover lock per tab: reading and watching are always allowed, while writing or sending control keys requires the user to switch that tab's You|AI handover toggle to AI. If a write/control returns handover_required=true, ask the user to hand over terminal control rather than retrying in a loop.\n"
+      "- Multiple parallel SSH terminal tabs may exist, each with its own shell and AI session. Use crossdesk_terminal_list_sessions / crossdesk_terminal_create_session to inspect or open tabs, and crossdesk_terminal_send_message / crossdesk_terminal_read_messages to coordinate internally with peer tab AIs. To inspect or work in another tab silently without disrupting what the human sees, use crossdesk_terminal_switch_session (or pass session_id directly). Only use crossdesk_terminal_set_user_view when you specifically want to switch which tab the human user sees on screen.\n"
       "- Keep answers concise, clear, and action-oriented.\n"
       "- Never ask the user for passwords in chat.\n";
   if (!config.allow_control) {

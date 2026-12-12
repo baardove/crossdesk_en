@@ -146,7 +146,7 @@ export component GalleryView inherits Rectangle {
     callback toggle-fullscreen;
     // Keep long localized actions and the selection summary visible at 640px.
     private property <length> toolbar-button-padding: root.width < 720px ? 8px : 12px;
-    private property <length> view-controls-width: compact-toggle.width + 30px;
+    private property <length> view-controls-width: 24px;
     private property <length> view-controls-space: root.view-controls-width + 6px;
     in property <bool> window-active: true;
     in-out property <float> tile-width: 216;
@@ -1541,14 +1541,6 @@ export component GalleryView inherits Rectangle {
     view-controls := HorizontalLayout {
         x: parent.width - (root.simplified ? 12px : 29px) - self.width;
         y: toolbar.y; width: root.view-controls-width; height: toolbar.height; spacing: 6px;
-        compact-toggle := GalleryToolbarButton {
-            horizontal-padding: root.toolbar-button-padding;
-            primary: root.simplified;
-            alternate-text: GalleryStrings.texts[182];
-            text: root.simplified ? GalleryStrings.texts[182]
-                : GalleryStrings.texts[183];
-            clicked => { root.toggle-simplified(); }
-        }
         IconButton {
             width: 24px; height: 24px;
             border-radius: UiRadius.control;
