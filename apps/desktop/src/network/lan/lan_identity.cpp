@@ -23,6 +23,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
+#include "platform/windows/service/shared_identity.h"
 // clang-format on
 #else
 #include <arpa/inet.h>
@@ -54,8 +55,23 @@ bool IsHex(const std::string& text, size_t size) {
            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
          });
 }
+#ifdef _WIN32
+std::string Read(const std::filesystem::path& path) {
+  if (path.parent_path() == SharedHostIdentity::LanDirectory())
+    return SharedHostIdentity::ReadLanFile(path);
+  return private_file::Read(path);
+}
+
+void Write(const std::filesystem::path& path, const std::string& data) {
+  if (path.parent_path() == SharedHostIdentity::LanDirectory())
+    SharedHostIdentity::WriteLanFile(path, data);
+  else
+    private_file::Write(path, data);
+}
+#else
 using private_file::Read;
 using private_file::Write;
+#endif
 std::string BioText(BIO* bio) {
   char* data = nullptr;
   long size = BIO_get_mem_data(bio, &data);
@@ -124,6 +140,8 @@ nlohmann::json EncryptPassword(const std::string& password,
           {"data", Hex(data.data(), size + tail)},
           {"tag", Hex(tag.data(), 16)}};
 }
+constexpr std::string_view kPasswordAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
 std::string DecryptPassword(const nlohmann::json& record,
                             const std::string& key,
                             const std::string& context) {
@@ -163,7 +181,10 @@ std::string DecryptPassword(const nlohmann::json& record,
               size + tail == static_cast<int>(data.size()),
           "Cannot read saved LAN password");
   auto password = plain.value.substr(0, static_cast<size_t>(size + tail));
-  Require(ValidPassword(password), "Invalid saved LAN password");
+  // Historical authenticated profiles could contain 7–10 characters.
+  // Read them only so startup can replace them without losing the host identity.
+  Require(password.find_first_not_of(kPasswordAlphabet) == std::string::npos,
+          "Invalid saved LAN password");
   return password;
 }
 void CreateCertificate(const std::filesystem::path& key_path,
@@ -452,10 +473,8 @@ std::string RandomHex(size_t bytes) {
   return Hex(data.data(), bytes);
 }
 bool ValidPassword(const std::string& password) {
-  return password.size() >= 6 && password.size() <= 10 &&
-         password.find_first_not_of(
-             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy"
-             "z") == std::string::npos;
+  return password.size() == 6 &&
+         password.find_first_not_of(kPasswordAlphabet) == std::string::npos;
 }
 bool VerifyLanCertificate(X509* cert) {
   if (!cert || !X509_get0_pubkey(cert)) return false;
@@ -469,7 +488,15 @@ Identity::Identity(std::filesystem::path directory)
     : directory_(std::move(directory)) {}
 void Identity::Load() {
   DevicePassword::CheckSupport();
-  private_file::EnsureDirectory(directory_);
+#ifdef _WIN32
+  if (directory_ == SharedHostIdentity::LanDirectory()) {
+    // Provisioned explicitly by the elevated GUI. Never generate replacement
+    // credentials or change the machine ACL from a background process.
+    Require(!directory_.empty() && std::filesystem::exists(directory_ / "identity.json"),
+            "Missing machine LAN profile");
+  } else
+#endif
+    private_file::EnsureDirectory(directory_);
   const auto store = directory_ / "identity.json";
   if (!std::filesystem::exists(store)) {
     Require(!std::filesystem::exists(private_key()) &&
@@ -583,7 +610,7 @@ std::pair<std::string, nlohmann::json> Identity::GeneratePassword() {
 void Identity::SetPassword(const std::string& password,
                            const nlohmann::json& verifier) {
   Require(ValidPassword(password),
-          "LAN password must contain 6 to 10 ASCII letters or digits");
+          "LAN password must contain six ASCII letters or digits");
   Require(CurrentVerifier(verifier), "Invalid LAN password verifier");
   Secret key{PasswordKey(directory_, !state_.contains("password"))};
   auto next = state_;
@@ -604,7 +631,7 @@ std::string Identity::ReadPassword() const {
 }
 nlohmann::json Identity::RegisterPassword(const std::string& password) {
   Require(ValidPassword(password),
-          "LAN password must contain 6 to 10 ASCII letters or digits");
+          "LAN password must contain six ASCII letters or digits");
   const auto record = DevicePassword::Hash(password);
   Require(record.has_value(), "Cannot derive LAN password verifier");
   return {{"version", 3}, {"salt", record->salt}, {"hash", record->hash}};

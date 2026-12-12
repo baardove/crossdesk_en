@@ -28,6 +28,9 @@ public:
 
   bool UpgradeHistory();
   bool SelectHistoryServer();
+  std::shared_ptr<Thumbnail> HistoryForDirectory(const std::filesystem::path& directory);
+  std::shared_ptr<Thumbnail> HistoryForGateway(const std::string& host, int port);
+  std::filesystem::path HistoryDirectoryForGateway(const std::string& host, int port) const;
   void ApplyPreviewPreference();
   const std::filesystem::path& HistoryDirectory() const { return history_directory_; }
   int SaveRecentConnectionAliases() const;
@@ -44,7 +47,6 @@ public:
   // This must run when switching away from a self-hosted server so signal
   // callbacks are matched against the identity used by the replacement peer.
   bool ActivateCachedPublicIdentity();
-  void PersistSelfHostedIdentity(const char *client_id);
 
   // Password rotation is deliberately persisted in two phases. The active
   // credential remains usable while the pending credential records the value

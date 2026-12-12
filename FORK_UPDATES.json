@@ -3,6 +3,13 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.10-bom-0.1",
+      "version": "1.7.10-BOM-branch-0.1",
+      "title": "1.7.10-BOM-branch-0.1: CrossDesk 1.7.10 and original password rules",
+      "date": "2026-12-12",
+      "body": "CrossDesk 1.7.10 adds separate monitor windows, view-only connections, temporary invitations and two-way file drag and drop. Permanent device passwords now use exactly six ASCII letters or digits. Direct IP hosts generate a new password on startup if their previous password was longer. Check the host and update saved connections. Temporary invitations are never saved as permanent passwords.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.8-bom-0.18",
       "version": "1.7.8-BOM-branch-0.18",
       "title": "1.7.8-BOM-branch-0.18: Remove Compact Button from DeskHub",

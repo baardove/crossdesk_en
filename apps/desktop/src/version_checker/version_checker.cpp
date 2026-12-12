@@ -47,7 +47,7 @@ std::string ForkReleasesPageUrl() {
 void LogHttpError(const char* label, const httplib::Result& result) {
   LOG_WARN("Failed to fetch {}: error={}, message={}", label,
            static_cast<int>(result.error()), httplib::to_string(result.error()));
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+#if defined(CPPHTTPLIB_OPENSSL_SUPPORT) && defined(CPPHTTPLIB_VERSION_NUM)
   LOG_WARN("{} SSL error={}, OpenSSL error={}", label, result.ssl_error(),
            result.ssl_openssl_error());
 #endif
@@ -105,19 +105,19 @@ int ScoreAssetForPlatform(const std::string& raw_name,
       if (EndsWith(name, ".pkg")) return 100;
       if (EndsWith(name, ".dmg")) return 90;
     }
-  } else if (platform == "windows-x64") {
-    const bool is_win = name.find("win") != std::string::npos;
-    const bool is_x64 =
-        name.find("x64") != std::string::npos || name.find("x86_64") != std::string::npos;
-    const bool is_portable = name.find("portable") != std::string::npos;
-    if (is_win && is_x64 && !is_portable) {
-      if (EndsWith(name, ".exe")) return 100;
-      if (EndsWith(name, ".msi")) return 90;
-    }
-  } else if (platform == "windows-x64-portable") {
-    const bool is_win = name.find("win") != std::string::npos;
-    const bool is_portable = name.find("portable") != std::string::npos;
-    if (is_win && is_portable && EndsWith(name, ".zip")) return 100;
+  } else if (platform == "windows-x64" || platform == "windows-x86" ||
+             platform == "windows-x64-portable" || platform == "windows-x86-portable") {
+    const bool x64 = platform.find("x64") != std::string::npos;
+    const bool portable = EndsWith(platform, "-portable");
+    if (name.find("win") == std::string::npos ||
+        name.find("support") != std::string::npos ||
+        (name.find("portable") != std::string::npos) != portable) return 0;
+    const bool asset_x64 = name.find("x64") != std::string::npos ||
+                           name.find("x86_64") != std::string::npos;
+    if (x64 != asset_x64 || (!x64 && name.find("x86") == std::string::npos)) return 0;
+    if (portable) return EndsWith(name, ".zip") ? 100 : 0;
+    if (EndsWith(name, ".exe")) return 100;
+    if (EndsWith(name, ".msi")) return 90;
   } else if (platform == "linux-amd64" || platform == "linux-arm64") {
     const bool is_virtual = name.find("virtual-desktop") != std::string::npos;
     const bool is_arch =
@@ -256,7 +256,7 @@ void ConfigureClient(httplib::Client* cli) {
   cli->set_connection_timeout(5);
   cli->set_read_timeout(10);
   cli->set_write_timeout(5);
-  cli->set_max_timeout(15000);
+  cli->set_max_timeout(std::chrono::seconds(15));
   cli->set_follow_location(true);
 #if defined(CPPHTTPLIB_OPENSSL_SUPPORT) && defined(__linux__)
   ConfigureLinuxCaCerts(cli);
@@ -282,6 +282,10 @@ std::string CurrentPlatformKey() {
 std::optional<VersionInfo> ParseGitHubReleaseInfo(
     const nlohmann::json& release, const std::string& platform) {
   if (!release.is_object()) return std::nullopt;
+  for (const char* flag : {"draft", "prerelease"}) {
+    const auto value = release.find(flag);
+    if (value != release.end() && !value->is_boolean()) return std::nullopt;
+  }
   if (release.value("draft", false)) return std::nullopt;
 
   const std::string tag = ReadJsonString(release, "tag_name");
@@ -309,7 +313,6 @@ std::optional<VersionInfo> ParseGitHubReleaseList(
 
   std::optional<VersionInfo> prerelease_fallback;
   for (const auto& entry : releases) {
-    if (!entry.is_object() || entry.value("draft", false)) continue;
     auto parsed = ParseGitHubReleaseInfo(entry, platform);
     if (!parsed) continue;
     if (!entry.value("prerelease", false)) {
@@ -322,83 +325,62 @@ std::optional<VersionInfo> ParseGitHubReleaseList(
   return prerelease_fallback;
 }
 
-std::optional<VersionInfo> CheckUpdate() {
-  httplib::Client cli("https://api.github.com");
-  ConfigureClient(&cli);
-  const auto headers = GitHubHeaders();
-  const std::string platform = CurrentPlatformKey();
-  const std::string latest_path = "/repos/" + ForkRepo() + "/releases/latest";
-
-  auto res = cli.Get(latest_path, headers);
-  if (!res) {
-    LogHttpError("GitHub latest release", res);
-    return std::nullopt;
-  }
-
-  if (res->status == 200) {
-    try {
-      const auto release = nlohmann::json::parse(res->body);
-      auto info = ParseGitHubReleaseInfo(release, platform);
-      if (info) {
-        LOG_INFO("Fetched GitHub release from {}: latest_version={}, releaseDate={}",
-                 ForkRepo(), info->version, info->release_date);
-      } else {
-        LOG_WARN("GitHub release from {} did not contain a valid version tag",
-                 ForkRepo());
+UpdateCheckResult CheckUpdateViaProxy(const HttpProxyRoute& proxy) {
+  if (!proxy.valid) return UpdateCheckError::Failed;
+  const auto origin = std::string("https://") + kUpdateServerHost;
+  const auto path = "/repos/" + ForkRepo() + "/releases";
+  const auto platform = CurrentPlatformKey();
+  for (const bool list : {false, true}) {
+    const auto endpoint = path + (list ? "?per_page=10" : "/latest");
+    std::string body;
+    if (proxy.url.empty()) {
+      httplib::Client cli(origin);
+      ConfigureClient(&cli);
+      auto response = cli.Get(endpoint, GitHubHeaders());
+      if (!response) {
+        LogHttpError("GitHub release check", response);
+        if (response.error() == httplib::Error::SSLServerVerification ||
+            response.error() == httplib::Error::SSLServerHostnameVerification)
+          return UpdateCheckError::CertificateVerification;
+        return UpdateCheckError::Failed;
       }
-      return info;
-    } catch (const std::exception& e) {
-      LOG_WARN("Failed to parse GitHub release JSON: {}", e.what());
-      return std::nullopt;
-    }
-  }
-
-  if (res->status == 404) {
-    // Either only prereleases exist or no releases have been published on the fork yet.
-    const std::string list_path =
-        "/repos/" + ForkRepo() + "/releases?per_page=10";
-    auto list_res = cli.Get(list_path, headers);
-    if (!list_res) {
-      LogHttpError("GitHub releases list", list_res);
-      return std::nullopt;
-    }
-    if (list_res->status != 200) {
-      LOG_WARN("Failed to fetch GitHub releases list: HTTP status={}",
-               list_res->status);
-      return std::nullopt;
+      if (!list && response->status == 404) continue;
+      if (response->status != 200) return UpdateCheckError::Failed;
+      body = std::move(response->body);
+    } else {
+      const auto response = GetViaProxy(proxy, origin + endpoint, true, 15,
+          [&](const char* bytes, size_t length) {
+            if (length > 8 * 1024 * 1024 - body.size()) return false;
+            body.append(bytes, length);
+            return true;
+          });
+      if (response.certificate_error) return UpdateCheckError::CertificateVerification;
+      if (!list && response.status == 404) continue;
+      if (!response.ok) return UpdateCheckError::Failed;
     }
     try {
-      const auto releases = nlohmann::json::parse(list_res->body);
-      if (!releases.is_array()) return std::nullopt;
-      if (releases.empty()) {
-        LOG_INFO("No GitHub releases published yet for {}", ForkRepo());
+      const auto json = nlohmann::json::parse(body);
+      auto info = list ? ParseGitHubReleaseList(json, platform)
+                       : ParseGitHubReleaseInfo(json, platform);
+      if (info) return std::move(*info);
 #ifndef __OHOS__
-        const std::string current = updater::BuildVersion();
-        if (IsValidAppVersion(current)) {
-          VersionInfo up_to_date;
-          up_to_date.version = current;
-          up_to_date.download_url = ForkReleasesPageUrl();
-          return up_to_date;
-        }
+      if (list && json.is_array() && json.empty()) {
+        VersionInfo current;
+        current.version = updater::BuildVersion();
+        current.download_url = ForkReleasesPageUrl();
+        if (IsValidAppVersion(current.version)) return current;
+      }
 #endif
-        return std::nullopt;
-      }
-      auto info = ParseGitHubReleaseList(releases, platform);
-      if (info) {
-        LOG_INFO("Fetched GitHub release from {} list: latest_version={}, releaseDate={}",
-                 ForkRepo(), info->version, info->release_date);
-      }
-      return info;
-    } catch (const std::exception& e) {
-      LOG_WARN("Failed to parse GitHub releases list: {}", e.what());
-      return std::nullopt;
+    } catch (const nlohmann::json::exception&) {
+      LOG_WARN("Invalid GitHub release response");
     }
+    // GitHub may mark a mobile release or an alias as the repository latest.
+    // The releases list can still contain the current desktop release.
   }
-
-  LOG_WARN("Failed to fetch GitHub latest release for {}: HTTP status={}",
-           ForkRepo(), res->status);
-  return std::nullopt;
+  return UpdateCheckError::Failed;
 }
+
+UpdateCheckResult CheckUpdate() { return CheckUpdateViaProxy({}); }
 
 std::optional<std::vector<ForkUpdateMessage>> ParseForkUpdates(
     const nlohmann::json& json) {

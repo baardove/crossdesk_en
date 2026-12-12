@@ -18,7 +18,9 @@
 
 ## Overview
 
-**CrossDesk English Fork** (`baardove/crossdesk_en`) builds on upstream [CrossDesk](https://github.com/kunkundi/crossdesk) (`1.7.8`) and [MiniRTC](https://github.com/kunkundi/minirtc) to deliver an English-first desktop experience, Norwegian Bokmål localization, multi-gateway management, an embedded `libghostty-vt` SSH terminal with Host Tools, an integrated multi-provider AI Assistant, and a significantly upgraded DeskHub workspace.
+Permanent device passwords use exactly six ASCII letters or digits. Direct IP hosts with an older 7–10 character password generate a new one at startup. Check the password on the host and update your saved connections. Temporary invitations are separate and are never saved as permanent passwords.
+
+**CrossDesk English Fork** (`baardove/crossdesk_en`) builds on upstream [CrossDesk](https://github.com/kunkundi/crossdesk) (`1.7.10`) and [MiniRTC](https://github.com/kunkundi/minirtc) to deliver an English-first desktop experience, Norwegian Bokmål localization, multi-gateway management, an embedded `libghostty-vt` SSH terminal with Host Tools, an integrated multi-provider AI Assistant, and a significantly upgraded DeskHub workspace.
 
 [English Fork Features](#fork-features) · [Core Features](#features) · [Download and platforms](#download) · [Build guide](#build) · [Quick start](#quick-start) · [Terminal CLI](#cli) · [Agent / MCP](#mcp) · [Direct IP](#lan-direct) · [Trusted devices](#trusted-devices) · [Preview](#preview) · [User guide](docs/USER_GUIDE_EN.md) · [Self-hosting](#self-hosting) · [Documentation and feedback](#development) · [Upstream & License](#acknowledgements)
 
@@ -27,7 +29,7 @@
 ## English Fork Features
 
 - **English-First Experience & Norwegian Bokmål (`nb`) Localization:** English default UX out of the box, complete Norwegian Bokmål (`nb`) translations across Desktop, Android, iOS, HarmonyOS, and MCP UI, plus Linux sans-serif font auto-detection (`Inter`, `Ubuntu`, `Noto Sans`, `Cantarell`, `Liberation Sans`, `DejaVu Sans`, `FreeSans`) so Linux matches macOS and Windows typography.
-- **Multi-Gateway Manager & Per-Connection Gateway Selection:** Top-bar **Gateway** popup to save, enable or disable, edit, delete, and switch between multiple custom and self-hosted gateways. Remembers the gateway used per connection across recent devices and prompts whether to reuse it or choose another enabled gateway when reconnecting. Includes AES-GCM encrypted connection export/import and 6–10 character device password support.
+- **Multi-Gateway Manager & Per-Connection Gateway Selection:** Top-bar **Gateway** popup to save, enable or disable, edit, delete, and switch between multiple custom and self-hosted gateways. Remembers the gateway used per connection across recent devices and prompts whether to reuse it or choose another enabled gateway when reconnecting. Includes AES-GCM encrypted connection export/import and six-character device passwords.
 - **Built-in `libghostty-vt` True-Color SSH Terminal & Host Tools:** Native true-color Ghostty terminal viewport with Ghostty cursor rendering, selectable and copyable output (`Cmd+C` / `Ctrl+Shift+C` / `Cmd+A`), a top-bar terminal toggle, vertical resize handle, `$` toggle between inline direct terminal input and the command textbox, and an opaque dark-slate macOS terminal titlebar. Host Tools also add per-host browser bookmarks, external terminal and browser launcher detection, and device host overrides.
 - **Integrated AI Assistant & You/AI Terminal Handover:** In-session AI Assistant panel supporting **OpenAI, Claude (Anthropic), Gemini (Google), and Grok (xAI)** with dynamic model discovery, vision/screenshot tool calling, and a configurable **Max Tool Calls** limit with an interactive continue prompt. A **You/AI Terminal Handover** toggle enforces a mutual-exclusion lock so manual user typing and AI SSH commands never write to the terminal simultaneously.
 - **Enhanced DeskHub:** Connection-method handshaking (`LAN`, `VPN`, `IPv6`, `Direct`, `Gateway`), automatic remote deduplication by machine identity, and an expandable connection-method selector on device cards. Includes **Tiles / Cards / List** view modes, favorites pinning, retained recent connections, online/alive status badges, and direct quick-action controls.
@@ -38,7 +40,7 @@
 ## Core Features
 
 - **Cross-platform access:** control Windows, macOS, and Linux desktops from computers, browsers, or native iOS / Android clients. HarmonyOS PC and mobile clients are in development.
-- **Direct IP over LAN:** connect to a desktop from Android, iOS, HarmonyOS, or another desktop using an IP address, port, and 6–10 character password without a cloud signaling service. You can change the port, remember passwords, and view recent devices separately by mode.
+- **Direct IP over LAN:** connect to a desktop from Android, iOS, HarmonyOS, or another desktop using an IP address, port, and six-character password without a cloud signaling service. You can change the port, remember passwords, and view recent devices separately by mode.
 - **Terminal controller:** view and control remote desktops by device ID, with ANSI / Kitty / Sixel rendering, zoom and pan, persistent local command mode, a Pi extension, and a build independent of the desktop GUI.
 - **DeskHub:** live multi-device previews, groups, enlarged control, group input, batch file distribution, connection-method handshaking, deduplication, favorites, and Tiles / Cards / List views.
 - **Video and audio:** The default desktop setting prefers H.265 when both peers support it and falls back to H.264. You can also select AV1. Compatible Windows and CUDA-enabled Linux x86-64 systems can encode and decode AV1 in hardware. Supported Macs can decode it in hardware. Native mobile clients with hardware HEVC decoding can receive H.265. Web controllers can receive H.265 or AV1 when the browser supports the host's selected codec, with H.264 as the fallback. Session controls include remote audio, quality, capture rates up to 144 FPS on supported hosts, and remote display resolution.
@@ -81,6 +83,7 @@ The desktop client uses Xmake. Install Git, Xmake 3.1.1 or newer, and the toolch
 ```bash
 git clone --recurse-submodules https://github.com/baardove/crossdesk_en.git
 cd crossdesk_en
+git -C deps/submodules/minirtc apply ../../patches/minirtc-direct-compat.patch
 ```
 
 - **Desktop:** follow the [Windows](docs/BUILD_EN.md#windows), [macOS](docs/BUILD_EN.md#macos), or [Linux](docs/BUILD_EN.md#linux) steps to configure, build, and run. See the [full build guide](docs/BUILD_EN.md) for packaging, signing, and CI configuration. When running iterative local builds on this fork, pass `CROSSDESK_NO_BRANCH_BUMP=1` to `xmake build` after bumping `BRANCH_VERSION` so `branch_version.lua` preserves your target build number.
@@ -107,7 +110,7 @@ On a phone or tablet, paste the address shown by the host into **Device ID, IP o
 
 1. **Switch modes.** Open the desktop client on both computers. Click the top-left mode button to select **Direct IP mode**. If the button is hidden, select **Enable direct IP** under **Settings → General → Network** and save.
 2. **Enter the address.** On the controller, enter the host's displayed `IP:port`, for example `192.168.1.20:52888` or `[2001:db8::20]:52888`, and click **Connect**. Omitting the port uses **52888**; use the actual port shown on the host.
-3. **Enter the password.** Use the host's **6–10 character ASCII letter/digit password** shown in Direct IP mode. You can select **Remember password**. Switching modes also switches the recent device list.
+3. **Enter the password.** Use the host's **six-character ASCII letter/digit password** shown in Direct IP mode. You can select **Remember password**. Switching modes also switches the recent device list.
 
 The controller and host must be mutually reachable over a LAN or VPN. Internet access may be available or absent; direct sessions do not depend on a cloud signaling service. The main window lets you select the local IP, edit its port, and change the password. **Listen on all IP interfaces** is enabled by default for IPv4, IPv6, VPN, and other local interfaces on a shared port; change it under **Settings → General → Network**. Disabling **Enable direct IP** stops listeners, disconnects direct IP sessions, and hides the mode button. See the [direct IP guide](docs/USER_GUIDE_EN.md#lan-direct).
 

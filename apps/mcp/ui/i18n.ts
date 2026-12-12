@@ -90,6 +90,9 @@ export interface Strings {
   staleBanner: string;
   videoIdle: string;
   videoWaiting: string;
+  videoRecovering: string;
+  emptyVideoRecoveringTitle: string;
+  emptyVideoRecoveringDesc: (attempt: number, limit: number) => string;
   videoUnavailable: string;
   videoPreview: string;
   videoLive: string;
@@ -227,6 +230,9 @@ const en: Strings = {
   staleBanner: "Screen has not updated recently",
   videoIdle: "Standby",
   videoWaiting: "Waiting for frame",
+  videoRecovering: "Recovering video",
+  emptyVideoRecoveringTitle: "Recovering the remote video",
+  emptyVideoRecoveringDesc: (attempt, limit) => `First frame timed out. Retrying (${attempt}/${limit}).`,
   videoUnavailable: "Video unavailable",
   videoPreview: "Preview",
   videoLive: "Live",
@@ -310,7 +316,9 @@ const en: Strings = {
       "This browser does not support the video format. Use a browser with WebCodecs support.",
     VIDEO_UNAVAILABLE:
       "Video stream is temporarily unavailable. Try reloading, or open in a browser if embedded panels are restricted.",
+    VIDEO_FIRST_FRAME_TIMEOUT: "Timed out waiting for the first video frame. Reload the video to try again.",
     VIDEO_POLICY_BLOCKED: "Host security policy blocked the live video connection.",
+    server_restarting: "The signaling server is being upgraded.",
     VIDEO_INVALID: "Video format changed. Please reload the video.",
     VIDEO_LIMIT: "Maximum viewer panels reached. Close another panel first.",
     AUTH_FAILED: "Incorrect access password. Please try again.",
@@ -458,6 +466,9 @@ const nb: Strings = {
   staleBanner: "Skjermen har ikke blitt oppdatert nylig",
   videoIdle: "Klar",
   videoWaiting: "Venter på bilde",
+  videoRecovering: "Gjenoppretter bildet",
+  emptyVideoRecoveringTitle: "Gjenoppretter bildet fra fjernenheten",
+  emptyVideoRecoveringDesc: (attempt, limit) => `Første bilde kom ikke i tide. Prøver igjen (${attempt}/${limit}).`,
   videoUnavailable: "Video utilgjengelig",
   videoPreview: "Forhåndsvisning",
   videoLive: "Direkte",
@@ -541,7 +552,9 @@ const nb: Strings = {
       "Nettleseren støtter ikke dette videoformatet. Bruk en nettleser med WebCodecs-støtte.",
     VIDEO_UNAVAILABLE:
       "Videostrømmen er midlertidig utilgjengelig. Prøv å laste inn på nytt eller åpne i nettleseren.",
+    VIDEO_FIRST_FRAME_TIMEOUT: "Ventetiden på første videobilde utløp. Last inn bildet på nytt for å prøve igjen.",
     VIDEO_POLICY_BLOCKED: "Sikkerhetspolicy blokkerte direktevideotilkoblingen.",
+    server_restarting: "Signalserveren oppgraderes.",
     VIDEO_INVALID: "Videoformatet endret seg. Last inn bildet på nytt.",
     VIDEO_LIMIT: "Maks antall visningspaneler nådd. Lukk et annet panel først.",
     AUTH_FAILED: "Feil tilgangspassord. Prøv igjen.",
@@ -688,6 +701,9 @@ const zhCN: Strings = {
   staleBanner: "画面暂未更新",
   videoIdle: "待连接",
   videoWaiting: "等待画面",
+  videoRecovering: "正在恢复画面",
+  emptyVideoRecoveringTitle: "正在恢复远端画面",
+  emptyVideoRecoveringDesc: (attempt, limit) => `等待首帧超时，正在重试 (${attempt}/${limit}).`,
   videoUnavailable: "画面不可用",
   videoPreview: "预览",
   videoLive: "实时",
@@ -765,7 +781,9 @@ const zhCN: Strings = {
     VIDEO_UNSUPPORTED: "当前浏览器不支持此视频格式，请使用支持 WebCodecs 的浏览器。",
     VIDEO_UNAVAILABLE:
       "视频通道暂不可用。可重新加载画面；内嵌面板受限时请在浏览器中观看。",
+    VIDEO_FIRST_FRAME_TIMEOUT: "等待视频首帧超时。可重新加载画面。",
     VIDEO_POLICY_BLOCKED: "宿主的安全策略阻止了实时视频连接。",
+    server_restarting: "服务器升级中",
     VIDEO_INVALID: "视频格式发生变化，请重新加载画面。",
     VIDEO_LIMIT: "观看面板数量已达上限，请关闭其他面板。",
     AUTH_FAILED: "访问密码错误，请重新输入。",

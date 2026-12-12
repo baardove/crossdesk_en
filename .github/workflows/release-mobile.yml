@@ -120,7 +120,7 @@ jobs:
         run: |
           if [[ "${PLATFORM}" == "ios" ]]; then
             PLATFORM_NAME="iOS"
-            SIGNING_NOTE="The arm64 ZIP contains an unsigned app, source metadata, third-party sources and any generated dSYM. Sign the app before device installation."
+            SIGNING_NOTE="Sign the unsigned arm64 IPA with your own development identity before installing it on a device. The ZIP includes the app, source metadata, third-party source catalog and debug symbols."
           else
             PLATFORM_NAME="Android"
             SIGNING_NOTE="The arm64 Release APK is signed with the CrossDesk publishing key and can be installed directly. It includes source metadata, license documents and native build recipes."
@@ -134,6 +134,36 @@ jobs:
           Clone this tag with recursive submodules to obtain the corresponding source.
           [Source and rebuild instructions](https://github.com/${GITHUB_REPOSITORY}/blob/${SOURCE_SHA}/apps/${PLATFORM}/README.md).
           EOF
+
+      - name: Upload mobile artifact to download server
+        if: github.repository == 'kunkundi/crossdesk'
+        uses: burnett01/rsync-deployments@5.2
+        with:
+          switches: -avzr --progress --exclude=*.ipa
+          path: release/
+          remote_path: /var/www/html/downloads/
+          remote_host: ${{ secrets.SERVER_HOST }}
+          remote_user: ${{ secrets.SERVER_USER }}
+          remote_key: ${{ secrets.SERVER_KEY }}
+
+      - name: Download current version.json
+        if: github.repository == 'kunkundi/crossdesk'
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --retry 3 --max-time 30 \
+            -H 'Cache-Control: no-cache' \
+            https://version.crossdesk.cn/version.json -o current-version.json
+
+      - name: Verify public download and update mobile version.json
+        if: github.repository == 'kunkundi/crossdesk'
+        shell: bash
+        env:
+          RELEASE_NAME: ${{ env.PLATFORM == 'ios' && 'iOS' || 'Android' }} ${{ env.VERSION }}
+        run: |
+          python3 .github/scripts/update_version_manifest.py \
+            --current current-version.json --output version.json --artifacts release --verify-downloads \
+            --tag "${SOURCE_TAG}" --name "${RELEASE_NAME}" \
+            --notes "${RUNNER_TEMP}/mobile-release-notes.md"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -151,34 +181,8 @@ jobs:
           generate_release_notes: false
           body_path: ${{ runner.temp }}/mobile-release-notes.md
 
-      - name: Upload mobile artifact to download server
-        uses: burnett01/rsync-deployments@5.2
-        with:
-          switches: -avzr --progress
-          path: release/*
-          remote_path: /var/www/html/downloads/
-          remote_host: ${{ secrets.SERVER_HOST }}
-          remote_user: ${{ secrets.SERVER_USER }}
-          remote_key: ${{ secrets.SERVER_KEY }}
-
-      - name: Download current version.json
-        shell: bash
-        run: |
-          curl --fail --silent --show-error --retry 3 --max-time 30 \
-            -H 'Cache-Control: no-cache' \
-            https://version.crossdesk.cn/version.json -o current-version.json
-
-      - name: Update mobile version and download URL
-        shell: bash
-        env:
-          RELEASE_NAME: ${{ env.PLATFORM == 'ios' && 'iOS' || 'Android' }} ${{ env.VERSION }}
-        run: |
-          python3 .github/scripts/update_version_manifest.py \
-            --current current-version.json --output version.json --artifacts release \
-            --tag "${SOURCE_TAG}" --name "${RELEASE_NAME}" \
-            --notes "${RUNNER_TEMP}/mobile-release-notes.md"
-
       - name: Upload version.json to server
+        if: github.repository == 'kunkundi/crossdesk'
         uses: burnett01/rsync-deployments@5.2
         with:
           switches: -avzr
@@ -191,4 +195,7 @@ jobs:
       - name: Summarize release
         shell: bash
         run: |
-          echo "Published [${SOURCE_TAG}](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${SOURCE_TAG}), uploaded its ${PLATFORM} artifact to the download server, and updated version.json." >> "${GITHUB_STEP_SUMMARY}"
+          echo "Published [${SOURCE_TAG}](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${SOURCE_TAG})." >> "${GITHUB_STEP_SUMMARY}"
+          if [[ "${GITHUB_REPOSITORY}" == 'kunkundi/crossdesk' ]]; then
+            echo "Uploaded the ${PLATFORM} artifact to the download server and updated version.json." >> "${GITHUB_STEP_SUMMARY}"
+          fi

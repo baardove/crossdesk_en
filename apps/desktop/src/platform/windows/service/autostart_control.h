@@ -8,6 +8,7 @@
 #define _AUTOSTART_CONTROL_H_
 
 #include <optional>
+#include <functional>
 #include <string>
 
 namespace crossdesk {
@@ -29,12 +30,15 @@ struct WindowsServiceModeStatus {
 // carry the application's CROSSDESK_PORTABLE define.
 bool SupportsServiceAutostart();
 bool IsServiceAutostartEnabled();
+// Stop this installation for the current run, preserving its boot and logon entries.
+bool StopInstalledServiceForTrayExit();
 // True when the registration already matches `enabled`, so saving settings
 // does not stop, reinstall or re-register anything.
 bool ServiceAutostartMatches(bool enabled);
 // Shared GUI/CLI entry point; serializes service changes and preserves a
 // running host when the installed service already matches this executable.
-bool SetServiceAutostart(bool enabled, std::string& error);
+bool SetServiceAutostart(bool enabled, std::string& error,
+                         const std::function<bool(std::string&)>& attach_gui = {});
 
 WindowsServiceModeStatus QueryWindowsServiceModeStatus();
 // Enables/disables unattended background Service Mode without forcing the
@@ -46,7 +50,7 @@ bool UninstallWindowsServiceMode(std::string& error);
 
 // The running GUI already holds the client lease. The installer acquires it
 // before importing the previous user's device identity.
-bool MigrateServiceAutostart(bool running_gui);
+bool MigrateServiceAutostart(bool running_gui, std::string& error);
 
 }  // namespace crossdesk
 

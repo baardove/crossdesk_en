@@ -163,6 +163,8 @@ let usePreview = false;
 let videoStarting = false, videoFailed = false, videoEpoch = 0;
 let videoSession: string | undefined;
 let videoGeneration: number | undefined;
+const firstFrameRetryDelaysMs = [1000, 2000];
+let videoRetryCount = 0, videoRetryAt = 0;
 let imageAt = 0;
 let busy = false,
   polling = false,
@@ -287,6 +289,8 @@ function applyLanguage(lang: Language) {
       text("empty-title", s.emptyVideoFailedTitle);
       text("empty-description", s.emptyVideoFailedDesc);
     }
+  } else if (videoRetryCount) {
+    renderVideoRecovery();
   } else if (imageAt) {
     text("video-state", usePreview ? s.videoPreview : s.videoLive);
   }
@@ -651,7 +655,7 @@ function renderStatus(s: Data) {
     element("frame").hidden = true;
     element("empty").hidden = false;
   }
-  if (!imageAt && !videoFailed) {
+  if (!imageAt && !videoFailed && !videoRetryCount) {
     text("empty-title", connecting || connected ? tr.emptyConnectingTitle : lost ? tr.emptyEndedTitle : tr.emptyNotConnectedTitle);
     text("empty-description", connecting || connected ? tr.emptyConnectingDesc : lost ? tr.emptyEndedDesc : tr.emptyNotConnectedDesc);
     text("video-state", connecting || connected ? tr.videoWaiting : tr.videoIdle);
@@ -799,20 +803,43 @@ async function closePreview() {
   videoGeneration = undefined;
   videoStarting = videoFailed = false;
   panelNoticeKind = undefined;
+  videoRetryCount = videoRetryAt = 0;
   element("video-retry").hidden = true;
   element("video-browser").hidden = true;
   element("panel-status").hidden = true;
 }
+function renderVideoRecovery() {
+  const strings = t();
+  text("video-state", strings.videoRecovering);
+  element("video-state").dataset.state = "stale";
+  text("empty-title", strings.emptyVideoRecoveringTitle);
+  text("empty-description", strings.emptyVideoRecoveringDesc(videoRetryCount, firstFrameRetryDelaysMs.length));
+}
 async function startPreview() {
-  if (player || videoStarting || videoFailed || document.hidden || !invoke) return;
+  if (player || videoStarting || videoFailed || document.hidden || !invoke ||
+      status.state !== "ready" || performance.now() < videoRetryAt) return;
   const epoch = ++videoEpoch;
   videoSession = status.session_id;
   videoGeneration = status.generation;
   videoStarting = true;
   const failed = (error: Error) => {
     if (epoch !== videoEpoch) return;
+    if (!CROSSDESK_APPS && error.message === "VIDEO_FIRST_FRAME_TIMEOUT") {
+      const delay = firstFrameRetryDelaysMs[videoRetryCount];
+      if (delay !== undefined) {
+        // The timed-out player has stopped. The next eligible status poll
+        // obtains a fresh grant after checking the session and generation.
+        player = undefined;
+        audioPlayer.flush();
+        videoRetryAt = performance.now() + delay;
+        ++videoRetryCount;
+        element("video-retry").hidden = false;
+        renderVideoRecovery();
+        return;
+      }
+    }
     if (CROSSDESK_APPS && !usePreview &&
-        ["VIDEO_POLICY_BLOCKED", "VIDEO_UNAVAILABLE", "VIDEO_UNSUPPORTED"].includes(error.message)) {
+        ["VIDEO_POLICY_BLOCKED", "VIDEO_UNAVAILABLE", "VIDEO_FIRST_FRAME_TIMEOUT", "VIDEO_UNSUPPORTED"].includes(error.message)) {
       player?.stop();
       player = undefined;
       usePreview = true;
@@ -834,6 +861,10 @@ async function startPreview() {
   };
   const presented = (info: FrameInfo) => {
     if (epoch !== videoEpoch) return;
+    if (videoRetryCount) {
+      videoRetryCount = videoRetryAt = 0;
+      element("video-retry").hidden = true;
+    }
     humanInput.setFrame({ ...info, ...(info.sourceSize ?? {}) });
     imageAt = Date.now();
     element("frame").hidden = false;
@@ -898,7 +929,9 @@ async function poll() {
   if (polling || !invoke || !started || document.hidden || busy || controlBusy) return;
   polling = true;
   try {
+    const epoch = videoEpoch;
     const next = await invoke("status");
+    if (epoch !== videoEpoch) return;
     const nextKey = JSON.stringify(next);
     if (nextKey !== lastStatusKey) {
       lastStatusKey = nextKey;
@@ -917,7 +950,7 @@ async function poll() {
     const stale = !!imageAt && Date.now() - imageAt > 2000;
     element("stale").hidden = !stale;
     if (stale) {
-      text("video-state", t().videoWaiting);
+      if (!videoRetryCount && !videoFailed) text("video-state", t().videoWaiting);
       element("video-state").dataset.state = "stale";
       text("fps", "—");
       frameRate = "";

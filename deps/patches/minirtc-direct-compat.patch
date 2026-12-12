@@ -1,0 +1,43 @@
+diff --git a/src/ice/direct_ice_policy.h b/src/ice/direct_ice_policy.h
+index 8bd7f2c..5524ebd 100644
+--- a/src/ice/direct_ice_policy.h
++++ b/src/ice/direct_ice_policy.h
+@@ -68,8 +68,11 @@ inline std::optional<std::string> NormalizeDirectCandidate(
+   if (origin == DirectCandidateOrigin::Local && *candidate_address != expected)
+     return std::nullopt;
+   ip = DirectAddressString(expected);
+-  // This native-only protocol does not negotiate candidate extensions.
+-  if (input >> extra) return std::nullopt;
++  // Keep strict validation on local candidates, while ignoring trailing RFC 5245
++  // candidate extensions (e.g. generation 0, network-id) from remote peers for
++  // backward compatibility with older CrossDesk releases.
++  if (origin == DirectCandidateOrigin::Local && (input >> extra))
++    return std::nullopt;
+   return "a=" + foundation + " 1 UDP " + std::to_string(priority) + " " + ip +
+          " " + std::to_string(port) + " typ host";
+ }
+@@ -90,7 +93,10 @@ inline bool PrepareDirectSdp(std::string& sdp, const std::string& address,
+     if (has_cr) line.pop_back();
+     if (line.rfind("a=candidate:", 0) == 0) {
+       auto candidate = NormalizeDirectCandidate(line, address, origin);
+-      if (!candidate) return false;
++      if (!candidate) {
++        if (origin == DirectCandidateOrigin::Remote) continue;
++        return false;
++      }
+       candidates.insert(*candidate);
+       if (candidates.size() > 128) return false;
+       line = std::move(*candidate);
+diff --git a/src/pc/direct_peer.cpp b/src/pc/direct_peer.cpp
+index 39bb1c9..9882ce7 100644
+--- a/src/pc/direct_peer.cpp
++++ b/src/pc/direct_peer.cpp
+@@ -182,7 +182,7 @@ int PeerConnection::ReceiveDirect(const char* message, size_t size) {
+           j["candidate"].get<std::string>(),
+           connection_info_.direct_policy.remote_address,
+           DirectCandidateOrigin::Remote);
+-      if (!normalized) return fail();
++      if (!normalized) return 0;
+       if (!direct_candidates_.insert(*normalized).second) return 0;
+       if (direct_candidates_.size() > 128) return fail();
+       msg.new_candidate = std::move(*normalized);

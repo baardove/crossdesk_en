@@ -21,7 +21,7 @@ fi
 RAW_VERSION="${1:-}"
 if [[ -z "${RAW_VERSION}" ]]; then
     RAW_VERSION="$(sed -n 's/.*set_default("\([^"]*\)").*/\1/p' "${PROJECT_ROOT}/apps/desktop/xmake/options.lua" | head -n 1)"
-    RAW_VERSION="${RAW_VERSION:-1.7.8}"
+    RAW_VERSION="${RAW_VERSION:-1.7.10}"
 fi
 if [[ -f "${PROJECT_ROOT}/BRANCH_VERSION" ]]; then
     BRANCH_SUFFIX="$(tr -d '[:space:]' < "${PROJECT_ROOT}/BRANCH_VERSION")"
@@ -124,13 +124,12 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <string>${MACOS_MIN_VERSION}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>CrossDesk needs permission to send Apple events for remote control.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>CrossDesk needs Screen Recording permission to capture your screen.</string>
 </dict>
 </plist>
 EOF
+/usr/libexec/PlistBuddy -c "Merge '${PROJECT_ROOT}/apps/desktop/resources/macos/microphone_usage.plist'" "${CONTENTS_DIR}/Info.plist"
 
 xattr -cr "${APP_BUNDLE}" 2>/dev/null || true
 find "${APP_BUNDLE}" -name '._*' -delete
@@ -174,6 +173,7 @@ cat > build_pkg_resources/welcome.html <<EOF
 <body>
     <h1>Welcome to ${INSTALLER_TITLE}</h1>
     <p>CrossDesk requires macOS ${MACOS_MIN_VERSION} or later and will be installed in the Applications folder.</p>
+    <p>To use the controller microphone, select CrossDesk Microphone in your calling or recording app.</p>
     <p>On first launch, CrossDesk will guide you to grant required permissions in System Settings, including Accessibility, Screen Recording, and System Audio Recording.</p>
     <p>Normal upgrades of signed builds preserve existing permissions. When upgrading from an unsigned or ad-hoc build, quit the old version and launch the new one to migrate permissions. If anything goes wrong, you can retry later under Settings → System Permissions.</p>
     <p>After installation completes, open CrossDesk from the Applications folder.</p>
@@ -190,6 +190,7 @@ pkgbuild \
   --scripts build_pkg_scripts \
   build_pkg_temp/${APP_NAME}-component.pkg
 
+cp "${RESOURCES_DIR}/CrossDeskMicrophone.pkg" build_pkg_temp/CrossDeskMicrophone.pkg
 cat > build_pkg_temp/Distribution <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
@@ -204,12 +205,17 @@ cat > build_pkg_temp/Distribution <<EOF
     <choices-outline>
         <line choice="default">
             <line choice="${IDENTIFIER}"/>
+            <line choice="cn.crossdesk.microphone.driver"/>
         </line>
     </choices-outline>
     <choice id="default" title="${INSTALLER_TITLE}"/>
     <choice id="${IDENTIFIER}" title="${INSTALLER_TITLE}" visible="false">
         <pkg-ref id="${IDENTIFIER}"/>
     </choice>
+    <choice id="cn.crossdesk.microphone.driver" visible="false">
+        <pkg-ref id="cn.crossdesk.microphone.driver"/>
+    </choice>
+    <pkg-ref id="cn.crossdesk.microphone.driver" version="1">CrossDeskMicrophone.pkg</pkg-ref>
     <pkg-ref id="${IDENTIFIER}" version="${APP_VERSION}" onConclusion="none">crossdesk-component.pkg</pkg-ref>
 </installer-gui-script>
 EOF

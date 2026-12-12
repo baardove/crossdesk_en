@@ -213,6 +213,21 @@ int main() {
           parsed_mac->download_url.find("crossdesk-macos-arm64-1.7.7-BOM-branch-0.4.pkg") !=
               std::string::npos,
       true);
+  auto windows_release = gh_release;
+  for (const std::string name : {"crossdesk-win-x64-portable-1.zip",
+                                 "crossdesk-win-x86-portable-1.zip",
+                                 "crossdesk-win-x86-1.exe"}) {
+    windows_release["assets"].push_back({{"name", name},
+        {"browser_download_url", "https://github.com/baardove/crossdesk_en/releases/download/v1/" + name}});
+  }
+  for (const std::string platform : {"x86", "x64", "x86-portable", "x64-portable"}) {
+    const auto parsed = crossdesk::ParseGitHubReleaseInfo(windows_release, "windows-" + platform);
+    ok &= ExpectEqual("GitHub release selects matching Windows edition " + platform,
+        parsed && parsed->download_url.find("crossdesk-win-" + platform + "-") != std::string::npos, true);
+  }
+  ok &= ExpectEqual("invalid proxy never falls back to a direct update check",
+      std::holds_alternative<crossdesk::UpdateCheckError>(
+          crossdesk::CheckUpdateViaProxy({"", "", "", false})), true);
   const auto parsed_linux =
       crossdesk::ParseGitHubReleaseInfo(gh_release, "linux-amd64");
   ok &= ExpectEqual(
@@ -231,6 +246,26 @@ int main() {
   ok &= ExpectEqual(
       "GitHub release list skips draft and falls back to prerelease",
       parsed_list && parsed_list->version == "1.7.7-BOM-branch-0.4", true);
+
+  const auto mixed_list = nlohmann::json::array({
+      {{"tag_name", "ios-v1.7.10"}},
+      {{"tag_name", "latest"}},
+      {{"tag_name", false}},
+      {{"tag_name", "v1.7.10-BOM-branch-0.2"}, {"draft", "false"}},
+      {{"tag_name", "v1.7.10-BOM-branch-0.2"}, {"prerelease", nullptr}},
+      {{"tag_name", "v1.7.10-BOM-branch-0.2"}, {"prerelease", true}},
+      gh_release,
+  });
+  for (size_t i = 0; i < 5; ++i) {
+    ok &= ExpectEqual("non-desktop or malformed latest release is unusable",
+        crossdesk::ParseGitHubReleaseInfo(mixed_list.at(i), "macos-arm64").has_value(),
+        false);
+  }
+  const auto parsed_mixed = crossdesk::ParseGitHubReleaseList(mixed_list, "macos-arm64");
+  ok &= ExpectEqual("mixed releases list prefers the valid stable desktop release",
+      parsed_mixed && parsed_mac && parsed_mixed->version == parsed_mac->version &&
+          parsed_mixed->download_url == parsed_mac->download_url,
+      true);
 
   // Fork updates JSON feed parsing
   const nlohmann::json fork_feed = {

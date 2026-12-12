@@ -26,6 +26,8 @@
 #endif
 
 #include "private_file.h"
+#include "network/lan/lan_identity.h"
+#include "credential_store.h"
 #include "localization.h"
 #include "features/gallery/gallery_workspace.h"
 #include "signal_server_settings.h"
@@ -263,14 +265,29 @@ bool WriteFileAtomically(const std::filesystem::path &target,
 #endif
 }
 
+bool ValidDeviceIdentity(const std::string& identity) {
+  return identity.size() == 16 && identity[9] == '@' &&
+         identity.substr(0, 9).find_first_not_of("0123456789") == std::string::npos &&
+         lan::ValidPassword(identity.substr(10));
+}
+
+template <size_t Size>
+void SanitizeCachedIdentity(char (&identity)[Size]) {
+  const std::string value(identity, std::find(identity, identity + Size, '\0'));
+  if (ValidDeviceIdentity(value)) return;
+  const auto separator = value.find('@');
+  const auto id = value.substr(0, separator);
+  std::memset(identity, 0, Size);
+  if (id.size() == 9 && id.find_first_not_of("0123456789") == std::string::npos)
+    std::memcpy(identity, id.data(), id.size());
+}
+
 } // namespace
 
 SettingsManager::SettingsManager(GuiRuntime &owner) : owner_(owner) {}
 
 bool SettingsManager::ApplyHostIdentity(const std::string& identity, bool self_hosted) {
-  if (identity.size() != 16 || identity[9] != '@' ||
-      identity.substr(0, 9).find_first_not_of("0123456789") != std::string::npos)
-    return false;
+  if (!ValidDeviceIdentity(identity)) return false;
   std::lock_guard lock(cache_mutex_);
   ActivateIdentity(identity.c_str(), self_hosted);
   return SaveLocked() == 0;
@@ -347,9 +364,8 @@ bool SettingsManager::ReadV3Locked() {
     return false;
   }
 
-  loaded.base.client_id_with_password
-      [sizeof(loaded.base.client_id_with_password) - 1] = '\0';
-  loaded.base.self_hosted_id[sizeof(loaded.base.self_hosted_id) - 1] = '\0';
+  SanitizeCachedIdentity(loaded.base.client_id_with_password);
+  SanitizeCachedIdentity(loaded.base.self_hosted_id);
   loaded.pending_identity[sizeof(loaded.pending_identity) - 1] = '\0';
   loaded.pending_server_host[sizeof(loaded.pending_server_host) - 1] = '\0';
   loaded.pending_request_id[sizeof(loaded.pending_request_id) - 1] = '\0';
@@ -376,10 +392,8 @@ bool SettingsManager::ReadV2Locked() {
     return false;
   }
 #endif
-  cache_v2_
-      .client_id_with_password[sizeof(cache_v2_.client_id_with_password) - 1] =
-      '\0';
-  cache_v2_.self_hosted_id[sizeof(cache_v2_.self_hosted_id) - 1] = '\0';
+  SanitizeCachedIdentity(cache_v2_.client_id_with_password);
+  SanitizeCachedIdentity(cache_v2_.self_hosted_id);
   return true;
 }
 
@@ -405,7 +419,7 @@ int SettingsManager::Load() {
     owner_.language_button_value_ =
         static_cast<int>(owner_.config_center_->GetLanguage());
     owner_.video_encode_format_button_value_ =
-        static_cast<int>(owner_.config_center_->GetVideoEncodeFormat());
+        owner_.config_center_->GetVideoEncodeFormatIndex();
     owner_.enable_self_hosted_ = owner_.config_center_->IsSelfHosted();
     owner_.enable_autostart_ = owner_.config_center_->IsEnableAutostart();
     owner_.enable_daemon_ = owner_.config_center_->IsEnableDaemon();
@@ -475,9 +489,7 @@ int SettingsManager::Load() {
 #if !defined(__linux__) || defined(__OHOS__)
     cache_v1_file.read(reinterpret_cast<char *>(&cache_v1_), sizeof(cache_v1_));
 #endif
-    cache_v1_
-        .client_id_with_password[sizeof(cache_v1_.client_id_with_password) -
-                                 1] = '\0';
+    SanitizeCachedIdentity(cache_v1_.client_id_with_password);
 
     CopyString(cache_v2_.client_id_with_password,
                cache_v1_.client_id_with_password);
@@ -529,7 +541,8 @@ bool SettingsManager::LoadCachedSelfHostedIdentity() {
     const std::string id(owner_.self_hosted_id_,
                          at_pos - owner_.self_hosted_id_);
     CopyString(owner_.client_id_, id.c_str());
-    CopyString(owner_.password_saved_, at_pos + 1);
+    if (lan::ValidPassword(at_pos + 1)) CopyString(owner_.password_saved_, at_pos + 1);
+    else std::memset(owner_.password_saved_, 0, sizeof(owner_.password_saved_));
   }
   return true;
 }
@@ -549,7 +562,8 @@ bool SettingsManager::ActivateCachedPublicIdentity() {
     const std::string id(owner_.client_id_with_password_,
                          at_pos - owner_.client_id_with_password_);
     CopyString(owner_.client_id_, id.c_str());
-    CopyString(owner_.password_saved_, at_pos + 1);
+    if (lan::ValidPassword(at_pos + 1)) CopyString(owner_.password_saved_, at_pos + 1);
+    else std::memset(owner_.password_saved_, 0, sizeof(owner_.password_saved_));
   }
   return owner_.client_id_[0] != '\0';
 }
@@ -582,7 +596,7 @@ bool SettingsManager::StagePendingPasswordChange(
     const std::string &identity, bool self_hosted,
     const std::string &server_host, int server_port,
     const std::string &request_id) {
-  if (identity.empty() || identity.size() >= sizeof(cache_v3_.pending_identity) ||
+  if (!ValidDeviceIdentity(identity) ||
       server_host.empty() ||
       server_host.size() >= sizeof(cache_v3_.pending_server_host) ||
       server_port <= 0 || request_id.empty() ||
@@ -635,6 +649,7 @@ bool SettingsManager::PromotePendingPasswordChange() {
 
   const CacheV3 previous = cache_v3_;
   const std::string identity = cache_v3_.pending_identity;
+  if (!ValidDeviceIdentity(identity)) return false;
   const bool self_hosted = cache_v3_.pending_self_hosted;
   ActivateIdentity(identity.c_str(), self_hosted);
   std::memset(cache_v3_.pending_identity, 0,
@@ -677,22 +692,9 @@ bool SettingsManager::ClearPendingPasswordChange() {
   return true;
 }
 
-void SettingsManager::PersistSelfHostedIdentity(const char *client_id) {
-  if (!client_id) {
-    return;
-  }
-
-  std::lock_guard<std::mutex> lock(cache_mutex_);
-  CopyString(owner_.self_hosted_id_, client_id);
-  if (SaveLocked() != 0) {
-    LOG_ERROR("Failed to persist self-hosted identity atomically");
-  }
-}
-
 std::filesystem::path SettingsManager::ConfiguredHistoryDirectory() const {
   const auto [_, address, port] = GetSignalServerSettings(*owner_.config_center_);
-  return std::filesystem::path(owner_.cache_path_) / "recent_servers" /
-         Thumbnail::Digest(HistoryServerEndpoint(address, port));
+  return HistoryDirectoryForGateway(address, port);
 }
 
 bool SettingsManager::UpgradeHistory() try {
@@ -729,19 +731,20 @@ bool SettingsManager::UpgradeHistory() try {
 }
 
 bool SettingsManager::MoveLegacyHistory(const std::filesystem::path& directory) {
+  credential_store::ScopedAccess access(credential_store::ScopedAccess::Mode::Background);
   const std::filesystem::path root(owner_.cache_path_);
   Thumbnail destination((directory / "thumbnails").string(), owner_.aes128_key_, owner_.aes128_iv_);
   // Older versions encoded the entire record in the screenshot filename.
   if (legacy_history_->SetSavePreviews(false) != 0) return false;
   std::vector<std::pair<std::string, Thumbnail::RecentConnection>> records;
-  if (legacy_history_->LoadThumbnail(records) != 0) return false;
+  bool complete = legacy_history_->LoadForImport(records);
 
   const auto alias_file = "recent_connection_aliases.json";
   Aliases source_aliases, aliases;
   if (ReadAliases(root / alias_file, source_aliases) != 0 ||
       ReadAliases(directory / alias_file, aliases) != 0) return false;
-  for (auto& [source_id, record] : records) {
-    source_id = record.remote_id;
+  for (auto& [filename, record] : records) {
+    const auto source_id = record.remote_id;
     if (record.lan.address.empty()) continue;
     if (lan::IsIpAddress(record.lan.address))
       record.lan.address = lan::NormalizeAddress(record.lan.address);
@@ -758,18 +761,22 @@ bool SettingsManager::MoveLegacyHistory(const std::filesystem::path& directory) 
     std::filesystem::remove(root / alias_file);
   }
 
-  // LoadThumbnail returns newest first. Keep an existing destination record
-  // on retry, including when multiple legacy LAN IDs resolve to one endpoint.
-  for (const auto& [old_id, record] : records) {
-    const auto source = root / "thumbnails" / (old_id + ".json");
+  for (const auto& [filename, record] : records) {
+    const auto source = root / "thumbnails" / filename;
     const auto target = directory / "thumbnails" / (record.remote_id + ".json");
-    if (old_id == record.remote_id && !std::filesystem::exists(target)) {
-      std::filesystem::rename(source, target);
-    } else {
-      if (!destination.ImportRecord(record, std::filesystem::last_write_time(source))) return false;
+    const auto original_name = target.parent_path() / filename;
+    if (filename.compare(0, record.remote_id.size(), record.remote_id) == 0 &&
+        !std::filesystem::exists(target) && !std::filesystem::exists(original_name)) {
+      // Retain the original ciphertext in its server directory. An offline
+      // vault must not prevent this device from appearing in recent history.
+      std::filesystem::rename(source, original_name);
+    } else if (destination.ImportRecord(record, std::filesystem::last_write_time(source))) {
       std::filesystem::remove(source);
+    } else {
+      complete = false;
     }
   }
+  if (!complete) return false;
 
   const auto wall = root / "deskhub.json";
   if (std::filesystem::exists(wall)) {
@@ -796,16 +803,30 @@ bool SettingsManager::MoveLegacyHistory(const std::filesystem::path& directory) 
   return true;
 }
 
-bool SettingsManager::SelectHistoryServer() {
-  const auto directory = ConfiguredHistoryDirectory();
-  if (directory == history_directory_) return false;
+std::filesystem::path SettingsManager::HistoryDirectoryForGateway(const std::string& host, int port) const {
+  return std::filesystem::path(owner_.cache_path_) / "recent_servers" /
+      Thumbnail::Digest(HistoryServerEndpoint(host, port));
+}
+
+std::shared_ptr<Thumbnail> SettingsManager::HistoryForGateway(const std::string& host, int port) {
+  return HistoryForDirectory(HistoryDirectoryForGateway(host, port));
+}
+
+std::shared_ptr<Thumbnail> SettingsManager::HistoryForDirectory(const std::filesystem::path& directory) {
   auto& store = history_stores_[directory];
   if (!store) {
     store = std::make_shared<Thumbnail>((directory / "thumbnails").string(),
                                         owner_.aes128_key_, owner_.aes128_iv_);
     store->SetSavePreviews(owner_.config_center_->IsSaveRemotePreviews());
   }
-  owner_.thumbnail_ = store;
+  return store;
+}
+
+bool SettingsManager::SelectHistoryServer() {
+  const auto directory = ConfiguredHistoryDirectory();
+  if (directory == history_directory_) return false;
+  const auto [_, address, port] = GetSignalServerSettings(*owner_.config_center_);
+  owner_.thumbnail_ = HistoryForGateway(address, port);
   history_directory_ = directory;
   ReadAliases(directory / "recent_connection_aliases.json", recent_connection_aliases_);
   return true;
@@ -900,6 +921,7 @@ std::string SettingsManager::RecentConnectionDisplayName(
       connection.remote_host_name != "unknown") {
     return connection.remote_host_name;
   }
+  if (!connection.controller_id.empty()) return connection.controller_id;
   if (!connection.lan.address.empty())
     return lan::FormatEndpoint(connection.lan.address, connection.lan.port);
   return connection.remote_id;

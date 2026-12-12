@@ -1,1 +1,2 @@
 "NSLocalNetworkUsageDescription" = "CrossDesk bruker lokalnettet til å finne enheter og opprette direkte P2P-fjernstyringstilkoblinger.";
+"NSMicrophoneUsageDescription" = "Når du slår på deling, sender CrossDesk lyd fra denne mikrofonen til den tilkoblede datamaskinen.";

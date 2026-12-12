@@ -35,9 +35,9 @@ enum class StartupChange {
   service_mode_disable
 };
 
-bool ApplyServiceAutostart(StartupChange change,
-                           std::optional<bool> start_gui_on_login,
-                           std::string& error) {
+bool ApplyServiceAutostart(StartupChange change, std::optional<bool> start_gui_on_login,
+                           std::string& error,
+                           const std::function<bool(std::string&)>& attach_gui = {}) {
   error.clear();
   const bool migrate = change == StartupChange::migrate_at_install ||
                        change == StartupChange::migrate_in_gui;
@@ -67,12 +67,15 @@ bool ApplyServiceAutostart(StartupChange change,
   if (is_disable) {
     // Disarm the host without stopping the lock-screen service used by GUI
     // sessions. A missing service/binary must not prevent disabling startup.
-    bool ok = SetUnattendedEnabled(false) && SetCrossDeskServiceAutoStart(false);
-    if (ok && (change == StartupChange::disable || start_gui_on_login == false)) {
-      ok = platform::RemoveInstalledAutostart("CrossDesk");
-    }
-    if (ok) return true;
-    error = "Could not disable background Service Mode";
+    if (!SetUnattendedEnabled(false))
+      error = "Could not save the unattended startup preference";
+    else if (!SetCrossDeskServiceAutoStart(false))
+      error = "Could not change the Windows service to manual startup";
+    else if ((change == StartupChange::disable || start_gui_on_login == false) &&
+             !platform::RemoveInstalledAutostart("CrossDesk"))
+      error = "Could not remove the user-session login task";
+    else
+      return true;
     return false;
   }
 
@@ -92,7 +95,9 @@ bool ApplyServiceAutostart(StartupChange change,
       return false;
     }
     if (previous == true) {
-      if (!platform::MigrateLegacyAutostart("CrossDesk")) {
+      // Only the installed copy owning the boot service may rebind this
+      // user's existing logon task after an installer or GUI service repair.
+      if (!platform::MigrateInstalledAutostart("CrossDesk", IsServiceAutostartEnabled())) {
         error = "Could not update the existing login entry";
         return false;
       }
@@ -131,7 +136,7 @@ bool ApplyServiceAutostart(StartupChange change,
     return false;
   }
   platform::SingleInstanceGuard bootstrap_client;
-  if (change != StartupChange::migrate_in_gui && !SharedHostIdentity::GuiPresent() &&
+  if (change != StartupChange::migrate_in_gui && !attach_gui && !SharedHostIdentity::GuiPresent() &&
       bootstrap_client.TryAcquire(platform::InstanceRole::kClient, error) !=
           platform::InstanceResult::kAcquired) {
     error = "Enable Service Mode from the running GUI settings, or close the GUI first";
@@ -144,45 +149,74 @@ bool ApplyServiceAutostart(StartupChange change,
     error = "Could not query Windows service startup configuration";
     return false;
   }
-  const bool current = IsSharedIdentityServiceConfigured() &&
+  std::optional<DWORD> previous_version;
+  if (!QuerySharedIdentityVersion(previous_version)) {
+    error = "Could not read the unattended startup preference";
+    return false;
+  }
+  const bool current = previous_version == 1 &&
                        registration == ServiceRegistrationState::current;
-  ConfigCenter source(config.string());
-  if (!SharedHostIdentity::Prepare(paths.GetCachePath(), paths.GetConfigPath() / "trusted-devices",
-                                   source.ExportSharedHostConfig(), error)) return false;
+  const ConfigCenter source(config, ConfigCenter::LoadMode::ReadOnly);
+  // Older dual-mode installations may have no direct-IP credentials yet.
+  if (source.IsIpDirectOnly() || (source.IsIpDirectEnabled() &&
+      std::filesystem::exists(paths.GetConfigPath() / "lan" / "password-key", file_error))) {
+    try {
+      SharedHostIdentity::PrepareLanProfile(paths.GetConfigPath() / "lan");
+    } catch (const std::exception& failure) {
+      error = failure.what();
+      return false;
+    }
+  }
+  std::string initial_snapshot;
+  if (!SharedHostIdentity::PrepareInitialSnapshot(paths.GetCachePath(),
+          paths.GetConfigPath() / "trusted-devices", source.ExportSharedHostConfig(),
+          source.IsIpDirectOnly(), initial_snapshot, error)) return false;
   if (!current && registration != ServiceRegistrationState::not_installed &&
       !StopCrossDeskService(20000)) {
     error = "Could not stop the old service to configure shared identity";
     return false;
   }
   ResolveVirtualDisplayMode();  // Persist the console mode while enabling boot startup.
-  const bool update_gui_autostart =
-      change == StartupChange::enable || start_gui_on_login.has_value();
-  const bool desired_gui_autostart =
-      change == StartupChange::enable || start_gui_on_login.value_or(false);
-  const auto sync_gui_autostart = [&]() -> bool {
-    if (!update_gui_autostart) return true;
-    return desired_gui_autostart
-        ? platform::EnableAutostart("CrossDesk", executable)
-        : platform::RemoveInstalledAutostart("CrossDesk");
+  const bool update_service = !current || start_type != SERVICE_AUTO_START;
+  bool preference_attempted = false;
+  const auto finish_setup = [&] {
+    // The GUI owns its existing connection until the service and logon task
+    // are ready. Its temporary claim is released if first publication fails.
+    if (attach_gui && !attach_gui(error)) return false;
+    preference_attempted = true;
+    if (!SetUnattendedEnabled(true)) {
+      error = "Could not save the unattended startup preference";
+      return false;
+    }
+    return SharedHostIdentity::CommitInitialSnapshot(initial_snapshot, error);
   };
-  if (SetUnattendedEnabled(true) &&
-      ((current && start_type == SERVICE_AUTO_START) || InstallCrossDeskService(service.wstring())) &&
-      StartCrossDeskService() &&
-      (migrate || sync_gui_autostart())) return true;
+  if (update_service && !InstallCrossDeskService(service.wstring(), SERVICE_AUTO_START)) {
+    error = "Could not register the Windows service for boot startup";
+  } else if (!StartAndWaitForCrossDeskService()) {
+    error = "The Windows service did not start or respond";
+  } else if ((migrate || (change == StartupChange::service_mode_enable && !start_gui_on_login))
+                 ? finish_setup()
+                 : (start_gui_on_login == false
+                        ? platform::RemoveInstalledAutostart("CrossDesk") && finish_setup()
+                        : platform::EnableAutostart("CrossDesk", executable, finish_setup))) {
+    return true;
+  } else if (error.empty()) {
+    error = "Could not configure the user-session login task";
+  }
 
-  const bool restored_flag = SetUnattendedEnabled(previous);
-  const bool restored_start = SetCrossDeskServiceAutoStart(start_type == SERVICE_AUTO_START);
-  if (!restored_flag || !restored_start)
-    LOG_ERROR("Could not restore the previous unattended startup configuration");
-  error = "Could not enable background Service Mode";
+  if (preference_attempted && !RestoreUnattendedPreference(previous, previous_version))
+    LOG_ERROR("Could not restore the previous unattended startup preference");
+  if (update_service && !SetCrossDeskServiceStartType(start_type))
+    LOG_ERROR("Could not restore the previous Windows service start type");
   return false;
 }
 
 }  // namespace
 
-bool SetServiceAutostart(bool enabled, std::string& error) {
+bool SetServiceAutostart(bool enabled, std::string& error,
+                         const std::function<bool(std::string&)>& attach_gui) {
   return ApplyServiceAutostart(enabled ? StartupChange::enable : StartupChange::disable,
-                               std::nullopt, error);
+                               std::nullopt, error, attach_gui);
 }
 
 bool SetWindowsServiceMode(bool enabled, std::optional<bool> start_gui_on_login,
@@ -236,8 +270,7 @@ bool UninstallWindowsServiceMode(std::string& error) {
   return true;
 }
 
-bool MigrateServiceAutostart(bool running_gui) {
-  std::string error;
+bool MigrateServiceAutostart(bool running_gui, std::string& error) {
   if (ApplyServiceAutostart(running_gui ? StartupChange::migrate_in_gui
                                        : StartupChange::migrate_at_install,
                             std::nullopt, error)) return true;

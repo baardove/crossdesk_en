@@ -31,8 +31,6 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
   auto& screen = *platform.adapter;
   stream->window().set_size(slint::LogicalSize({1280, 720}));
   stream->set_video_settings_enabled(true);
-  // Exercise the Windows toolbar, including shortcuts and privacy controls.
-  stream->set_secure_attention_supported(true);
   stream->set_privacy_visible(true);
   stream->show();
   const int top = int(stream->get_video_area_top());
@@ -60,8 +58,6 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
   stream->on_scroll_input([&](float, float, float, float) { ++remote_scrolls; });
   int selected_display = -1;
   stream->on_switch_display([&](int index) { selected_display = index; });
-  std::string shortcut;
-  stream->on_send_shortcut([&](slint::SharedString text) { shortcut = text; });
   int video_changes = 0;
   stream->on_change_video_settings([&](int quality, int rate, int policy) {
     stream->set_video_quality_index(quality);
@@ -80,18 +76,11 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
   // New sessions start with only the logo. Reveal the toolbar through its
   // normal gesture before testing the buttons to the right of the logo.
   screen.Click(19, top + 19);
-  constexpr int display_x = 43, shortcut_x = 75, file_x = 203, video_x = 235;
+  // View-only occupies one toolbar slot before the file and video controls.
+  constexpr int file_x = 171, video_x = 235;
   for (int repeat = 0; repeat < 2; ++repeat) {
-    screen.Click(display_x + 14, top + 19);
-    if (!Check(screen.Light(display_x + 5, top + 128), "Display menu must fully open without pointer movement")) return false;
-    screen.Click(display_x + 53, top + 94, 4);
-    if (!Check(selected_display == 1 && screen.Black(display_x + 5, top + 128),
-               "Display selection must survive live refresh and close the menu")) return false;
-    screen.Click(shortcut_x + 14, top + 19);
-    if (!Check(screen.Light(shortcut_x + 5, top + 102), "Shortcut menu must open without pointer movement")) return false;
-    screen.Click(shortcut_x + 31, top + 94, 4);
-    if (!Check(shortcut == "Win+L" && screen.Black(shortcut_x + 5, top + 102),
-               "Shortcut selection must close the menu immediately")) return false;
+    screen.Click(124, top / 2, 4);
+    if (!Check(selected_display == 1, "Title bar display selection must survive live refresh")) return false;
     screen.Click(video_x + 14, top + 19);
     if (!Check(stream->get_video_menu_open() && screen.Light(video_x + 4, top + 210),
                "Video settings menu must fully open without pointer movement")) return false;
@@ -172,36 +161,50 @@ bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   // The first row uses the same CompactComboBox as codec/capture settings.
   const int combo_x = int(width / 2 + 100);
   const int combo_y = int(settings_y + 150);
-  const int popup_y = int(settings_y + 164);
-  const auto combo_closed = screen.Region(combo_x - 35, popup_y + 2, 60, 60);
+  constexpr int option_height = 23, popup_padding = 4;
+  const int language_count = int(main->get_language_options()->row_count());
+  const int popup_height = language_count * option_height + 2 * popup_padding;
+  // A full language list is shifted up to stay within the minimum-size window.
+  const int popup_y = std::min(int(settings_y + 168), int(height) - popup_height);
+  const int popup_sample_y = popup_y + 2 * option_height + 2 * popup_padding;
+  const auto combo_closed = screen.Region(combo_x - 35, popup_sample_y, 60, 60);
   screen.Click(combo_x, combo_y);
-  if (!Check(screen.Region(combo_x - 35, popup_y + 2, 60, 60) != combo_closed,
+  if (!Check(screen.Region(combo_x - 35, popup_sample_y, 60, 60) != combo_closed,
              "Settings dropdown must animate open without pointer movement")) return false;
   screen.Key(slint::platform::key_codes::Escape);
-  if (!Check(screen.Region(combo_x - 35, popup_y + 2, 60, 60) == combo_closed,
+  if (!Check(screen.Region(combo_x - 35, popup_sample_y, 60, 60) == combo_closed,
              "Escape must dismiss the settings dropdown")) return false;
   screen.Click(combo_x, combo_y);
-  screen.Click(combo_x, popup_y + 34, 4);
+  screen.Click(combo_x, popup_y + popup_padding + option_height + option_height / 2, 4);
   if (!Check(main->get_language_index() == 1, "Settings dropdown must apply a selected row")) return false;
   // A session starting while a codec menu is open disables the setting.
   // Existing popup rows must not remain actionable after that transition.
-  const int codec_y = int(settings_y + 224);
+  const auto backend_options = main->get_slint_backend_options();
+  const bool has_backend_options = backend_options && backend_options->row_count() > 0;
+  const int general_rows = 2 + has_backend_options + main->get_immersive_fullscreen_available();
+  const int codec_y = int(settings_y + 188) + general_rows * 36;
+  const int codec_popup_y = codec_y + 18;
+  const auto codec_closed = screen.Region(combo_x - 20, codec_popup_y + 4, 40, 60);
   screen.Click(combo_x, codec_y);
+  if (!Check(screen.Region(combo_x - 20, codec_popup_y + 4, 40, 60) != codec_closed,
+             "Codec options must open before the session disables them")) return false;
   main->set_settings_session_active(true);
   screen.Settle();
-  screen.Click(combo_x, codec_y + 48, 4);
+  if (!Check(screen.Region(combo_x - 20, codec_popup_y + 4, 40, 60) == codec_closed,
+             "A disabled codec dropdown must clear its popup without pointer movement")) return false;
+  screen.Click(combo_x, codec_popup_y + popup_padding + option_height + option_height / 2, 4);
   if (!Check(main->get_codec_index() == 0,
              "A disabled codec dropdown must close and reject its stale options")) return false;
   main->set_settings_session_active(false);
   screen.Click(width / 2 + 32, settings_y + 412);
   if (!Check(!main->get_settings_open(), "Settings Cancel must close the dialog immediately")) return false;
   screen.Click(width - 38, 20);
-  screen.Click(width - 78, 86, 4);
+  screen.Click(width - 78, 160, 4);
   if (!Check(main->get_messages_open(), "Messages must open directly from the application menu")) return false;
   screen.Key(slint::platform::key_codes::Escape);
   if (!Check(!main->get_messages_open(), "Escape must dismiss Messages")) return false;
   screen.Click(width - 38, 20);
-  screen.Click(width - 78, 132, 4);
+  screen.Click(width - 78, 197, 4);
   if (!Check(main->get_about_open(), "About must open directly from the application menu")) return false;
   screen.Key(slint::platform::key_codes::Escape);
   return Check(!main->get_about_open(), "Escape must dismiss About");
@@ -321,9 +324,9 @@ bool VerifyGalleryPopups(RenderTestPlatform& platform) {
                "DeskHub network dialog must close completely without pointer movement")) return false;
   }
   // Open the add menu, leave the pointer on it, then select its first row.
-  const auto menu_closed = screen.Region(490, 42, 220, 60);
-  screen.Click(680, 24);
-  if (!Check(screen.Region(490, 42, 220, 60) != menu_closed,
+  const auto menu_closed = screen.Region(565, 42, 210, 60);
+  screen.Click(755, 24);
+  if (!Check(screen.Region(565, 42, 210, 60) != menu_closed,
              "DeskHub add menu must appear without pointer movement")) return false;
   screen.Click(600, 55, 4);
   if (!Check(wall->get_gallery_adding(), "Add menu must open the device dialog")) return false;

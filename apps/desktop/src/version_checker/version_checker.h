@@ -9,6 +9,8 @@
 
 #include <nlohmann/json_fwd.hpp>
 #include <app_version.h>
+#include <variant>
+#include "network/https_proxy.h"
 
 #include <optional>
 #include <string>
@@ -29,7 +31,12 @@ std::optional<VersionInfo> ParseGitHubReleaseInfo(
     const nlohmann::json& release, const std::string& platform = "");
 std::optional<VersionInfo> ParseGitHubReleaseList(
     const nlohmann::json& releases, const std::string& platform = "");
-std::optional<VersionInfo> CheckUpdate();
+inline constexpr char kUpdateServerHost[] = "api.github.com";
+enum class UpdateCheckError { Failed, CertificateVerification };
+using UpdateCheckResult = std::variant<UpdateCheckError, VersionInfo>;
+
+UpdateCheckResult CheckUpdate();
+UpdateCheckResult CheckUpdateViaProxy(const HttpProxyRoute& proxy);
 
 std::optional<std::vector<ForkUpdateMessage>> ParseForkUpdates(
     const nlohmann::json& json);

@@ -4,14 +4,26 @@
 
 Build dependencies, configuration, packaging, and signing are organized by platform below. Prebuilt packages are available from [downloads](../README.md#download).
 
-After cloning, run build and packaging commands from the repository root. The [Xmake options](../apps/desktop/xmake/options.lua) and [CI workflow](../.github/workflows/build.yml) define the build configuration. `1.4.3` is an example version for local builds; change both the configuration value and packaging argument together so the app and package versions match.
+Clone the English fork and apply its MiniRTC compatibility patch once per freshly checked-out submodule revision.
+
+```sh
+git clone --recurse-submodules https://github.com/baardove/crossdesk_en.git
+cd crossdesk_en
+git -C deps/submodules/minirtc apply ../../patches/minirtc-direct-compat.patch
+```
+
+For an existing checkout, initialize missing submodules with `git submodule update --init --recursive` before applying the patch. Run the build and packaging commands from the repository root with Python 3 available.
+
+The checked-out [Xmake options](../apps/desktop/xmake/options.lua) supply the desktop base version, and [BRANCH_VERSION](../BRANCH_VERSION) supplies the fork suffix. Run `python3 scripts/version.py check` to validate the version and release history. The packaging examples use the full version from `python3 scripts/version.py show branch --field full`. Set `CROSSDESK_NO_BRANCH_BUMP=1` when compiling an existing checkout version or iterating after a release bump. When preparing a new fork update, run `python3 scripts/version.py bump branch` once and add its entry to [FORK_UPDATES.json](../FORK_UPDATES.json) before building.
+
+The embedded Ghostty SSH terminal is optional. Its local prebuilt `libghostty-vt` dependency is Git-ignored. On macOS, supply the archive and `Headers` under `deps/thirdparty/libghostty-vt/ghostty-vt.xcframework/macos-arm64_x86_64/`. On Linux x86-64, use `deps/thirdparty/libghostty-vt/linux-x86_64/` with the archive and `include/`, or install the library and headers under `/usr/local`. Desktop builds can proceed without this dependency.
 
 ## Build requirements
 
 The default configuration builds the desktop client. Use `--CROSSDESK_BUILD_DESKTOP=n --CROSSDESK_BUILD_CLI=y` for the terminal controller alone, or enable both options to build both clients. See the [CLI guide](../apps/cli/README.md) (Chinese) for dependency preparation, usage and installation.
 
 - Git, [Xmake](https://xmake.io/guide/quick-start.html) (3.1.1 or newer for both desktop and mobile), and the platform toolchain listed below.
-- The build scripts use Xmake to manage **CMake 3.x (≥ 3.21, < 4.0)**, **Rust 1.92.0**, and other dependencies. The first build downloads tools and source archives. See the [Slint package configuration](../deps/thirdparty/slint/xmake.lua) for the constraints.
+- The build scripts use Xmake to manage **CMake 3.x (≥ 3.21, < 4.0)**, **Rust 1.95.0**, and other dependencies. The first build downloads tools and source archives. See the [Slint package configuration](../deps/thirdparty/slint/xmake.lua) for the constraints.
 
 The HarmonyOS Slint desktop port compiles the shared desktop UI and application logic; see its [PC installation and permission guide (Chinese)](../apps/harmony/desktop-port/README.md) (API 26). The separate ArkUI phone / tablet project is documented in the [HarmonyOS guide (Chinese)](../apps/harmony/README.md). Use the respective scripts instead of reconfiguring the desktop root project.
 
@@ -20,31 +32,53 @@ The HarmonyOS Slint desktop port compiles the shared desktop UI and application 
 Install Visual Studio 2022 with the **Desktop development with C++** workload, Windows SDK, and **C++ Clang Compiler for Windows** component, plus Xmake. Windows x64 builds use clang-cl for libyuv to enable SIMD conversion and scaling; the application still uses MSVC. In a developer PowerShell, run:
 
 ```powershell
-git clone --recurse-submodules https://github.com/kunkundi/crossdesk.git
-cd crossdesk
-xmake f -c -p windows -a x64 -m release --CROSSDESK_VERSION=1.4.3 --USE_CUDA=false -y
+$env:CROSSDESK_NO_BRANCH_BUMP = "1"
+xmake f -c -p windows -a x64 -m release --USE_CUDA=false -y
 xmake b -vy crossdesk
 xmake r crossdesk
 ```
 
 Use `release` for performance measurements; `debug` keeps symbols and disables application compiler optimizations.
 
-Installer packaging also uses NSIS. Copy the repository's [nsProcess.dll](../apps/desktop/scripts/windows/nsProcess.dll) into NSIS's `Plugins/x86-unicode` directory and ensure `makensis` is on `PATH`. After building Release, run:
+To build the x86 portable client for 32-bit Windows 10 on an x64 build machine:
 
 ```powershell
-.\apps\desktop\scripts\windows\pkg_x64.ps1 1.4.3
+xmake f -c -p windows -a x86 -m release --CROSSDESK_PORTABLE=true --USE_CUDA=false -y
+xmake b crossdesk
+.\build\windows\x86\release\crossdesk.exe
 ```
 
-See the [Windows packaging script](../apps/desktop/scripts/windows/pkg_x64.ps1) and [CI workflow](../.github/workflows/build.yml) for the full process. Manual deployment must retain the runtime libraries, both service helpers and the `usbmmidd_v2` driver folder (copied into the output directory by xmake after the build); see [Windows Service](../README.md#windows-service).
+Distribute the EXEs, DLLs, `usbmmidd_v2` folder, and `VBCABLE_Driver_Pack46.zip` from that output directory together. High-band privacy masking requires an x64 process.
+
+Installer packaging requires NSIS with `makensis` on `PATH`. To build the x86 installer with the updater and Windows service, use a separate output directory for the non-portable build:
+
+```powershell
+xmake f -c -p windows -a x86 -m release -o build/installer --CROSSDESK_PORTABLE=false --USE_CUDA=false -y
+xmake b crossdesk
+$forkVersion = (python scripts/version.py show branch --field full).Trim()
+.\apps\desktop\scripts\windows\pkg.ps1 -Arch x86 -Version $forkVersion -BuildRoot build/installer
+```
+
+The installer is written to `apps/desktop/scripts/windows/crossdesk-win-x86-<full-version>.exe`. For the x64 installer, use `x64` in both architecture arguments. See the [Windows packaging script](../apps/desktop/scripts/windows/pkg.ps1) and [CI workflow](../.github/workflows/build.yml) for the full process. Manual deployment must retain the runtime libraries, both service helpers and the `usbmmidd_v2` driver folder (copied into the output directory by xmake after the build); see [Windows Service](../README.md#windows-service).
+
+After a portable build, use the same script to create `crossdesk-win-x86-portable-<full-version>.zip`.
+
+```powershell
+$forkVersion = (python scripts/version.py show branch --field full).Trim()
+.\apps\desktop\scripts\windows\pkg.ps1 -Arch x86 -Version $forkVersion -Portable
+```
+
+The build workflow publishes tagged desktop releases to the English fork’s GitHub Releases. Only x64 enables CUDA.
+
+The manual `sign_windows_test` option submits both installers for test signing. Before using it for both architectures, sync the SignPath project's artifact configuration with the [repository XML](../apps/desktop/scripts/windows/signpath-installer.xml) so it accepts the `arch` and `version` parameters.
 
 ## macOS
 
 Install Xcode and its command-line tools, plus Xmake, then run:
 
 ```bash
-git clone --recurse-submodules https://github.com/kunkundi/crossdesk.git
-cd crossdesk
-xmake f -c -m release --target_minver=14.0 --CROSSDESK_VERSION=1.4.3 --USE_CUDA=false -y
+export CROSSDESK_NO_BRANCH_BUMP=1
+xmake f -c -m release --target_minver=14.0 --USE_CUDA=false -y
 xmake b -vy crossdesk
 xmake r crossdesk
 ```
@@ -53,16 +87,16 @@ The current CI sets macOS 14.0 as the minimum target for both Intel and Apple Si
 
 ```bash
 # Apple Silicon
-./apps/desktop/scripts/macos/pkg_arm64.sh 1.4.3
+./apps/desktop/scripts/macos/pkg_arm64.sh "$(python3 scripts/version.py show branch --field full)"
 # Intel
-./apps/desktop/scripts/macos/pkg_x64.sh 1.4.3
+./apps/desktop/scripts/macos/pkg_x64.sh "$(python3 scripts/version.py show branch --field full)"
 ```
 
 The scripts create an `.app` and `.pkg` containing the Slint runtime. Release updates can normally retain Screen Recording, Accessibility and other grants when they use Developer ID signing from the same team, the same bundle ID and compatible code signing requirements. Use a consistent application path when testing host functionality.
 
 Developer ID installers inspect the old app in `preinstall`. For unsigned or ad-hoc builds, they atomically record a migration marker at `/Library/Application Support/CrossDesk/permission-migration.json` on the target volume. After installation, quit the old app and launch the new version. The Developer ID app migrates Accessibility and Screen Recording in the background for the current user. The marker also supports offline target volumes and users who log in later.
 
-Per-service progress is stored in `~/Library/Application Support/CrossDesk/PermissionMigration/progress.json` for each user. Completed services and valid grants are preserved. Failed or interrupted services can be retried from **Settings → System permissions → Retry migration**. Choose **Later** to continue using the app while migration is running or needs attention. Affected host features become available after authorization. Failure to record the installer marker is logged and installation continues. For stale grants from earlier installations or changes between certificate signing identities, see [macOS permission repair](FAQ.md#repair-macos-permissions).
+Per-service progress is stored in `~/Library/Application Support/cn.crossdesk.app/PermissionMigration/progress.json` for each user. On first use of this path, the app imports existing progress from the old directory. Completed services and valid grants are preserved. Failed or interrupted services can be retried from **Settings → System permissions → Retry migration**. Choose **Later** to continue using the app while migration is running or needs attention. Affected host features become available after authorization. Failure to record the installer marker is logged and installation continues. For stale grants from earlier installations or changes between certificate signing identities, see [macOS permission repair](FAQ.md#repair-macos-permissions).
 
 ### Developer ID signing and notarization
 
@@ -77,7 +111,7 @@ xcrun notarytool store-credentials crossdesk-notary --team-id TEAMID
 export CROSSDESK_MACOS_NOTARY_PROFILE=crossdesk-notary
 
 # Build in release mode first, as above. Use pkg_x64.sh for Intel.
-./apps/desktop/scripts/macos/pkg_arm64.sh 1.4.3
+./apps/desktop/scripts/macos/pkg_arm64.sh "$(python3 scripts/version.py show branch --field full)"
 ```
 
 The scripts sign the Slint runtime, updater and app, enable Hardened Runtime with secure timestamps and required resource entitlements, and sign the `.pkg` using the Installer certificate. When a notary profile is configured, they submit to Apple, staple only an `Accepted` result, and verify Gatekeeper assessment. Without a profile, the result is signed but not notarized. Signing and notarization do not replace user consent for Screen Recording, Accessibility or other protected resources.
@@ -86,7 +120,7 @@ To notarize an existing signed installer separately:
 
 ```bash
 CROSSDESK_MACOS_NOTARY_PROFILE=crossdesk-notary \
-  bash apps/desktop/scripts/macos/notarize_pkg.sh crossdesk-macos-arm64-1.4.3.pkg
+  bash apps/desktop/scripts/macos/notarize_pkg.sh "crossdesk-macos-arm64-$(python3 scripts/version.py show branch --field full).pkg"
 ```
 
 After a successful upload, the submission ID is printed immediately and saved in `.notary-submit.json`. The result and log are saved next to the installer as `.notary.json` and `.notary-log.json`. Failure or timeout stops packaging and preserves the artifact and submission ID. The default wait is 30 minutes; override it with `CROSSDESK_MACOS_NOTARY_TIMEOUT`. After a timeout, resume waiting with `xcrun notarytool wait <submission-id> --keychain-profile crossdesk-notary`; after confirming `Accepted`, run `xcrun stapler staple <package>`, `xcrun stapler validate <package>` and `spctl --assess --type install --verbose=2 <package>`.
@@ -121,7 +155,7 @@ base64 -i "$HOME/Downloads/crossdesk-installer.p12" | pbcopy
 
 Your local `crossdesk-notary` profile does not synchronize to GitHub runners. The workflow recreates it in a temporary keychain, selects valid identities matching the team ID, allows signing tools to access only those imported keys without interactive prompts, and deletes signing/notarization credentials at the end of the job. No extra keychain password secret or provisioning profile is required for the current Developer ID distribution setup.
 
-After committing and pushing the workflow and supporting scripts, first run it manually with `desktop_version` set and `sign_macos` enabled. Confirm that `Notarize and staple macOS installer` succeeds for both ARM64 and Intel before pushing a release tag.
+After committing and pushing the workflow and supporting scripts, first run it manually with `sign_macos` enabled. Confirm that `Notarize and staple macOS installer` succeeds for both ARM64 and Intel before pushing a release tag.
 
 CI waits up to 60 minutes for notarization. If Apple is still processing, the job fails and blocks publication, while preserving `macos-pending-notarization-*` installer artifacts and `macos-notarization-*` JSON diagnostics for 14 days. Download them and use the saved submission ID as described above to resume checking and staple the package without uploading it again. Pending artifacts are not completed notarized releases.
 
@@ -137,10 +171,10 @@ reproduce CI. Install the base build dependencies first:
 sudo apt-get update
 sudo apt-get install -y \
   git curl unzip build-essential gcc-10 g++-10 python3-pip \
-  pkg-config binutils dpkg-dev libdbus-1-dev \
+  pkg-config binutils dpkg-dev libdbus-1-dev libsystemd-dev \
   libx11-dev libxext-dev libxrender-dev libxft-dev libfribidi-dev libxrandr-dev \
   libxinerama-dev libxcursor-dev libxi-dev libxfixes-dev libxv-dev \
-  libxtst-dev libxcb-randr0-dev libxcb-xtest0-dev libxcb-xinerama0-dev \
+  libxtst-dev libxkbcommon-dev libwayland-dev libxcb-randr0-dev libxcb-xtest0-dev libxcb-xinerama0-dev \
   libxcb-shape0-dev libxcb-xkb-dev libxcb-xfixes0-dev libxcb-shm0-dev \
   libasound2-dev libsndio-dev libpulse-dev libfuse-dev libfuse3-dev \
   libgl1-mesa-dev
@@ -153,16 +187,11 @@ Ubuntu 20.04's default GCC 9 lacks parts of the C++20 standard library needed
 by Slint's C++ API, so the commands above install GCC 10 and the configuration
 below selects it explicitly.
 
-Clone the submodules and build a release binary:
+After the checkout and MiniRTC setup above, build a release binary:
 
 ```bash
-git clone --recurse-submodules https://github.com/kunkundi/crossdesk.git
-cd crossdesk
-
-# Run this when the repository has already been cloned
-git submodule update --init --recursive
-
-xmake f -c -m release --CROSSDESK_VERSION=1.4.3 --USE_CUDA=false --toolchain=gcc-10 -y
+export CROSSDESK_NO_BRANCH_BUMP=1
+xmake f -c -m release --USE_CUDA=false --toolchain=gcc-10 -y
 xmake b -vy crossdesk
 ```
 
@@ -184,7 +213,7 @@ sudo apt-get install -y libdrm-dev
 sudo ./docker/linux-build/install-pipewire-sdk.sh
 
 xmake f -c -m release --USE_WAYLAND=true --USE_DRM=true --USE_CUDA=false \
-  --CROSSDESK_VERSION=1.4.3 --toolchain=gcc-10 -y
+  --toolchain=gcc-10 -y
 xmake b -vy crossdesk
 ```
 
@@ -192,10 +221,10 @@ Build a Debian package after compiling a release binary on the matching architec
 
 ```bash
 # amd64
-./apps/desktop/scripts/linux/pkg_amd64.sh 1.4.3
+./apps/desktop/scripts/linux/pkg_amd64.sh "$(python3 scripts/version.py show branch --field full)"
 
 # arm64
-./apps/desktop/scripts/linux/pkg_arm64.sh 1.4.3
+./apps/desktop/scripts/linux/pkg_arm64.sh "$(python3 scripts/version.py show branch --field full)"
 ```
 
 Each packaging run uses the same compiled application to create the standard `crossdesk-linux-<arch>-<version>.deb` and `crossdesk-virtual-desktop-xfce-linux-<arch>-<version>.deb`. Both contain the complete application; only the latter requires Xvfb, Xfce and D-Bus session tools. Building and packaging need none of these optional runtime components. To run a complete virtual desktop from source, install them as described in [headless operation](HEADLESS_EN.md). The build image and CI can retain them for testing.
@@ -212,12 +241,12 @@ enabled at build time) when it is unavailable.
 --USE_WAYLAND=true/false: Enable Wayland/PipeWire capture on Linux, disabled by default
 --USE_DRM=true/false: Enable DRM capture on Linux, disabled by default
 --CROSSDESK_PORTABLE=true/false: Build the portable variant, disabled by default
---CROSSDESK_VERSION=xxx: Set the CrossDesk version
+--CROSSDESK_VERSION=xxx: Override the desktop base version. Fork builds normally use the checkout default.
 --CROSSDESK_UPDATE_PUBLIC_KEY=xxx: Optional Ed25519 update verification key, 64 lowercase hex characters; empty by default, disabling in-app update installation
 --MINIRTC_ENABLE_AOM=true/false: Build the optional libaom backend, disabled by default. AV1 software fallback uses SVT-AV1 and dav1d.
 
 # Example
-xmake f --CROSSDESK_VERSION=1.4.3 --USE_CUDA=true
+xmake f --USE_CUDA=true
 ```
 
 Run:
@@ -228,7 +257,9 @@ xmake r crossdesk
 
 <a id="update-public-key"></a>
 
-### Update public key (optional)
+### Upstream update public key (optional)
+
+The English fork checks its own GitHub Releases for desktop updates. The signed update-manifest setup below applies to upstream-style update servers.
 
 `CROSSDESK_UPDATE_PUBLIC_KEY` is embedded in the desktop client at build time to verify Ed25519 signatures on update manifests. Your own builds can omit it: the app still builds, runs, and checks for new versions, but only offers manual downloads without in-app update installation.
 
@@ -255,8 +286,9 @@ See the [build image notes](../docker/linux-build/README.md) for image tags and 
 ```bash
 export CUDA_PATH=/usr/local/cuda
 export XMAKE_GLOBALDIR=/data
+export CROSSDESK_NO_BRANCH_BUMP=1
 
-xmake f --root -c -m release --CROSSDESK_VERSION=1.4.3 --USE_CUDA=true --toolchain=gcc-10 -y
+xmake f --root -c -m release --USE_CUDA=true --toolchain=gcc-10 -y
 xmake b --root -vy crossdesk
 ```
 
@@ -344,7 +376,7 @@ For more information, please refer to the [official Xmake documentation](https:/
 
 The native client has a separate Xcode project. Run it on an arm64 iPhone or iPad with iOS 16+ or in the iOS simulator on an Apple Silicon Mac. See the [iOS development guide](../apps/ios/README.md) for build and media/file-transfer checks.
 
-[iOS CI](../.github/workflows/build-ios.yml) runs on relevant pull requests, from the main workflow, or manually. It builds for physical devices, verifies the arm64 architecture, version, source metadata and privacy declarations, and packages the unsigned app and debug symbols in a ZIP. Sign this build before installing it on a device.
+[iOS CI](../.github/workflows/build-ios.yml) runs on relevant pull requests, from the main workflow, or manually. It builds for physical devices, verifies the arm64 architecture, version, source metadata and privacy declarations, and produces an unsigned IPA and a ZIP containing the same app and its debug symbols. GitHub Releases include both files. Sign the IPA with your development identity and a provisioning profile for your device before installing it.
 
 ## Refreshing screenshots
 

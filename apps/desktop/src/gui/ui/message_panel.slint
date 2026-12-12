@@ -78,9 +78,19 @@ export component MessagePanel inherits SettingsDialog {
     private property <string> active-selected-title: root.is-fork-tab ? root.fork-selected-title : root.selected-title;
     private property <styled-text> active-selected-body: root.is-fork-tab ? root.fork-selected-body : root.selected-body;
     private property <string> active-selected-date: root.is-fork-tab ? root.fork-selected-date : root.selected-date;
-    private property <bool> active-selected-read: root.is-fork-tab ? root.fork-selected-read : root.selected-read;
+    private property <bool> active-selected-read: {
+        if root.is-fork-tab { return root.fork-selected-read; }
+        return root.selected-read;
+    }
+    private property <string> selected-read-label: {
+        if root.active-selected-read { return MessageStrings.read; }
+        return MessageStrings.unread;
+    }
     private property <int> active-unread-count: root.is-fork-tab ? root.fork-unread-count : root.unread-count;
-    private property <bool> active-loading: root.is-fork-tab ? root.fork-loading : root.loading;
+    private property <bool> active-loading: {
+        if root.is-fork-tab { return root.fork-loading; }
+        return root.loading;
+    }
     private property <string> notice-text: root.is-fork-tab
         ? (root.fork-failed ? MessageStrings.fork-failed : "")
         : (root.delete-failed ? MessageStrings.delete-error
@@ -107,7 +117,10 @@ export component MessagePanel inherits SettingsDialog {
     close-label: MessageStrings.close;
     badge-count: root.unread-count + root.fork-unread-count;
     badge-label: MessageStrings.unread + " " + (root.unread-count + root.fork-unread-count);
-    header-status: root.active-loading ? MessageStrings.loading : "";
+    header-status: {
+        if root.active-loading { return MessageStrings.loading; }
+        return "";
+    }
     action-text: MessageStrings.read-all;
     action-enabled: root.is-fork-tab
         ? (root.fork-loaded && !root.fork-loading && root.fork-unread-count > 0)
@@ -196,12 +209,12 @@ export component MessagePanel inherits SettingsDialog {
             x: 8px; y: 8px; width: 176px; height: parent.height - 16px;
             announcements-scroll := ScrollView {
                 width: parent.width; height: parent.height;
-                viewport-width: self.width - 10px;
-                viewport-height: announcement-entries.preferred-height;
+                content-width: self.width - 10px;
+                content-height: announcement-entries.preferred-height;
                 horizontal-scrollbar-policy: always-off;
                 vertical-scrollbar-policy: as-needed;
                 announcement-entries := VerticalLayout {
-                    width: announcements-scroll.viewport-width; spacing: 10px; padding: 0px;
+                    width: announcements-scroll.content-width; spacing: 10px; padding: 0px;
                     alignment: start;
                     for item in root.visible-items: FlatSurface {
                         height: 64px;
@@ -275,12 +288,12 @@ export component MessagePanel inherits SettingsDialog {
             }
             if root.active-selected-id != "": details-scroll := ScrollView {
                 width: parent.width; height: parent.height;
-                viewport-width: self.width - 12px;
-                viewport-height: details-content.preferred-height;
+                content-width: self.width - 12px;
+                content-height: details-content.preferred-height;
                 horizontal-scrollbar-policy: always-off;
                 vertical-scrollbar-policy: as-needed;
                 details-content := VerticalLayout {
-                    width: details-scroll.viewport-width; padding: 0px; padding-bottom: 4px;
+                    width: details-scroll.content-width; padding: 0px; padding-bottom: 4px;
                     spacing: 14px; alignment: start;
                     Rectangle {
                         height: max(28px, selected-heading.preferred-height);
@@ -294,7 +307,7 @@ export component MessagePanel inherits SettingsDialog {
                             }
                             Text {
                                 vertical-stretch: 0; text: root.active-selected-date;
-                                accessible-label: root.active-selected-date + " · " + (root.active-selected-read ? MessageStrings.read : MessageStrings.unread);
+                                accessible-label: root.active-selected-date + " · " + root.selected-read-label;
                                 color: WorkbenchStyle.muted; font-size: 11px; wrap: word-wrap;
                             }
                         }
@@ -332,8 +345,8 @@ export component MessagePanel inherits SettingsDialog {
         interval: 100ms;
         running: !root.is-fork-tab && root.connected && !root.loading && !root.failed
             && root.pending-delete-id == "" && root.items.length > 0
-            && root.items.length < root.total && announcements-scroll.viewport-height > 0px
-            && announcements-scroll.viewport-height + announcements-scroll.viewport-y <= announcements-scroll.height + 80px;
+            && root.items.length < root.total && announcements-scroll.content-height > 0px
+            && announcements-scroll.content-height + announcements-scroll.content-y <= announcements-scroll.height + 80px;
         triggered => { root.load-more(); }
     }
     if root.pending-delete-id != "": Rectangle {

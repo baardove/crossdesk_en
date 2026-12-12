@@ -24,6 +24,12 @@ inline auto GetSignalServerSettings(const ConfigCenter& config) {
                   : config.GetDefaultSignalServerPort());
 }
 
+// The proxy changes the signaling route, but does not change the ID namespace.
+inline auto GetSignalingRoute(const ConfigCenter& config) {
+  return std::make_pair(std::make_pair(GetSignalServerSettings(config), config.HasActiveGateway()),
+                        config.GetProxySettings());
+}
+
 }  // namespace crossdesk
 
 #endif

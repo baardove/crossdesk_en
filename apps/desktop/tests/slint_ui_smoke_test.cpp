@@ -220,19 +220,13 @@ void ConfigureMainCapturePage(
 
 #if _WIN32
   window->set_custom_titlebar(false);
-  window->set_wayland_titlebar(false);
 #if CROSSDESK_PORTABLE
   window->set_portable_service_settings_visible(true);
 #endif
 #elif defined(__linux__)
-  const bool has_x11 = HasNonEmptyEnvironmentVariable("DISPLAY");
-  const bool use_xwayland =
-      has_x11 && HasNonEmptyEnvironmentVariable("WAYLAND_DISPLAY");
-  window->set_custom_titlebar(has_x11);
-  window->set_wayland_titlebar(use_xwayland);
+  window->set_custom_titlebar(HasNonEmptyEnvironmentVariable("DISPLAY"));
 #else
   window->set_custom_titlebar(false);
-  window->set_wayland_titlebar(false);
 #endif
 
   if (options.page == "settings" || options.page == "settings-scroll-hover" ||
@@ -381,13 +375,6 @@ void ConfigureStreamCapturePage(
     int language) {
   language = crossdesk::ui_localization::ApplyStreamWindowStrings(
       stream, language);
-#if defined(__linux__)
-  stream->set_custom_titlebar(
-      HasNonEmptyEnvironmentVariable("DISPLAY") &&
-      HasNonEmptyEnvironmentVariable("WAYLAND_DISPLAY"));
-#else
-  stream->set_custom_titlebar(false);
-#endif
   stream->set_native_video_enabled(false);
   stream->set_window_maximized(false);
   stream->set_fullscreen_enabled(false);
@@ -502,6 +489,7 @@ int RunCaptureMode(
       options.page == "stream" || options.page == "stream-video-settings" ||
       options.page == "stream-update" || options.page == "stream-update-legacy";
   if (capture_stream) {
+    stream->set_custom_titlebar(window->get_custom_titlebar());
     ConfigureStreamCapturePage(stream, options.language);
     if (!options.demo_assets_path.empty()) {
       // Reuse a public page capture as an explicitly illustrative remote frame.
@@ -727,6 +715,12 @@ bool VerifyWorkbenchActions() {
     window->window().dispatch_pointer_release_event(
         position, slint::PointerEventButton::Left);
   };
+  const auto fail = [](std::string_view action) {
+    std::cerr << "Workbench action failed: " << action << '\n';
+    return false;
+  };
+  window->set_local_id("123 456 789");
+  window->set_local_password("123456");
   int copies = 0, visibility_changes = 0, refreshes = 0, connections = 0;
   bool gallery_opened = false;
   window->on_copy_local_id([&] { ++copies; return true; });
@@ -737,51 +731,51 @@ bool VerifyWorkbenchActions() {
   window->on_connect_requested([&](slint::SharedString id) {
     if (id == "987 654 321") ++connections;
   });
-  window->on_connect_requested_mode([&](slint::SharedString id, int) {
-    if (id == "987 654 321") ++connections;
+  window->on_connect_requested_mode([&](slint::SharedString id, int mode) {
+    if (id == "987 654 321" && mode == 0) ++connections;
   });
   click(width / 2 - 48, 150);
   click(width / 2 - 98, 184);
   click(width / 2 - 68, 184);
   click(width / 2 - 38, 184);
   if (copies != 1 || visibility_changes != 1 || refreshes != 1 ||
-      !window->get_reset_password_open()) return false;
+      !window->get_reset_password_open()) return fail("copy ID and enter password actions");
   window->set_reset_password_open(false);
   window->set_password_change_pending(true);
   click(width / 2 - 68, 184);
   click(width / 2 - 38, 184);
-  if (refreshes != 1 || window->get_reset_password_open()) return false;
-  click(width * 0.75f - 6, 216);
+  if (refreshes != 1 || window->get_reset_password_open()) return fail("block password changes while pending");
+  click(width * 0.75f - 6, 186);
   // Space activates the focused primary button; pending state blocks repeats.
   window->window().dispatch_key_press_event(" ");
   window->window().dispatch_key_release_event(" ");
-  if (connections != 2) return false;
+  if (connections != 2) return fail("activate Connect Desktop via pointer and Space");
   window->set_connection_pending(true);
-  click(width * 0.75f - 6, 216);
-  if (connections != 2) return false;
+  click(width * 0.75f - 6, 186);
+  if (connections != 2) return fail("block repeated Connect Desktop while pending");
   window->set_connection_pending(false);
   click(width - 38, 20);
   click(width - 78, 56);
-  if (!window->get_settings_open()) return false;
+  if (!window->get_settings_open()) return fail("open Settings");
   // Both tabs must remain at the same position, including with a save error.
   click(width / 2 + 87, 89);
-  if (window->get_settings_tab() != 1) return false;
+  if (window->get_settings_tab() != 1) return fail("select the second Settings tab");
   click(width / 2 - 87, 89);
-  if (window->get_settings_tab() != 0) return false;
+  if (window->get_settings_tab() != 0) return fail("select the first Settings tab");
   click(width / 2 + 87, 89);
   window->set_gallery_settings_error("Unable to save settings. Please try again.");
   click(width / 2 - 87, 89);
-  if (window->get_settings_tab() != 0) return false;
+  if (window->get_settings_tab() != 0) return fail("select the first Settings tab");
   window->set_gallery_settings_error("");
   window->set_settings_open(false);
   // Gateway button sits after the mode switch on the top bar and opens its popup.
   const float gateway_x = window->get_ip_direct_enabled() ? 196 : 60;
   click(gateway_x, 20);
-  if (!window->get_gateway_popup_open()) return false;
+  if (!window->get_gateway_popup_open()) return fail("open Gateways");
   window->set_gateway_popup_open(false);
   // DeskHub is right-aligned beside the menu button on the top bar.
   click(width - 104, 20);
-  if (!gallery_opened) return false;
+  if (!gallery_opened) return fail("open DeskHub");
   // When controlled, the 3rd "Controlled" segment appears and shows the full card.
   crossdesk::ui::ControllerEntry ctrl{};
   ctrl.remote_id = "111222333";
@@ -790,13 +784,14 @@ bool VerifyWorkbenchActions() {
       std::make_shared<slint::VectorModel<crossdesk::ui::ControllerEntry>>(
           std::vector{ctrl}));
   click(window->get_ip_direct_enabled() ? 200 : 120, 20);
-  if (!window->get_controlled_mode()) return false;
+  if (!window->get_controlled_mode()) return fail("open Controlled view");
   window->set_controlled_mode(false);
   window->set_controllers(
       std::make_shared<slint::VectorModel<crossdesk::ui::ControllerEntry>>(
           std::vector<crossdesk::ui::ControllerEntry>{}));
   crossdesk::ui::RecentConnection device{};
   device.remote_id = "987654321";
+  device.record_key = "987654321@gateway.test:9099";
   device.display_name = "Workstation";
   device.online = true;
   window->set_recent_connections(
@@ -804,13 +799,13 @@ bool VerifyWorkbenchActions() {
           std::vector{device}));
   bool recent_connected = false;
   window->on_recent_connect([&](slint::SharedString id) {
-    recent_connected = id == "987654321";
+    recent_connected = id == device.record_key;
   });
   window->on_recent_connect_mode([&](slint::SharedString id, int) {
-    recent_connected = id == "987654321";
+    recent_connected = id == device.record_key;
   });
   click(100, 344);
-  if (!recent_connected) return false;
+  if (!recent_connected) return fail("connect from the recent-device preview");
   bool password_submitted = false, cancelled = false;
   window->on_connection_submit_password([&](slint::SharedString value, bool) {
     password_submitted = value == "654321";
@@ -821,7 +816,7 @@ bool VerifyWorkbenchActions() {
   window->set_connection_dialog_open(true);
   click(width / 2 + 62, 312);
   click(width / 2 - 62, 312);
-  if (!password_submitted || !cancelled) return false;
+  if (!password_submitted || !cancelled) return fail("submit and cancel the connection password prompt");
   window->set_connection_dialog_open(false);
 
   // Rounded frames must preserve editor focus, text bindings and Enter actions.
@@ -864,50 +859,6 @@ bool VerifyWorkbenchActions() {
   return true;
 }
 
-bool VerifySystemShortcutMenu() {
-  auto stream = crossdesk::ui::StreamWindow::create();
-  stream->window().set_size(slint::LogicalSize(slint::Size<float>{1280, 720}));
-  stream->show();
-  std::vector<std::string> commands;
-  stream->on_send_shortcut([&](slint::SharedString command) { commands.emplace_back(command); });
-  const auto settle = [] {
-    for (int i = 0; i < 20; ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(16));
-      slint::platform::update_timers_and_animations();
-    }
-  };
-  const auto click = [&](float x, float y) {
-    const slint::LogicalPosition point({x, stream->get_video_area_top() + y});
-    stream->window().dispatch_pointer_move_event(point);
-    stream->window().dispatch_pointer_press_event(point, slint::PointerEventButton::Left);
-    stream->window().dispatch_pointer_release_event(point, slint::PointerEventButton::Left);
-  };
-  // The toolbar starts collapsed. Reveal it before targeting its buttons.
-  click(19, 19);
-  settle();
-  stream->set_secure_attention_supported(true);
-  settle();
-  click(90, 19);
-  if (!stream->invoke_is_local_control_area(90, 90)) return false;
-  click(90, 68);
-
-  // Switching away from a Windows host hides the entire shortcut entry and
-  // closes an open menu; its former rows must no longer dispatch commands.
-  click(90, 19);
-  if (!stream->invoke_is_local_control_area(90, 90)) return false;
-  stream->set_secure_attention_supported(false);
-  settle();
-  if (stream->invoke_is_local_control_area(90, 90)) return false;
-  click(90, 98);
-  if (commands != std::vector<std::string>{"Ctrl+Alt+Del"}) return false;
-
-  stream->set_secure_attention_supported(true);
-  settle();
-  click(90, 19);
-  click(90, 98);
-  return commands == std::vector<std::string>{"Ctrl+Alt+Del", "Win+L"};
-}
-
 bool VerifyRemoteIdEditing() {
   auto window = crossdesk::ui::MainWindow::create();
   window->window().set_size(slint::LogicalSize(slint::Size<float>{
@@ -942,10 +893,6 @@ bool VerifyRemoteIdEditing() {
 } // namespace
 
 int main() {
-  if (!VerifySystemShortcutMenu()) {
-    std::cerr << "Shortcut menu must dispatch Windows shortcuts and hide for unsupported hosts\n";
-    return 13;
-  }
   if (!VerifyRemoteIdEditing()) {
     std::cerr << "Remote ID editor must preserve Ctrl+A selection after formatting\n";
     return 12;
@@ -972,14 +919,12 @@ int main() {
   window->set_connection_dialog_open(true);
   window->set_connection_password_required(true);
   window->set_custom_titlebar(true);
-  window->set_wayland_titlebar(true);
   window->set_settings_session_active(true);
   window->set_portable_service_settings_visible(true);
   assert(std::string(window->get_local_id()) == "123 456 789");
   assert(window->get_connection_dialog_open());
   assert(window->get_connection_password_required());
   assert(window->get_custom_titlebar());
-  assert(window->get_wayland_titlebar());
   assert(window->get_settings_session_active());
   assert(window->get_portable_service_settings_visible());
   if (const char *snapshot_path =
@@ -1198,9 +1143,9 @@ int main() {
     std::cerr << "Showing the upgrade dialog must finish an active remote gesture\n";
     return 9;
   }
-  const float notice_y =
-      std::max(64.0f, stream->get_video_area_height() * 0.18f) + 24.0f;
-  if (!stream->invoke_is_local_control_area(640.0f, notice_y) ||
+  const auto notice_button = stream->get_remote_update_dismiss_center();
+  const float notice_video_y = notice_button.y - stream->get_video_area_top();
+  if (!stream->invoke_is_local_control_area(notice_button.x, notice_video_y) ||
       !stream->invoke_is_local_control_area(640.0f, 500.0f)) {
     std::cerr << "Remote upgrade dialog and backdrop must consume local input\n";
     return 9;
@@ -1223,7 +1168,7 @@ int main() {
     std::cerr << "Escape must dismiss the dialog without forwarding the key\n";
     return 9;
   }
-  if (stream->invoke_is_local_control_area(640.0f, notice_y)) {
+  if (stream->invoke_is_local_control_area(notice_button.x, notice_video_y)) {
     std::cerr << "Dismissed upgrade notice must release its input area\n";
     return 9;
   }
@@ -1240,14 +1185,15 @@ int main() {
   }
 
   stream->set_remote_update_visible(true);
-  const auto notice_button = slint::LogicalPosition(slint::Point<float>{
-      764.0f, stream->get_video_area_top() + notice_y - 24.0f + 124.0f});
   stream->window().dispatch_pointer_press_event(
       notice_button, slint::PointerEventButton::Left);
   stream->window().dispatch_pointer_release_event(
       notice_button, slint::PointerEventButton::Left);
-  if (stream->get_remote_update_visible() || notice_dismissals != 2 ||
-      remote_pointer_presses != 2 || remote_pointer_releases != 2) {
+  if (stream->get_remote_update_visible() || notice_dismissals != 2) {
+    std::cerr << "Clicking the upgrade confirmation button must dismiss the dialog\n";
+    return 9;
+  }
+  if (remote_pointer_presses != 2 || remote_pointer_releases != 2) {
     std::cerr << "Upgrade confirmation click must not reach the peer\n";
     return 9;
   }
@@ -1293,9 +1239,9 @@ int main() {
   assert(display_switched);
 
   auto &stream_strings = stream->global<crossdesk::ui::StreamStrings>();
-  stream_strings.set_select_display("Select Display");
+  stream_strings.set_open_display_window("Open in separate window");
   stream_strings.set_expand_control("Expand Control Bar");
-  assert(std::string(stream_strings.get_select_display()) == "Select Display");
+  assert(std::string(stream_strings.get_open_display_window()) == "Open in separate window");
   assert(std::string(stream_strings.get_expand_control()) ==
          "Expand Control Bar");
 

@@ -57,6 +57,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Apply MiniRTC compatibility patch
+        run: git -C deps/submodules/minirtc apply ../../patches/minirtc-direct-compat.patch
+
       - name: Ensure minimum Xmake version
         uses: ./.github/actions/ensure-xmake
         with:
@@ -119,7 +122,7 @@ jobs:
         shell: pwsh
         run: |
           $cudaFlag = if ("${{ inputs.use_cuda }}" -eq "true") { "true" } else { "false" }
-          xmake f --CROSSDESK_VERSION=$env:BASE_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=false --CROSSDESK_SUPPORT_ONLY=false -y
+          xmake f --CROSSDESK_VERSION=$env:FULL_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=false --CROSSDESK_SUPPORT_ONLY=false -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake b -vy crossdesk support_mode_test windows_unattended_policy_test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -143,38 +146,14 @@ jobs:
         shell: pwsh
         run: |
           $cudaFlag = if ("${{ inputs.use_cuda }}" -eq "true") { "true" } else { "false" }
-          xmake f --CROSSDESK_VERSION=$env:BASE_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=true --CROSSDESK_SUPPORT_ONLY=false -y
+          xmake f --CROSSDESK_VERSION=$env:FULL_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=true --CROSSDESK_SUPPORT_ONLY=false -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake b -vy crossdesk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $buildDir = "${{ github.workspace }}\build\windows\x64\release"
-          $portableDir = "${{ github.workspace }}\portable"
-          Remove-Item $portableDir -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
-
-          $portableFiles = @(
-            @("crossdesk.exe", "CrossDesk.exe"),
-            @("crossdesk_service.exe", "crossdesk_service.exe"),
-            @("crossdesk_session_helper.exe", "crossdesk_session_helper.exe"),
-            @("crossdesk_privacy_cursor_helper.exe", "crossdesk_privacy_cursor_helper.exe"),
-            @("crossdesk_privacy_window.dll", "crossdesk_privacy_window.dll"),
-            @("slint_cpp.dll", "slint_cpp.dll")
-          )
-          foreach ($file in $portableFiles) {
-            $src = Join-Path $buildDir $file[0]
-            if (!(Test-Path $src)) { throw "Missing portable file: $src" }
-            Copy-Item $src (Join-Path $portableDir $file[1]) -Force
-          }
-          Copy-Item (Join-Path $buildDir "*.dll") $portableDir -Force
-          $driverDir = Join-Path $buildDir "usbmmidd_v2"
-          if (!(Test-Path (Join-Path $driverDir "deviceinstaller64.exe"))) {
-            throw "Missing bundled usbmmidd_v2 driver package: $driverDir"
-          }
-          Copy-Item $driverDir (Join-Path $portableDir "usbmmidd_v2") -Recurse -Force
-
-          $zipPath = "${{ github.workspace }}\windows-artifacts\crossdesk-win-x64-portable-$env:FULL_VERSION.zip"
-          Compress-Archive -Path "$portableDir\*" -DestinationPath $zipPath -Force
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:FULL_VERSION -Arch x64 -Portable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "apps/desktop/scripts/windows/crossdesk-win-x64-portable-$env:FULL_VERSION.zip" windows-artifacts -Force
 
       - name: Build Quick-Support Host-Only Windows x64 Edition
         shell: pwsh
@@ -185,7 +164,7 @@ jobs:
           SUPPORT_TITLE: ${{ inputs.support_title }}
         run: |
           $cudaFlag = if ("${{ inputs.use_cuda }}" -eq "true") { "true" } else { "false" }
-          xmake f --CROSSDESK_VERSION=$env:BASE_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=true --CROSSDESK_SUPPORT_ONLY=true -y
+          xmake f --CROSSDESK_VERSION=$env:FULL_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=true --CROSSDESK_SUPPORT_ONLY=true -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake b -vy crossdesk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
