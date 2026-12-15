@@ -7,7 +7,7 @@
 
 namespace crossdesk {
 int DeviceLogin::Exchange(MiniRtcSignalExchangeStage stage, const nlohmann::json& message,
-    const TrustedDevices* identity, char* response, size_t capacity) {
+    const TrustedDevices* identity, char* response, size_t capacity, bool advertise_host_approval) {
   auto output = [&](const nlohmann::json& reply) {
     const auto text = reply.dump();
     if (text.empty() || text.size() > capacity) return -1;
@@ -29,6 +29,8 @@ int DeviceLogin::Exchange(MiniRtcSignalExchangeStage stage, const nlohmann::json
     request_["device_key"] = {{"version", 1}, {"public_key", identity->PublicKey()}};
     request_.erase("reconnect_token");
     request_.erase("reconnect_version");
+    if (advertise_host_approval) request_["host_approval_version"] = 1;
+    else request_.erase("host_approval_version");
     phase_ = Phase::AwaitingChallenge;
     return output(request_);
   }

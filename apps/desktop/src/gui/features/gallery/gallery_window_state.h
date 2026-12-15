@@ -20,6 +20,7 @@ struct WindowState {
   bool wall_maximized = false;
   // Store client dimensions in logical pixels, independent of the display DPI.
   std::optional<slint::LogicalSize> wall_size;
+  std::optional<float> connection_height;
   std::optional<slint::LogicalPosition> wall_position, connection_position;
 
   // AppKit's global desktop coordinates are in points. Other backends keep
@@ -42,11 +43,16 @@ struct WindowState {
   void Observe(bool wall, slint::PhysicalPosition position,
                slint::PhysicalSize size, float scale, bool fullscreen,
                bool maximized, float compact_height = 486,
-               float compact_width = 640) {
+               float compact_width = 640, bool resize_connection_height = false) {
     if (Restoring())
       return;
     if (!wall) {
       connection_position = ObservePosition(position, scale);
+      if (resize_connection_height && !fullscreen && !maximized &&
+          FitsConnectionWidth(size, scale, compact_width) &&
+          !IsUndersized(size, scale, compact_height, compact_width)) {
+        connection_height = size.height / std::max(scale, 1.0f);
+      }
       return;
     }
     if (!fullscreen && !maximized &&
@@ -66,19 +72,16 @@ struct WindowState {
                          slint::PhysicalSize size, float scale, bool visible,
                          bool minimized, bool fullscreen, bool maximized,
                          float compact_height = 486,
-                         float compact_width = 640) {
+                         float compact_width = 640, bool resize_connection_height = false) {
     // Hidden/minimized/uninitialized windows can report temporary tiny bounds.
     // Leave those alone, and let an in-flight restoration retain its target.
     if (Restoring() || !visible || minimized || fullscreen || maximized ||
         size.width == 0 || size.height == 0)
       return false;
-    // Display mode/DPI changes can enlarge the fixed connection window as
-    // well as shrink it. Restore both directions at the current scale; the
-    // resizable gallery only needs recovery below its minimum dimensions.
-    const bool mismatch =
-        wall ? IsUndersized(size, scale, compact_height, compact_width)
-             : !SameSize(size, RestoreSize(false, scale, compact_height,
-                                          compact_width));
+    const bool undersized = IsUndersized(size, scale, compact_height, compact_width);
+    const bool mismatch = wall ? undersized
+        : resize_connection_height ? undersized || !FitsConnectionWidth(size, scale, compact_width)
+        : !SameSize(size, RestoreSize(false, scale, compact_height, compact_width));
     if (!mismatch)
       return false;
     if (wall) {
@@ -95,13 +98,15 @@ struct WindowState {
 
   slint::PhysicalSize RestoreSize(bool wall, float scale,
                                   float compact_height = 486,
-                                  float compact_width = 640) const {
+                                  float compact_width = 640,
+                                  bool resize_connection_height = false) const {
     const float width =
         wall && wall_size ? std::max(compact_width, wall_size->width)
                           : compact_width;
-    const float height = wall && wall_size
-                             ? std::max(compact_height, wall_size->height)
-                             : compact_height;
+    const float height = wall && wall_size ? std::max(compact_height, wall_size->height)
+        : !wall && resize_connection_height
+            ? std::max(compact_height, connection_height.value_or(compact_height))
+            : compact_height;
     scale = std::max(scale, 1.0f);
     return slint::PhysicalSize(
         slint::Size<uint32_t>{uint32_t(std::lround(width * scale)),
@@ -204,6 +209,9 @@ private:
   Phase phase_ = Phase::Idle;
   std::optional<slint::PhysicalSize> target_, last_size_;
   int matches_ = 0;
+  static bool FitsConnectionWidth(slint::PhysicalSize size, float scale, float width) {
+    return std::abs(double(size.width) - std::lround(width * std::max(scale, 1.0f))) <= 1;
+  }
   static bool SameSize(slint::PhysicalSize a, slint::PhysicalSize b) {
     return std::abs(double(a.width) - b.width) <= 1 &&
            std::abs(double(a.height) - b.height) <= 1;

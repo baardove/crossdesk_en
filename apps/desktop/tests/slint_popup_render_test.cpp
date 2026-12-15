@@ -130,11 +130,61 @@ bool VerifySupportNames(RenderTestPlatform& platform) {
   auto main = CreateMainWindow();
   auto& screen = *platform.adapter;
   main->set_support_mode(true);
-  main->set_support_queue_enabled(true);
   main->set_support_display_name("Alex");
-  main->window().set_size(slint::LogicalSize({main->get_minimum_window_width(),
-                                              main->get_minimum_window_height()}));
+  main->set_local_id("123 456 789");
+  main->set_password_visible(false);
+  std::string copied_password;
+  main->on_copy_password([&](slint::SharedString value) {
+    copied_password = std::string(value);
+    return true;
+  });
+  const auto fit_minimum = [&] {
+    main->window().set_size(slint::LogicalSize({main->get_minimum_window_width(),
+                                               main->get_minimum_window_height()}));
+  };
   main->show();
+  const auto verify_support_password = [&](bool queue, bool dedicated, bool ai) {
+    main->set_support_queue_enabled(queue);
+    main->set_support_dedicated(dedicated);
+    main->set_support_ai_open(ai);
+    fit_minimum();
+
+    // Find the password ink in the left column by changing only the fake
+    // password. This keeps the test independent of platform font metrics.
+    main->set_local_password("TEST42");
+    screen.Settle();
+    std::vector<uint64_t> first_rows;
+    for (unsigned y = 0; y < screen.extent.height; ++y)
+      first_rows.push_back(screen.Region(48, y, 115, 1));
+    main->set_local_password("FAKE12");
+    screen.Settle();
+    int first = -1, last = -1;
+    for (unsigned y = 0; y < screen.extent.height; ++y) {
+      if (first_rows[y] == screen.Region(48, y, 115, 1)) continue;
+      if (first < 0) first = static_cast<int>(y);
+      last = static_cast<int>(y);
+    }
+    if (!Check(first >= 0 && last - first < 38,
+               "The Support password must render visibly by default")) return false;
+    const int password_center = (first + last) / 2;
+    const int field_right = screen.extent.width - 38 - (ai ? 340 : 0);
+    const auto visible = screen.Region(48, first - 4, 115, last - first + 9);
+    screen.Click(field_right - 13 - (queue || dedicated ? 0 : 26), password_center - 33);
+    if (!Check(visible != screen.Region(48, first - 4, 115, last - first + 9),
+               "The Support eye must hide the password")) return false;
+    copied_password.clear();
+    screen.Click(field_right - 20, password_center);
+    if (!Check(copied_password == "FAKE12", "Support must copy the current password")) return false;
+    screen.Click(field_right - 13 - (queue || dedicated ? 0 : 26), password_center - 33);
+    return Check(visible == screen.Region(48, first - 4, 115, last - first + 9) &&
+                     !main->get_password_visible(),
+                 "The Support eye must reveal the password independently of the main preference");
+  };
+  if (!verify_support_password(false, false, false) ||
+      !verify_support_password(false, true, false) ||
+      !verify_support_password(true, true, true)) return false;
+  main->set_support_ai_open(false);
+  fit_minimum();
   const auto snapshot = [&](const std::string& label) {
     screen.Settle();
     if (const char* prefix = std::getenv("CROSSDESK_SUPPORT_UI_SNAPSHOT")) {
@@ -337,6 +387,75 @@ bool VerifyAutostartSettings(RenderTestPlatform& platform) {
                "Other platforms toggle their autostart preference directly without querying Harmony or opening guidance");
 }
 
+bool VerifyRecentConnectionViews(RenderTestPlatform& platform) {
+  auto main = CreateMainWindow();
+  auto& screen = *platform.adapter;
+  const float width = main->get_minimum_window_width();
+  main->window().set_size(slint::LogicalSize({width, main->get_minimum_window_height()}));
+
+  std::vector<crossdesk::ui::RecentConnection> outgoing(9);
+  for (size_t i = 0; i < outgoing.size(); ++i) {
+    outgoing[i].remote_id = slint::SharedString(std::to_string(100 + i));
+    outgoing[i].record_key = outgoing[i].remote_id;
+    outgoing[i].display_name = slint::SharedString("Test device " + std::to_string(i + 1));
+    outgoing[i].online = true;
+  }
+  auto incoming = outgoing;
+  for (auto& item : incoming) {
+    item.incoming = true;
+    item.source = "192.0.2.1";
+    item.last_connected = "Today";
+  }
+  const auto load = [&] {
+    main->set_recent_connections(
+        std::make_shared<slint::VectorModel<crossdesk::ui::RecentConnection>>(
+            main->get_recent_incoming() ? incoming : outgoing));
+  };
+  load();
+  main->on_recent_direction_selected(load);
+  slint::SharedString connected;
+  main->on_recent_connect([&](slint::SharedString key) { connected = key; });
+  main->show();
+  screen.Settle();
+
+  if (!Check(!main->get_recent_list_mode(), "Recent connections must default to Cards"))
+    return false;
+  screen.Click(100, 344);
+  if (!Check(connected == outgoing.front().record_key, "Recent cards must still connect")) return false;
+  main->window().set_size(slint::LogicalSize({width, 780}));
+  screen.Settle();
+  screen.Click(100, 470);
+  if (!Check(connected == outgoing[3].record_key, "Growing the window must reveal another card row"))
+    return false;
+  screen.Click(500, 610);
+  if (!Check(connected == outgoing.back().record_key,
+             "The third card row must include the ninth saved connection")) return false;
+
+  screen.Click(width - 223, 270);
+  if (!Check(main->get_recent_list_mode(), "The List selector must display compact rows")) return false;
+  screen.Click(100, 362);
+  if (!Check(connected == outgoing[1].record_key, "The second list row must connect to its own device"))
+    return false;
+  screen.Click(100, 699);
+  if (!Check(connected == outgoing.back().record_key,
+             "The ninth saved connection must also be selectable in List view")) return false;
+
+  screen.Click(230, 270);
+  if (!Check(main->get_recent_incoming() && main->get_recent_list_mode(),
+             "Incoming history must keep the selected list mode")) return false;
+  connected = slint::SharedString{};
+  screen.Click(100, 362);
+  if (!Check(connected.empty(), "Incoming rows must remain read-only")) return false;
+  screen.Click(width - 51, 363);
+  screen.Key(" ");
+  if (!Check(main->get_alias_open(), "Incoming list rows must keep their overflow actions")) return false;
+  main->set_alias_open(false);
+
+  screen.Click(width - 253, 270);
+  return Check(main->get_recent_incoming() && !main->get_recent_list_mode(),
+               "Incoming history must also support Cards");
+}
+
 bool VerifyGalleryPopups(RenderTestPlatform& platform) {
   auto wall = CreateMainWindow();
   auto& screen = *platform.adapter;
@@ -378,6 +497,54 @@ bool VerifyGalleryPopups(RenderTestPlatform& platform) {
   if (!Check(wall->get_gallery_adding(), "Add menu must open the device dialog")) return false;
   screen.Click(422, 421, 4);
   return Check(!wall->get_gallery_adding(), "Add dialog Cancel must respond immediately");
+}
+
+bool VerifyGalleryQueue(RenderTestPlatform& platform) {
+  auto wall = CreateMainWindow();
+  auto& screen = *platform.adapter;
+  wall->set_gallery_mode(true);
+  wall->window().set_size(slint::LogicalSize({900, 600}));
+  wall->set_support_queue_configured(true);
+  crossdesk::ui::SupportQueueItem request{};
+  request.device_id = "123456789";
+  request.host_name = "Test device";
+  request.launch_available = true;
+  wall->set_support_queue(std::make_shared<slint::VectorModel<crossdesk::ui::SupportQueueItem>>(
+      std::vector{request}));
+  int refreshes = 0;
+  int closes = 0;
+  slint::SharedString connected_device;
+  wall->on_refresh_support_queue([&] { ++refreshes; });
+  wall->on_close_main_window([&] { ++closes; });
+  wall->on_connect_support_device([&](slint::SharedString id) { connected_device = id; });
+  wall->show();
+  screen.Settle();
+
+  const auto gallery_region = [&] { return screen.Region(30, 60, 840, 490); };
+  const auto gallery = gallery_region();
+  if (!Check(!wall->get_support_queue_open() && refreshes == 0,
+             "The large window must start on DeskHub")) return false;
+  screen.Click(148, 24);
+  if (!Check(wall->get_support_queue_open() && refreshes == 1 && gallery_region() != gallery,
+             "The Queue tab must show and refresh the support queue")) return false;
+  screen.Click(813, 80);
+  if (!Check(refreshes == 2, "The Queue Refresh button must request a refresh")) return false;
+  screen.Click(698, 80);
+  screen.Click(698, 138);
+  if (!Check(wall->get_support_queue_filter() == 1,
+             "Selecting General must update the Queue filter")) return false;
+  screen.Click(69, 24);
+  if (!Check(!wall->get_support_queue_open() && closes == 0 && gallery_region() == gallery,
+             "The DeskHub tab must restore the gallery in the same window")) return false;
+
+  screen.Click(148, 24);
+  screen.Key(slint::platform::key_codes::Escape);
+  if (!Check(!wall->get_support_queue_open() && closes == 0 && gallery_region() == gallery,
+             "Escape from Queue must restore DeskHub in the same window")) return false;
+  screen.Click(148, 24);
+  screen.Click(802, 148);
+  return Check(connected_device == request.device_id,
+               "Connect must pass the selected support request's device ID");
 }
 
 bool VerifyUpdateRecovery(RenderTestPlatform& platform) {
@@ -480,6 +647,8 @@ int main() {
   if (!VerifyStreamPopups(*backend)) return 1;
   if (!VerifyWorkbenchPopups(*backend)) return 2;
   if (!VerifyGalleryPopups(*backend)) return 3;
+  if (!VerifyGalleryQueue(*backend)) return 8;
+  if (!VerifyRecentConnectionViews(*backend)) return 9;
   if (!VerifyServerPanel(*backend)) return 4;
   if (!VerifyAutostartSettings(*backend)) return 5;
   if (!VerifyUpdateRecovery(*backend)) return 6;

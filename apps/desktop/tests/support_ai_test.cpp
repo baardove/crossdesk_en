@@ -1,4 +1,5 @@
 #include "features/support/support_ai.h"
+#include "features/support/gemini_live_protocol.h"
 
 #include <SDL3/SDL.h>
 #include <httplib.h>
@@ -50,6 +51,39 @@ void MicrophoneCapture::Stop() { capture_started = false; }
 }  // namespace crossdesk
 
 int main() {
+  namespace live = crossdesk::gemini_live;
+  const auto setup = live::Setup();
+  Require(setup["setup"]["model"] == "models/gemini-4-live" &&
+              setup["setup"]["generationConfig"]["responseModalities"] == json::array({"AUDIO"}),
+          "Gemini Live uses the separate voice model and audio response mode");
+  const auto audio = live::Audio("AQI=");
+  Require(audio["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000" &&
+              audio["realtimeInput"]["audio"]["data"] == "AQI=" &&
+              live::EndAudio()["realtimeInput"]["audioStreamEnd"] == true,
+          "Gemini Live sends PCM frames and stops its audio input stream on mute");
+  const auto content = json::parse(R"({"serverContent":{"interrupted":true,"modelTurn":{"parts":[
+      {"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AQI="}},
+      {"inlineData":{"mimeType":"audio/pcm;rate=16000","data":"invalid"}},
+      {"text":"Not an audio frame"}
+  ]}}})");
+  const auto frame = live::Read(content);
+  Require(frame.interrupted && frame.audio.size() == 1 && frame.audio.front() == "AQI=",
+          "Gemini Live plays only 24 kHz audio and observes interruption");
+  Require(live::Read(json::parse(R"({"setupComplete":{}})")).ready &&
+              live::Read(json::parse(R"({"goAway":{}})")).closed &&
+              !live::Read(json::parse(R"({"setupComplete":null})")).ready,
+          "Gemini Live handles readiness and server shutdown");
+  {
+    crossdesk::SupportAi local;
+    local.ConfigureGeminiLive("invalid&key");
+    Require(!local.LiveAvailable(), "Invalid Gemini credential must not be used");
+    local.ConfigureGeminiLive("fake-test-key");
+    Require(local.LiveAvailable() && !local.Available() && !local.Live() &&
+                !local.Send("No request should be sent"),
+            "The Gemini Live key enables voice only after explicit start");
+    local.ConfigureGeminiLive("");
+    Require(!local.LiveAvailable(), "Removing the key disables Gemini Live");
+  }
   Require(SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy") && SDL_Init(SDL_INIT_AUDIO),
           "Could not initialize SDL dummy audio");
   httplib::Server server;

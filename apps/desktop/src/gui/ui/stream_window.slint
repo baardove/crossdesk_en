@@ -9,7 +9,7 @@ import { WorkbenchButton } from "workbench_controls.slint";
 import { SettingsSelect } from "settings_controls.slint";
 import { RemoteCursor, AdjustedPointer, StreamCursorSprite, HostCursorPosition } from "remote_cursor.slint";
 import { DetailPopup, DetailPopupRow, EndpointPopup } from "detail_popup.slint";
-import { BrowserBookmarkItem, AiChatItem, StreamAiSidebar, StreamToolsSettingsDialog } from "stream_tools_panels.slint";
+import { BrowserBookmarkItem, AiChatItem, StreamAiSidebar, StreamChatItem, StreamChatPanel, SidebarTab, StreamToolsSettingsDialog } from "stream_tools_panels.slint";
 import { FontAwesomeIcons, IconButton, PrimaryButton, SecondaryButton, DialogSurface, ImGuiFontStyle, ControlStyle, ButtonStyle, ScrollingText, HoverTooltip, ToggleSwitch, GlobalTooltipLayer } from "common.slint";
 
 export struct FileTransferEntry {
@@ -1050,6 +1050,17 @@ export component StreamWindow inherits Window {
     }
 
     in-out property <bool> ai-sidebar-open: false;
+    private property <bool> chat-selected: true;
+    out property <bool> chat-tab-selected: root.chat-selected;
+    in property <[StreamChatItem]> chat-messages;
+    in property <bool> chat-unread;
+    in property <bool> chat-available;
+    in-out property <string> chat-draft-text;
+    private property <bool> chat-visible: root.ai-sidebar-open && root.chat-selected;
+    callback chat-send(string) -> bool;
+    callback chat-opened();
+    changed chat-visible => { if root.chat-visible { root.chat-opened(); } }
+
     out property <length> ai-sidebar-width:
         root.ai-sidebar-open ? min(360px, max(260px, root.width * 0.34)) : 0px;
     in property <bool> windows-titlebar;
@@ -1152,6 +1163,13 @@ export component StreamWindow inherits Window {
     in property <bool> ai-continue-prompt-open: false;
     in property <string> ai-continue-prompt-text: "";
     in property <[AiChatItem]> ai-messages;
+    in property <bool> ai-live-available;
+    in property <bool> ai-live;
+    in property <bool> ai-muted;
+    in property <string> ai-live-error;
+    callback ai-start-live();
+    callback ai-stop-live();
+    callback ai-toggle-mute();
     in-out property <string> ai-draft-text: "";
     in-out property <int> ai-provider-index: 0;
     in property <[string]> ai-model-options;
@@ -2497,8 +2515,13 @@ export component StreamWindow inherits Window {
                     x: browser-button.x + root.control-button-step;
                     y: (parent.height - self.height) / 2;
                     icon: FontAwesomeIcons.wand-magic-sparkles; selected: root.ai-sidebar-open;
-                    tooltip: StreamStrings.ai-assistant;
+                    tooltip: root.chat-unread ? "Chat and AI · Unread messages" : "Chat and AI";
                     clicked => { root.toggle-ai-sidebar(); }
+                    if root.chat-unread: Rectangle {
+                        x: parent.width - 7px; y: 1px;
+                        width: 6px; height: 6px; border-radius: 3px;
+                        background: UiSurface.focus;
+                    }
                 }
                 gear-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
@@ -3596,27 +3619,70 @@ export component StreamWindow inherits Window {
             }
         }
 
-        if root.ai-sidebar-open: StreamAiSidebar {
+        if root.ai-sidebar-open: Rectangle {
             x: parent.width - root.ai-sidebar-width;
-            y: 0px;
-            width: root.ai-sidebar-width;
-            height: parent.height;
+            y: 0px; width: root.ai-sidebar-width; height: parent.height;
             z: 18;
-            provider-label: root.ai-provider-label;
-            model-label: root.ai-model-label;
-            has-api-key: root.ai-has-api-key;
-            busy: root.ai-busy;
-            status-text: root.ai-status-text;
-            continue-prompt-open: root.ai-continue-prompt-open;
-            continue-prompt-text: root.ai-continue-prompt-text;
-            messages: root.ai-messages;
-            draft-text <=> root.ai-draft-text;
-            send-message(text) => { root.ai-send-message(text); }
-            stop-generation => { root.ai-stop-generation(); }
-            respond-continue-prompt(ok) => { root.ai-respond-continue(ok); }
-            clear-chat => { root.ai-clear-chat(); }
-            open-ai-settings => { root.open-tools-settings-tab(1); }
-            close-sidebar => { root.ai-sidebar-open = false; }
+            background: UiTheme.surface;
+            clip: true;
+
+            HorizontalLayout {
+                x: 10px; y: 5px; width: parent.width - 20px; height: 28px; spacing: 6px;
+                SidebarTab {
+                    text: "Chat"; width: 62px;
+                    selected: root.chat-selected;
+                    unread: root.chat-unread;
+                    clicked => { root.chat-selected = true; }
+                }
+                SidebarTab {
+                    text: "AI Assistant"; width: 95px;
+                    selected: !root.chat-selected;
+                    clicked => { root.chat-selected = false; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                WorkbenchButton {
+                    width: 26px; height: 26px;
+                    icon: FontAwesomeIcons.xmark;
+                    tooltip: "Close sidebar";
+                    clicked => { root.ai-sidebar-open = false; }
+                }
+            }
+            SurfaceSeparator { y: 37px; width: parent.width; height: 1px; }
+
+            if root.chat-selected: StreamChatPanel {
+                y: 38px; width: parent.width; height: parent.height - self.y;
+                messages: root.chat-messages;
+                available: root.chat-available;
+                draft-text <=> root.chat-draft-text;
+                send-message(message) => { return root.chat-send(message); }
+            }
+            if !root.chat-selected: StreamAiSidebar {
+                y: 38px; width: parent.width; height: parent.height - self.y;
+                show-close: false;
+                show-live: true;
+                live-available: root.ai-live-available;
+                live: root.ai-live;
+                muted: root.ai-muted;
+                live-error: root.ai-live-error;
+                start-live => { root.ai-start-live(); }
+                stop-live => { root.ai-stop-live(); }
+                toggle-mute => { root.ai-toggle-mute(); }
+                provider-label: root.ai-provider-label;
+                model-label: root.ai-model-label;
+                has-api-key: root.ai-has-api-key;
+                busy: root.ai-busy;
+                status-text: root.ai-status-text;
+                continue-prompt-open: root.ai-continue-prompt-open;
+                continue-prompt-text: root.ai-continue-prompt-text;
+                messages: root.ai-messages;
+                draft-text <=> root.ai-draft-text;
+                send-message(text) => { root.ai-send-message(text); }
+                stop-generation => { root.ai-stop-generation(); }
+                respond-continue-prompt(ok) => { root.ai-respond-continue(ok); }
+                clear-chat => { root.ai-clear-chat(); }
+                open-ai-settings => { root.open-tools-settings-tab(1); }
+                close-sidebar => { root.ai-sidebar-open = false; }
+            }
         }
 
         if root.tools-settings-open: Rectangle {

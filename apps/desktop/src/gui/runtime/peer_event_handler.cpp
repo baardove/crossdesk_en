@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -42,6 +43,90 @@
 #endif
 
 namespace crossdesk {
+
+namespace {
+std::atomic<uint64_t> next_chat_generation{0};
+}
+
+bool PeerEventHandler::DirectApprovalGranted() const {
+  const auto session = direct_.lock();
+  return session && session->incoming && session->request_approval && session->DataAllowed();
+}
+
+chat::Status PeerEventHandler::ReadChat(const std::string& id, bool with_messages) const {
+  std::lock_guard lock(session_chat_mutex_);
+  const auto found = session_chat_.find(id);
+  return found == session_chat_.end() ? chat::Status{} : found->second.Snapshot(with_messages);
+}
+
+void PeerEventHandler::SetChatSupported(const std::string& id, bool supported) {
+  if (id.empty() || id.size() > 256) return;
+  std::lock_guard lock(session_chat_mutex_);
+  if (!supported) {
+    session_chat_.erase(id);
+  } else if (session_chat_.size() < chat::kMaxConversations && !session_chat_.contains(id)) {
+    session_chat_.try_emplace(id, ++next_chat_generation);
+  }
+}
+
+void PeerEventHandler::AppendChat(const std::string& id, std::string_view text, bool outgoing,
+                                  uint64_t generation) {
+  std::lock_guard lock(session_chat_mutex_);
+  const auto found = session_chat_.find(id);
+  if (found != session_chat_.end() && found->second.Generation() == generation)
+    found->second.Append(text, outgoing);
+}
+
+bool GuiRuntime::SessionChatSupported() const {
+  return !unattended_host_ && !std::getenv("CROSSDESK_HEADLESS_ACTIVE");
+}
+
+std::shared_ptr<PeerEventHandler> GuiRuntime::SessionChatPeer(const std::string& id, bool host) {
+  if (id.empty() || !SessionChatSupported()) return {};
+  if (host) {
+    if (managed_host_frontend_ || !IsAuthorizedController(id)) return {};
+    const auto source = ControllerEvents(id);
+    return source && source->DataAllowed() && source->IsActive() ? source : nullptr;
+  }
+  const auto viewer = FindRemoteSession(id);
+  if (!viewer || viewer->closing_ || !viewer->peer_ ||
+      viewer->connection_status_ != MiniRtcConnectionConnected ||
+      viewer->host_approval_pending_.load() || viewer->host_approval_rejected_.load())
+    return {};
+  const auto source = viewer->peer_events_;
+  return source && source->DataAllowed() && source->IsActive() ? source : nullptr;
+}
+
+GuiRuntime::ChatStatus GuiRuntime::SessionChat(const std::string& id, bool host,
+                                              bool with_messages) {
+  const auto source = SessionChatPeer(id, host);
+  return source ? source->ReadChat(id, with_messages) : ChatStatus{};
+}
+
+bool GuiRuntime::SendSessionChat(const std::string& id, bool host, std::string_view text,
+                                uint64_t generation) {
+  if (generation == 0 || !chat::ValidText(text)) return false;
+  const auto source = SessionChatPeer(id, host);
+  if (!source || source->ReadChat(id, false).generation != generation) return false;
+  std::string frame(chat::kMagic);
+  frame.append(text);
+  const auto send = [&](MiniRtcPeerPtr* peer, const std::string& wire) {
+    if (SessionChatPeer(id, host) != source || source->ReadChat(id, false).generation != generation)
+      return -1;
+    return PeerSendReliableDataFrameToPeer(peer, frame.data(), frame.size(),
+        control_data_label_.c_str(), wire.data(), wire.size());
+  };
+  int result = -1;
+  if (host) {
+    result = WithController(id, send);
+  } else if (const auto viewer = FindRemoteSession(id); viewer && viewer->peer_events_ == source) {
+    auto callback = source->EnterCallback();
+    if (callback) result = send(viewer->peer_, source->WireId(id));
+  }
+  if (result != 0) return false;
+  source->AppendChat(id, text, true, generation);
+  return true;
+}
 
 HostPlatform GuiRuntime::ClientPlatform() {
 #if defined(_WIN32)
@@ -136,8 +221,10 @@ int PeerEventHandler::OnSignalExchange(MiniRtcSignalExchangeStage stage, const c
   const auto signal = nlohmann::json::parse(message, message + size, nullptr, false);
   if (!signal.is_object()) return -1;
   try {
+    const bool advertise_host_approval = handler->viewer_target_.empty() && !handler->IsDirect() &&
+        handler->owner_.CanAdvertiseIdApproval(handler->registration_generation_);
     return handler->device_login_.Exchange(stage, signal, handler->owner_.trusted_devices_.get(),
-                                           response, capacity);
+                                           response, capacity, advertise_host_approval);
   } catch (const std::exception&) {
     LOG_ERROR("Device login protocol or identity unavailable");
     return -1;
@@ -224,6 +311,11 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
        (type == "device_invite" && handler->viewer_target_.empty())))
     runtime->local_host_->Send({{"op", "signal"}, {"message", s}});
 #endif
+  if (type == "host_approval_request" || type == "host_approval_cancel") {
+    if (handler->registration_generation_ && handler->viewer_target_.empty() && !handler->IsDirect())
+      runtime->ReceiveIdApproval(j, handler->registration_generation_);
+    return;
+  }
   if (type == "device_invite") {
     if (handler->viewer_target_.empty()) {
       try {
@@ -345,6 +437,10 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
   if (runtime->managed_host_frontend_ && handler->viewer_target_.empty()) return;
   std::string client_id(user_id, user_id_size);
   if (handler->viewer_target_.empty() && client_id == runtime->client_id_) {
+    if (status != MiniRtcSignalConnected) {
+      runtime->signal_connected_ = false;
+      runtime->CancelIdApproval(handler->registration_generation_);
+    }
     runtime->announcements_.SetConnected(status == MiniRtcSignalConnected);
     runtime->signal_status_ = status;
     runtime->device_presence_cache_.SetSignalConnected(
@@ -479,6 +575,8 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
                             status == MiniRtcConnectionProxyRelayUnavailable ||
                             status == MiniRtcConnectionFailed ||
                             status == MiniRtcConnectionClosed;
+  if (disconnected || status == MiniRtcConnectionConnecting)
+    SetChatSupported(remote_id, false);
 
   std::shared_ptr<GuiRuntime::RemoteSession> props;
   {
@@ -904,6 +1002,8 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   // Older desktop builds advertise native directory RPC, but their Web
   // control router cannot carry it. Negotiate the Web route independently.
   information["host_info"]["supports_web_file_browser"] = UserSessionFeaturesAvailable();
+  if (SessionChatSupported() && (advertise_trust || !managed_host_frontend_))
+    information["host_info"]["session_chat_version"] = 1;
   const auto display_name = settings_.LocalDisplayName();
   if (!display_name.empty()) information["host_info"]["display_name"] = display_name;
   information["protocol_versions"] = protocol::BuildProtocolVersionsJson();

@@ -3,8 +3,10 @@
 
 #include <chrono>
 #include <future>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -25,11 +27,13 @@ class SupportAi {
     std::string error;
   };
 
-  SupportAi() = default;
+  SupportAi();
   ~SupportAi();
 
   void Configure(const SupportConfig& config);
   bool Available() const { return available_; }
+  void ConfigureGeminiLive(std::string key);
+  bool LiveAvailable() const;
   bool Send(std::string text);
   bool StartLive();
   void StopLive();
@@ -47,8 +51,14 @@ class SupportAi {
   static std::future<nlohmann::json> Request(
       Endpoint endpoint, const char* operation, std::optional<nlohmann::json> body);
   void TickStatus();
+  bool StartDevices();
+  void PlayAudio(std::string_view pcm, bool interrupted);
   void StopDevices();
   void TickLiveResponse();
+  void TickGeminiLive();
+  class GeminiSocket;
+  std::unique_ptr<GeminiSocket> gemini_socket_;
+  std::string gemini_key_;
 
   Endpoint endpoint_, live_endpoint_, chat_endpoint_;
   std::future<nlohmann::json> status_request_, chat_, live_request_;

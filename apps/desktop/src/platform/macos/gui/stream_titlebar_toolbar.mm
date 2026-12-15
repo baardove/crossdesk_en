@@ -495,9 +495,9 @@ NSColor* ColorRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a = 1.0) {
   }
 
   auto* aiBtn = [self
-      makeIconButtonWithSymbol:@"sparkles"
-                       tooltip:st.ai_sidebar_open ? @"Hide AI Assistant"
-                                                  : @"AI Assistant Sidebar"
+      makeIconButtonWithSymbol:@"bubble.left.and.bubble.right"
+                       tooltip:st.ai_sidebar_open ? @"Hide Chat and AI"
+                                                  : @"Chat and AI Sidebar"
                          width:22.0
                        handler:^{
                          if (cb && cb->on_ai_sidebar) cb->on_ai_sidebar();

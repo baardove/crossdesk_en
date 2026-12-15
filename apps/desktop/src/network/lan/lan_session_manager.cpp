@@ -25,6 +25,8 @@ namespace crossdesk::lan {
 namespace {
 using Clock = std::chrono::steady_clock;
 using Json = nlohmann::json;
+constexpr auto kApprovalTimeout = std::chrono::seconds(60);
+constexpr auto kApprovalCooldown = std::chrono::seconds(10);
 template <class T>
 bool Ready(std::future<T>& future) {
   return future.valid() &&
@@ -449,10 +451,16 @@ SessionManager::SessionPtr SessionManager::Probe(
 }
 SessionManager::SessionPtr SessionManager::Connect(
     const std::string& address, unsigned port, std::string password,
-    const std::string& expected_key, bool saved_password, bool temporary_password) {
+    const std::string& expected_key, bool saved_password, bool temporary_password,
+    bool request_approval) {
   if (stopping_ || sessions_.size() >= 24 || (controller_peer_ && !sessions_.empty()))
     throw std::runtime_error("LAN connection limit reached");
-  if (temporary_password) {
+  if (request_approval) {
+    if (!password.empty() || saved_password || temporary_password) {
+      Wipe(password);
+      throw std::invalid_argument("Approval does not use a LAN password");
+    }
+  } else if (temporary_password) {
     auto code = TemporaryPassword::Normalize(password);
     Wipe(password);
     if (code.empty()) throw std::runtime_error("Invalid invitation code");
@@ -478,12 +486,52 @@ SessionManager::SessionPtr SessionManager::Connect(
   s->channel = transport_.Connect(target, expected_key);
   s->password = std::move(password);
   s->temporary_password = temporary_password;
+  s->request_approval = request_approval;
   s->epoch = epoch_;
   s->key = "lan/" + RandomHex(16);
   s->deadline = Clock::now() + std::chrono::seconds(8);
   sessions_[s->channel->id] = s;
   return s;
 }
+bool SessionManager::CanApprove(const SessionPtr& s) const {
+  return accepting_ && !stopping_ && s && s->incoming &&
+         s->phase == Session::AwaitApproval && s->epoch == epoch_ &&
+         !s->closing && !s->failed && !s->channel->Closing() &&
+         Clock::now() < s->deadline;
+}
+
+std::optional<SessionManager::Approval> SessionManager::PendingApproval() const {
+  const auto& s = pending_approval_;
+  if (!CanApprove(s)) return std::nullopt;
+  return Approval{s->key, s->channel->remote_address, static_cast<int>(
+      std::chrono::ceil<std::chrono::seconds>(s->deadline - Clock::now()).count())};
+}
+
+void SessionManager::RespondApproval(const std::string& key, bool accept) {
+  const auto s = pending_approval_;
+  if (!s || s->key != key) return;
+  if (!CanApprove(s)) {
+    Fail(s, "ApprovalUnavailable");
+    return;
+  }
+  if (!accept) {
+    Fail(s, "ApprovalDeclined");
+    return;
+  }
+  if (!hooks_.allow_approval || !hooks_.allow_approval()) {
+    Fail(s, "ApprovalUnavailable");
+    return;
+  }
+  pending_approval_.reset();
+  approval_retry_at_ = Clock::now() + kApprovalCooldown;
+  s->deadline = Clock::now() + std::chrono::seconds(10);
+  try {
+    Prepare(s);
+  } catch (...) {
+    Fail(s, "PeerPreparationFailed");
+  }
+}
+
 bool SessionManager::Send(const SessionPtr& s, Json j, bool sequenced) {
   j["version"] = 2;
   if (sequenced) {
@@ -625,12 +673,37 @@ void SessionManager::Message(const SessionPtr& s, const std::string& text) {
     return;
   }
   if (s->phase == Session::AwaitAuth) {
-    Check(type == "auth" && !j.contains("session_id") && !j.contains("seq") &&
-          Id(j.at("request_id")) && j.at("password").is_string() &&
-          !j.contains("share") && !j.contains("proof"));
+    Check((type == "auth" || type == "approval_request") &&
+          !j.contains("session_id") && !j.contains("seq") &&
+          Id(j.at("request_id")) && !j.contains("share") && !j.contains("proof"));
     Capable(j, s->channel->remote_address.find(':') != std::string::npos);
     s->negotiated_protocol_version = protocol::NegotiateLanExtensionVersion(j);
     s->auth_request = j.at("request_id");
+    if (type == "approval_request") {
+      Check(!j.contains("password") && !j.contains("credential_type"));
+      if (!accepting_ || stopping_ || s->epoch != epoch_ ||
+          s->channel->Closing() || Clock::now() >= s->deadline ||
+          !hooks_.allow_approval || !hooks_.allow_approval()) {
+        Fail(s, "ApprovalUnavailable");
+        return;
+      }
+      const auto now = Clock::now();
+      if (pending_approval_) {
+        Fail(s, "Busy", static_cast<int>(kApprovalCooldown.count()));
+        return;
+      }
+      if (now < approval_retry_at_) {
+        Fail(s, "AuthenticationRateLimited", static_cast<int>(
+            std::chrono::ceil<std::chrono::seconds>(approval_retry_at_ - now).count()));
+        return;
+      }
+      s->request_approval = true;
+      s->phase = Session::AwaitApproval;
+      s->deadline = now + kApprovalTimeout;
+      pending_approval_ = s;
+      return;
+    }
+    Check(j.at("password").is_string());
     auto& submitted = j["password"].get_ref<std::string&>();
     const bool temporary = j.value("credential_type", std::string("password")) == "temporary";
     if (temporary) submitted = TemporaryPassword::Normalize(submitted);
@@ -675,7 +748,12 @@ void SessionManager::Message(const SessionPtr& s, const std::string& text) {
     return;
   }
   if (s->phase == Session::AwaitAuthResult) {
-    Check(type == "auth_result" && j.at("request_id") == s->auth_request &&
+    if (s->request_approval && Clock::now() >= s->deadline) {
+      Close(s, "ApprovalTimeout");
+      return;
+    }
+    Check(type == (s->request_approval ? "approval_result" : "auth_result") &&
+          j.at("request_id") == s->auth_request &&
           !j.contains("seq"));
     if (!j.value("success", false)) {
       Close(s, "InvalidCredentials");
@@ -745,6 +823,10 @@ void SessionManager::Dispose(const SessionPtr& s) {
 void SessionManager::Close(const SessionPtr& s, const std::string& error) {
   if (!s || s->closing.exchange(true)) return;
   s->authorized = false;
+  if (pending_approval_ == s) {
+    pending_approval_.reset();
+    approval_retry_at_ = Clock::now() + kApprovalCooldown;
+  }
   if (error.empty() && !s->session_id.empty() &&
       s->phase >= Session::AwaitOffer)
     transport_.Send(s->channel, Json{{"version", 2},
@@ -822,6 +904,9 @@ void SessionManager::FinishPasswordChange() {
 void SessionManager::Tick() {
   if (!invite_.id.empty() && !invite_.Remaining()) RevokeInvite();
   if (Ready(reset_job_)) FinishPasswordChange();
+  if (const auto s = pending_approval_;
+      s && (!CanApprove(s) || !hooks_.allow_approval || !hooks_.allow_approval()))
+    Fail(s, Clock::now() >= s->deadline ? "ApprovalTimeout" : "ApprovalUnavailable");
   for (auto it = auth_jobs_.begin(); it != auth_jobs_.end();) {
     if (!Ready(it->result)) {
       ++it;
@@ -890,7 +975,7 @@ void SessionManager::Tick() {
     if (s->incoming) {
       s->phase = Session::AwaitOffer;
       s->deadline = Clock::now() + std::chrono::seconds(5);
-      Json auth_result = {{"type", "auth_result"},
+      Json auth_result = {{"type", s->request_approval ? "approval_result" : "auth_result"},
                           {"request_id", s->auth_request},
                           {"success", true},
                           {"session_id", s->session_id},
@@ -922,6 +1007,8 @@ void SessionManager::Tick() {
     if (event.kind == Transport::Event::ListenerStopped) {
       const auto listener = find_listener(event.listener);
       if (listener != listeners_.end()) {
+        if (const auto s = pending_approval_; s && s->channel->listener == event.listener)
+          Close(s, "ListenerChanged");
         listeners_.erase(listener);
         interface_check_ = {};
         if (hooks_.diagnostic) hooks_.diagnostic("resuming listener after stalled manager");
@@ -963,14 +1050,21 @@ void SessionManager::Tick() {
       s->phase = s->incoming ? Session::AwaitAuth : Session::AwaitAuthResult;
       if (!s->incoming) {
         s->auth_request = RandomHex(16);
-        Json auth = {{"type", "auth"},
-                     {"request_id", s->auth_request},
-                     {"password", std::exchange(s->password, {})},
-                     {"capabilities", Capabilities()}};
-        if (s->temporary_password)
-          auth["credential_type"] = "temporary";
-        Send(s, auth);
-        Wipe(auth["password"].get_ref<std::string&>());
+        if (s->request_approval) {
+          s->deadline = Clock::now() + kApprovalTimeout + std::chrono::seconds(10);
+          Send(s, {{"type", "approval_request"},
+                   {"request_id", s->auth_request},
+                   {"capabilities", Capabilities()}});
+        } else {
+          Json auth = {{"type", "auth"},
+                       {"request_id", s->auth_request},
+                       {"password", std::exchange(s->password, {})},
+                       {"capabilities", Capabilities()}};
+          if (s->temporary_password)
+            auth["credential_type"] = "temporary";
+          Send(s, auth);
+          Wipe(auth["password"].get_ref<std::string&>());
+        }
       }
     } else if (event.kind == Transport::Event::Closed) {
       if (event.payload.rfind("HostKeyChanged:", 0) == 0 &&
@@ -1003,8 +1097,10 @@ void SessionManager::Tick() {
     }
     if (s->phase != Session::Connected && now >= s->deadline &&
         !(s->phase == Session::Connecting && IsDnsName(s->target.address))) {
-      Fail(s, s->phase == Session::Negotiating ? "IceConnectionTimeout"
-                                               : "Timeout");
+      const bool waiting_for_approval = s->phase == Session::AwaitApproval ||
+          (s->request_approval && s->phase == Session::AwaitAuthResult);
+      Fail(s, waiting_for_approval ? "ApprovalTimeout"
+              : s->phase == Session::Negotiating ? "IceConnectionTimeout" : "Timeout");
       continue;
     }
     std::deque<std::string> signals;

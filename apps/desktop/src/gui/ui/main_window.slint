@@ -81,6 +81,22 @@ enum CopyFeedback { idle, success, failed }
 enum CopyTarget { address, password }
 enum SponsorPlatform { afdian, kofi, github }
 
+component GalleryWorkspaceTab inherits WorkbenchButton {
+    in property <bool> selected;
+    height: 24px;
+    text-size: 12px;
+    text-color: root.selected ? white : WorkbenchStyle.text;
+    normal-background: root.selected ? ButtonStyle.selected : UiTheme.surface;
+    hover-background: root.selected ? ButtonStyle.selected-hover : ButtonStyle.hover;
+    pressed-background: root.selected ? ButtonStyle.selected-pressed : ButtonStyle.pressed;
+    normal-outline-color: root.selected ? ButtonStyle.selected : ButtonStyle.border;
+    outline-focused: root.has-focus;
+    outline-color: root.outline-focused
+        ? (root.selected ? white : UiSurface.focus) : root.normal-outline-color;
+    accessible-role: radio-button;
+    accessible-checked: root.selected;
+}
+
 component UpdateBadge inherits WorkbenchButton {
     in property <bool> ready: false;
     width: self.content-width;
@@ -566,7 +582,7 @@ export component MainWindow inherits Window {
     min-width: root.minimum-window-width;
     max-width: root.gallery-mode ? 16384px : root.minimum-window-width;
     min-height: root.minimum-window-height;
-    max-height: root.gallery-mode ? 16384px : root.minimum-window-height;
+    max-height: root.support-mode ? root.minimum-window-height : 16384px;
     no-frame: root.custom-titlebar;
     background: root.custom-titlebar ? transparent : UiTheme.surface;
     default-font-size: ImGuiFontStyle.base;
@@ -595,6 +611,12 @@ export component MainWindow inherits Window {
     in-out property <int> support-queue-filter: 0;
     in property <string> support-queue-error: "";
     in-out property <bool> support-queue-open: false;
+    private property <bool> gallery-tabs-visible: root.gallery-mode && !root.support-mode && !root.support-dedicated;
+    private property <bool> gallery-queue-visible: root.gallery-tabs-visible && root.support-queue-open;
+    function close-gallery-queue() {
+        root.support-queue-open = false;
+        deskhub-tab.focus();
+    }
     callback connect-support-device(string);
     callback refresh-support-queue();
     changed gallery-network-open => {
@@ -687,11 +709,14 @@ export component MainWindow inherits Window {
         root.custom-titlebar && !root.gallery-fullscreen ? LinuxTitlebarStyle.height : 0px;
     out property <length> minimum-window-width: root.support-mode ? (root.support-ai-open ? 780px : 440px) : 640px;
     out property <length> minimum-window-height:
-        (root.support-mode ? (root.support-queue-enabled ? 548px : 474px)
-            + (root.support-display-name-save-failed ? 24px : 0px)
+        (root.support-mode ? (root.support-queue-enabled ? 624px : 474px)
+            + (root.controllers.length > 0 ? 56px : 0px)
+            + (root.support-display-name-save-failed ? 26px : 0px)
             : root.gallery-mode ? 448px : 472px) + root.titlebar-height;
     private property <length> wayland-corner-radius: 12px;
     in property <[ControllerEntry]> controllers;
+    in property <bool> host-chat-unread: false;
+    callback host-help-open-requested(bool);
     in-out property <int> selected-controller: 0;
     in-out property <bool> controlled-mode: false;
     changed controlled-mode => { GlobalTooltipState.active = false; }
@@ -781,7 +806,7 @@ export component MainWindow inherits Window {
         password-type.close-menu();
         root.invite-dialog-open = false; root.show-invite = false;
         root.recent-tooltip-visible = false;
-        recent-scroll.content-x = 0px;
+        recent-scroll.content-y = 0px;
         if !root.lan-mode {
             root.lan-port-editing = false;
             if root.lan-port-dirty && root.lan-endpoint-error == "" { root.lan-apply-pending = true; }
@@ -937,15 +962,27 @@ export component MainWindow inherits Window {
     callback lan-cancel-connect;
     callback lan-prepare-connect(string, bool) -> string;
     callback lan-probe(string, string);
-    callback lan-connect(string, string, string, bool, bool);
+    callback lan-connect(string, string, string, bool, bool, bool);
+    in property <bool> lan-approval-requested: false;
+    in property <bool> connection-approval-available: false;
+    callback connection-request-approval();
     private property <bool> prompt-password-required: root.lan-open ? root.lan-password-required : root.connection-password-required;
     private property <bool> prompt-validating: root.lan-open ? root.lan-connecting : root.connection-validating;
     private property <bool> prompt-pending: root.lan-open ? root.lan-connecting : root.connection-pending;
+    private property <bool> prompt-can-request-approval:
+        root.prompt-password-required && !root.prompt-validating && !root.prompt-pending
+        && !root.entering-invite
+        && (root.lan-open ? root.lan-retry-after == 0 && root.lan-key-change == ""
+                          : root.connection-approval-available);
     private property <string> prompt-status-text: !root.lan-open ? root.connection-status-text
-        : root.lan-connecting ? GalleryStrings.texts[56]
+        : root.lan-connecting ? (root.lan-approval-requested
+            ? "Waiting for the remote user to accept your connection..." : GalleryStrings.texts[56])
         : root.lan-retry-after > 0 ? GalleryStrings.retry-after(root.lan-retry-after)
         : root.lan-message == "DirectPortUnreachable" ? GalleryStrings.texts[228] + " " + root.lan-remote-port
         : root.lan-key-change != "" ? GalleryStrings.texts[222] + "\n" + root.lan-key-change
+        : root.lan-message == "ApprovalUnavailable" ? "The remote device cannot accept connection requests."
+        : root.lan-message == "ApprovalDeclined" ? "The remote user declined the connection."
+        : root.lan-message == "ApprovalTimeout" ? "The connection request timed out."
         : root.lan-message == "InvalidCredentials" ? UiStrings.reinput-password
         : root.lan-message == "" || root.lan-message == "AuthenticationRateLimited" ? GalleryStrings.texts[270]
         : LanStrings.error-message(root.lan-message);
@@ -954,7 +991,7 @@ export component MainWindow inherits Window {
         if root.lan-open {
             if root.lan-connecting || root.lan-retry-after > 0 || (root.lan-access-password.character-count != 6 && !root.entering-invite) { return; }
             root.lan-connect(root.lan-remote-address, root.lan-remote-port, root.lan-access-password,
-                !root.entering-invite && root.lan-remember-password, root.lan-view-only);
+                !root.entering-invite && root.lan-remember-password, root.lan-view-only, false);
             root.lan-access-password = "";
         } else { root.connection-submit-password(root.connection-password, !root.entering-invite && root.connection-remember-password); }
     }
@@ -970,6 +1007,7 @@ export component MainWindow inherits Window {
     in-out property <string> remote-id-input: "";
     in-out property <bool> connect-view-only: false;
     in property <bool> password-visible: false;
+    private property <bool> support-password-visible: true;
     in property <bool> password-change-pending: false;
     in property <HostPresence> host-presence: unused;
     in property <bool> signal-connected: false;
@@ -982,6 +1020,7 @@ export component MainWindow inherits Window {
     in property <bool> signal-tls-error: false;
     in property <[RecentConnection]> recent-connections;
     in-out property <bool> recent-incoming: false;
+    in-out property <bool> recent-list-mode: false;
     callback recent-direction-selected();
     function select-history-direction(incoming: bool) {
         if root.recent-incoming != incoming {
@@ -994,9 +1033,14 @@ export component MainWindow inherits Window {
         root.recent-tooltip-visible = false;
         root.recent-tooltip-index = -1;
         root.recent-tooltip-id = "";
-        recent-scroll.content-x = 0px;
+        recent-scroll.content-y = 0px;
     }
-    out property <length> recent-preview-width: max(1px, (recent-scroll.width - 24px) / 3);
+    changed recent-list-mode => {
+        recent-scroll.content-y = 0px;
+        root.recent-tooltip-visible = false;
+        root.copy-feedback = CopyFeedback.idle;
+    }
+    out property <length> recent-preview-width: max(1px, (recent-scroll.visible-width - 24px) / 3);
     out property <length> recent-preview-height: 80px;
     private property <length> recent-card-height: root.recent-preview-height + 53px;
     in property <[string]> recent-groups: [GalleryStrings.texts[57], GalleryStrings.texts[31]];
@@ -1004,7 +1048,7 @@ export component MainWindow inherits Window {
     callback recent-group-selected(int);
     public function reset-history-view() {
         recent-group-filter.close-menu();
-        recent-scroll.content-x = 0px;
+        recent-scroll.content-y = 0px;
         root.recent-tooltip-visible = false;
         root.recent-tooltip-id = "";
         root.recent-tooltip-index = -1;
@@ -1027,7 +1071,7 @@ export component MainWindow inherits Window {
     }
     changed recent-group-index => {
         root.recent-tooltip-visible = false;
-        recent-scroll.content-x = 0px;
+        recent-scroll.content-y = 0px;
     }
     in property <[AnnouncementItem]> announcements;
     in property <int> announcement-unread;
@@ -1188,6 +1232,8 @@ export component MainWindow inherits Window {
     in property <string> approval-visible-remote-id: "";
     in property <bool> approval-temporary-remote-id: false;
     in property <string> approval-controller-name: "";
+    in property <bool> approval-without-password: false;
+    in property <string> approval-source-address: "";
     in property <int> approval-remaining-seconds: 60;
     callback respond-host-approval(string, bool);
 
@@ -1542,6 +1588,7 @@ export component MainWindow inherits Window {
     private property <bool> recent-tooltip-visible: false;
     private property <int> recent-tooltip-index: -1;
     private property <length> recent-tooltip-card-x: 0px;
+    private property <length> recent-tooltip-card-y: 0px;
     private property <string> recent-tooltip-id: "";
     private property <bool> dialog-focus-pending: false;
 
@@ -1707,8 +1754,8 @@ export component MainWindow inherits Window {
                     if event.text == Key.Escape { root.cancel-settings(); root.settings-open = false; }
                     return accept;
                 }
-                if root.support-queue-open && event.text == Key.Escape {
-                    root.support-queue-open = false;
+                if root.gallery-queue-visible && event.text == Key.Escape {
+                    root.close-gallery-queue();
                     return accept;
                 }
                 return reject;
@@ -1784,7 +1831,6 @@ export component MainWindow inherits Window {
                     enabled: !root.id-connections-blocked && !root.connection-pending && !root.lan-connecting;
                     mouse-cursor: pointer;
                     clicked => {
-                        root.support-queue-open = false;
                         root.controlled-mode = false;
                         root.controller-panel-open = false;
                         if root.lan-mode { root.select-connection-mode(false); }
@@ -1808,7 +1854,6 @@ export component MainWindow inherits Window {
                     enabled: !root.connection-pending && !root.lan-connecting;
                     mouse-cursor: pointer;
                     clicked => {
-                        root.support-queue-open = false;
                         root.controlled-mode = false;
                         root.controller-panel-open = false;
                         if !root.lan-mode { root.select-connection-mode(true); }
@@ -1842,7 +1887,6 @@ export component MainWindow inherits Window {
                         root.menu-open = false;
                         root.gateway-popup-open = false;
                         root.controller-panel-open = false;
-                        root.support-queue-open = false;
                         root.controlled-mode = true;
                     }
                 }
@@ -1898,35 +1942,15 @@ export component MainWindow inherits Window {
         }
         open-gallery-button := WorkbenchButton {
             visible: !root.gallery-mode && !root.support-mode;
-            x: (queue-button.visible ? queue-button.x : menu-button.x) - self.width - 8px;
+            x: menu-button.x - self.width - 8px;
             y: connection-mode-switch.y;
-            width: 80px; height: 28px;
+            width: 114px; height: 28px;
             normal-background: UiTheme.surface;
-            text: GalleryStrings.texts[54];
+            text: "DeskHub/Queue";
             z: 8;
             clicked => {
-                root.support-queue-open = false;
                 root.gateway-popup-open = false;
                 root.open-gallery();
-            }
-        }
-        queue-button := WorkbenchButton {
-            visible: !root.gallery-mode && !root.support-mode && !root.support-dedicated;
-            x: menu-button.x - self.width - 8px;
-            y: open-gallery-button.y;
-            width: 66px; height: 28px;
-            normal-background: UiTheme.surface;
-            text: "Queue";
-            primary: root.support-queue-open;
-            accessible-expandable: true;
-            accessible-expanded: root.support-queue-open;
-            z: 8;
-            clicked => {
-                root.gateway-popup-open = false;
-                root.menu-open = false;
-                root.controller-panel-open = false;
-                root.support-queue-open = !root.support-queue-open;
-                if root.support-queue-open { root.refresh-support-queue(); }
             }
         }
         controlled-button := WorkbenchButton {
@@ -2041,7 +2065,7 @@ export component MainWindow inherits Window {
         }
 
         // Full-width Controlled view when the 3rd "Controlled" tab is selected.
-        if !root.gallery-mode && !root.support-queue-open && root.controlled-active: WorkbenchCard {
+        if !root.gallery-mode && root.controlled-active: WorkbenchCard {
             x: 20px; y: 40px;
             width: parent.width - 40px;
             height: parent.height - 80px;
@@ -2234,17 +2258,20 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if !root.support-queue-enabled && !root.support-dedicated: VerticalLayout {
+                    VerticalLayout {
                         spacing: 4px;
                         HorizontalLayout {
                             height: 20px;
                             Text { text: UiStrings.password; font-size: 11.5px; color: WorkbenchStyle.muted; vertical-alignment: center; horizontal-stretch: 1; }
                             WorkbenchButton {
                                 width: 26px; height: 20px; quiet: true;
-                                icon: root.password-visible ? FontAwesomeIcons.eye : FontAwesomeIcons.eye-slash;
-                                clicked => { root.toggle-password-visibility(); }
+                                icon: root.support-password-visible ? FontAwesomeIcons.eye : FontAwesomeIcons.eye-slash;
+                                accessible-label: root.support-password-visible ? "Hide password" : "Show password";
+                                tooltip: root.support-password-visible ? "Hide password" : "Show password";
+                                enabled: root.local-password != "";
+                                clicked => { root.support-password-visible = !root.support-password-visible; }
                             }
-                            WorkbenchButton {
+                            if !root.support-queue-enabled && !root.support-dedicated: WorkbenchButton {
                                 width: 26px; height: 20px; quiet: true;
                                 icon: FontAwesomeIcons.rotate; tooltip: UiStrings.refresh-password;
                                 enabled: !root.password-change-pending;
@@ -2258,13 +2285,15 @@ export component MainWindow inherits Window {
                             outline-color: UiSurface.edge;
                             Text {
                                 x: 12px; width: parent.width - 52px; height: parent.height;
-                                text: root.local-password == "" ? "—" : root.password-visible ? root.local-password : "••••••";
+                                text: root.local-password == "" ? "—" : root.support-password-visible ? root.local-password : "••••••";
                                 font-size: 19px; font-weight: 500; letter-spacing: 2px;
                                 color: WorkbenchStyle.text; vertical-alignment: center;
                             }
                             CopyButton {
                                 x: parent.width - self.width - 2px; y: 1px;
                                 feedback: root.copy-target == CopyTarget.password ? root.copy-feedback : CopyFeedback.idle;
+                                tooltip: UiStrings.password;
+                                success-description: UiStrings.copied;
                                 enabled: root.local-password != "" && !root.password-change-pending;
                                 clicked => { root.show-copy-feedback(CopyTarget.password, root.copy-password(root.local-password)); }
                             }
@@ -2379,6 +2408,12 @@ export component MainWindow inherits Window {
                             }
                             SettingsButton {
                                 y: (parent.height - self.height) / 2;
+                                width: max(54px, self.label-width); height: 28px;
+                                text: root.host-chat-unread ? "New chat" : "Chat";
+                                clicked => { root.host-help-open-requested(true); }
+                            }
+                            SettingsButton {
+                                y: (parent.height - self.height) / 2;
                                 width: 92px; height: 28px; destructive: true;
                                 text: ServerStrings.disconnect;
                                 clicked => { root.disconnect-all-controllers(); }
@@ -2424,7 +2459,7 @@ export component MainWindow inherits Window {
         }
 
         Rectangle {
-            y: 0px; height: parent.height - 28px; visible: !root.gallery-mode && !root.support-mode && !root.controlled-active && !root.support-queue-open;
+            y: 0px; height: parent.height - 28px; visible: !root.gallery-mode && !root.support-mode && !root.controlled-active;
         // Two balanced cards keep identity and connection actions distinct.
         Rectangle {
             x: 20px; y: 40px; width: parent.width - 40px; height: 208px;
@@ -2863,27 +2898,54 @@ export component MainWindow inherits Window {
             height: parent.height - self.y;
             // This observer survives model resets that destroy hovered cards
             // before their has-hover changed handler can dismiss the details.
-            private property <length> cards-top: recent-list.y + recent-scroll.y + recent-scroll.content-y;
+            private property <length> rows-top: recent-list.y + recent-scroll.y;
+            private property <length> hovered-row-top:
+                self.rows-top + recent-scroll.content-y + root.recent-tooltip-card-y;
             private property <bool> card-hovered: root.window-active && self.has-hover
                 && root.recent-tooltip-index >= 0
                 && root.recent-tooltip-index < root.recent-connections.length
                 && root.recent-connections[root.recent-tooltip-index].remote-id == root.recent-tooltip-id
                 && self.mouse-x >= max(recent-list.x + recent-scroll.x,
-                    recent-list.x + recent-scroll.x + recent-scroll.content-x + root.recent-tooltip-card-x)
+                    recent-list.x + recent-scroll.x + root.recent-tooltip-card-x)
                 && self.mouse-x < min(recent-list.x + recent-scroll.x + recent-scroll.width,
-                    recent-list.x + recent-scroll.x + recent-scroll.content-x + root.recent-tooltip-card-x + root.recent-preview-width)
-                && self.mouse-y >= self.cards-top
-                && self.mouse-y < self.cards-top + root.recent-card-height;
+                    recent-list.x + recent-scroll.x + root.recent-tooltip-card-x + recent-scroll.item-width)
+                && self.mouse-y >= max(self.rows-top, self.hovered-row-top)
+                && self.mouse-y < min(self.rows-top + recent-scroll.visible-height,
+                    self.hovered-row-top + recent-scroll.item-height);
             changed card-hovered => {
                 if !self.card-hovered { root.recent-tooltip-visible = false; }
             }
 
             if root.connections-io-notice != "": Text {
                 x: history-switch.x + history-switch.width + 8px; y: 0px;
-                width: max(0px, recent-import-btn.x - self.x - 8px);
+                width: max(0px, recent-view-switch.x - self.x - 8px);
                 height: 32px;
                 text: root.connections-io-notice;
                 color: #18794e; font-size: 11px; vertical-alignment: center; overflow: elide;
+            }
+            recent-view-switch := HorizontalLayout {
+                x: recent-import-btn.x - self.width - 6px; y: 2px;
+                width: 56px; height: 28px; spacing: 4px;
+                WorkbenchButton {
+                    width: 26px; height: 28px;
+                    icon: FontAwesomeIcons.table-cells;
+                    tooltip: "Cards view";
+                    accessible-label: "Cards view";
+                    accessible-checkable: true;
+                    accessible-checked: !root.recent-list-mode;
+                    primary: !root.recent-list-mode;
+                    clicked => { root.recent-list-mode = false; }
+                }
+                WorkbenchButton {
+                    width: 26px; height: 28px;
+                    icon: FontAwesomeIcons.list;
+                    tooltip: "List view";
+                    accessible-label: "List view";
+                    accessible-checkable: true;
+                    accessible-checked: root.recent-list-mode;
+                    primary: root.recent-list-mode;
+                    clicked => { root.recent-list-mode = true; }
+                }
             }
             recent-import-btn := WorkbenchButton {
                 x: recent-export-btn.x - self.width - 6px; y: 2px;
@@ -2905,14 +2967,14 @@ export component MainWindow inherits Window {
             }
             recent-heading := Text {
                 x: 20px; y: 0px; height: 32px;
-                width: min(self.preferred-width, recent-import-btn.x - history-switch.width - self.x - 24px);
+                width: min(self.preferred-width, recent-view-switch.x - history-switch.width - self.x - 24px);
                 text: UiStrings.recent-connections; font-size: 15px; font-weight: 600;
                 color: WorkbenchStyle.text; vertical-alignment: center; overflow: elide;
             }
             history-switch := ModeSwitch {
                 x: recent-heading.x + recent-heading.width + 12px;
                 y: (recent-heading.height - self.height) / 2;
-                width: min(max(174px, self.label-width), recent-import-btn.x - 134px);
+                width: min(max(164px, self.label-width), recent-view-switch.x - 138px);
                 checked: root.recent-incoming;
                 left-label: GalleryStrings.texts[245];
                 right-label: GalleryStrings.texts[242];
@@ -2923,7 +2985,7 @@ export component MainWindow inherits Window {
             recent-group-filter := GroupFilter {
                 visible: !root.recent-incoming;
                 x: parent.width - self.width - 20px; y: 0px;
-                width: 155px; height: 32px;
+                width: 114px; height: 32px;
                 normal-background: UiTheme.surface;
                 normal-outline-color: UiSurface.edge;
                 hover-outline-color: UiSurface.hover;
@@ -2941,7 +3003,7 @@ export component MainWindow inherits Window {
                 x: 20px;
                 y: 34px;
                 width: parent.width - 40px;
-                height: root.recent-card-height + 18px;
+                height: max(0px, parent.height - self.y - 4px);
                 // A light flat surface groups the cards and their scrollbar.
                 background: root.recent-connections.length > 0 ? WorkbenchStyle.field-surface : transparent;
                 outline-enabled: root.recent-connections.length > 0;
@@ -2976,21 +3038,24 @@ export component MainWindow inherits Window {
                     x: 6px; y: 5px;
                     width: parent.width - 12px;
                     height: parent.height - 6px;
-                    horizontal-stretch: 1;
-                    vertical-scrollbar-policy: always-off;
-                    changed viewport-x => {
+                    private property <int> columns: root.recent-list-mode ? 1 : 3;
+                    private property <length> item-width: root.recent-list-mode ? self.visible-width : root.recent-preview-width;
+                    private property <length> item-height: root.recent-list-mode ? 44px : root.recent-card-height;
+                    private property <length> row-spacing: root.recent-list-mode ? 4px : 10px;
+                    viewport-width: self.visible-width;
+                    viewport-height: max(0px, ceil(root.recent-connections.length / self.columns)
+                        * (self.item-height + self.row-spacing) - self.row-spacing) + 4px;
+                    horizontal-scrollbar-policy: always-off;
+                    changed viewport-y => {
                         root.recent-tooltip-visible = false;
                         root.copy-feedback = CopyFeedback.idle;
                     }
 
-                HorizontalLayout {
-                    padding: 0px;
-                    padding-bottom: 10px;
-                    spacing: 12px;
-                    alignment: start;
                     for connection[index] in root.recent-connections: connection-card := Rectangle {
-                        width: root.recent-preview-width;
-                        height: root.recent-card-height + 2px;
+                        x: mod(index, recent-scroll.columns) * (recent-scroll.item-width + 12px);
+                        y: floor(index / recent-scroll.columns) * (recent-scroll.item-height + recent-scroll.row-spacing);
+                        width: recent-scroll.item-width;
+                        height: recent-scroll.item-height;
                         background: transparent;
                         private property <length> badge-inset: 8px;
                         private property <length> badge-height: 22px;
@@ -3004,7 +3069,7 @@ export component MainWindow inherits Window {
                             }
                         }
                         private property <length> content-width: self.width;
-                        private property <length> scroll-offset: recent-scroll.content-x;
+                        private property <length> scroll-offset: recent-scroll.content-y;
                         private property <string> device-id: connection.remote-id;
                         private property <int> group-index: root.recent-group-index;
                         private property <bool> incoming-view: root.recent-incoming;
@@ -3012,15 +3077,24 @@ export component MainWindow inherits Window {
                         changed device-id => { card-menu.close-menu(); }
                         changed group-index => { card-menu.close-menu(); }
                         changed incoming-view => { card-menu.close-menu(); }
+                        private property <bool> list-view: root.recent-list-mode;
+                        changed list-view => { card-menu.close-menu(); }
+                        function reveal() {
+                            if self.y < -recent-scroll.content-y {
+                                recent-scroll.content-y = -self.y;
+                            } else if self.y + self.height > -recent-scroll.content-y + recent-scroll.visible-height {
+                                recent-scroll.content-y = recent-scroll.visible-height - self.y - self.height;
+                            }
+                        }
 
                         Rectangle {
                             width: connection-card.content-width;
-                            height: root.recent-card-height;
+                            height: connection-card.height;
                             border-radius: UiRadius.surface;
                             background: UiTheme.surface;
                             clip: true;
 
-                            Rectangle {
+                            if !root.recent-list-mode: Rectangle {
                                 x: 0px;
                                 y: 0px;
                                 width: parent.width;
@@ -3078,7 +3152,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
-                            SurfaceSeparator {
+                            if !root.recent-list-mode: SurfaceSeparator {
                                 y: root.recent-preview-height; width: parent.width; height: 1px;
                                 outline-color: UiSurface.separator;
                             }
@@ -3096,7 +3170,7 @@ export component MainWindow inherits Window {
                         }
                         card-touch := TouchArea {
                             width: connection-card.content-width;
-                            height: root.recent-card-height;
+                            height: connection-card.height;
                             // The gap between the buttons must not activate the card.
                             mouse-cursor: connection.incoming || self.over-actions ? default : pointer;
                             clicked => { if !self.over-actions { connection-card.connect(); } }
@@ -3113,6 +3187,7 @@ export component MainWindow inherits Window {
                                 if root.window-active && self.over-details {
                                     root.recent-tooltip-index = index;
                                     root.recent-tooltip-card-x = connection-card.x;
+                                    root.recent-tooltip-card-y = connection-card.y;
                                     root.recent-tooltip-id = connection.remote-id;
                                     root.recent-tooltip-visible = true;
                                 } else if root.recent-tooltip-id == connection.remote-id {
@@ -3123,7 +3198,8 @@ export component MainWindow inherits Window {
                             changed mouse-x => { if self.over-details { self.update-details(); } }
                             changed mouse-y => { if self.over-details { self.update-details(); } }
                             card-menu := GalleryMenuButton {
-                                x: parent.width - self.width - connection-card.badge-inset; y: connection-card.badge-inset;
+                                x: parent.width - self.width - connection-card.badge-inset;
+                                y: root.recent-list-mode ? (parent.height - self.height) / 2 : connection-card.badge-inset;
                                 width: 30px; height: connection-card.badge-height;
                                 compact-trigger: true;
                                 compact-menu: true;
@@ -3174,11 +3250,15 @@ export component MainWindow inherits Window {
                                 }
                             }
                             name-focus := FocusScope {
-                                x: 10px; y: root.recent-preview-height + 3px;
-                                width: parent.width - self.x - 8px; height: 17px;
+                                x: 10px; y: root.recent-list-mode ? 4px : root.recent-preview-height + 3px;
+                                width: (root.recent-list-mode
+                                    ? (connection.incoming ? card-menu.x : actions.x) - 8px
+                                    : parent.width - 8px) - self.x;
+                                height: 17px;
                                 enabled: name-label.preferred-width > self.width;
                                 accessible-role: text;
                                 accessible-label: connection.display-name;
+                                changed has-focus => { if self.has-focus { connection-card.reveal(); } }
                                 name-label := Text {
                                     x: 0px;
                                     width: parent.width - (suffix.visible ? suffix.width : 0px);
@@ -3200,9 +3280,14 @@ export component MainWindow inherits Window {
                                 }
                             }
                             Text {
-                                x: name-focus.x; y: actions.y;
-                                width: (connection.incoming ? parent.width - 8px : actions.x - 5px) - self.x;
-                                height: actions.height; text: connection-card.source;
+                                x: name-focus.x; y: root.recent-list-mode ? 21px : actions.y;
+                                width: root.recent-list-mode ? name-focus.width
+                                    : (connection.incoming ? parent.width - 8px : actions.x - 5px) - self.x;
+                                height: root.recent-list-mode ? 18px : actions.height;
+                                private property <string> list-status: connection.incoming ? connection.last-connected
+                                    : connection.lan ? "LAN" : connection-card.available ? UiStrings.online : UiStrings.offline;
+                                text: connection-card.source + (!root.recent-list-mode || self.list-status == ""
+                                    ? "" : " · " + self.list-status);
                                 font-size: 11px; color: WorkbenchStyle.muted-text;
                                 vertical-alignment: center; overflow: elide;
                             }
@@ -3210,8 +3295,10 @@ export component MainWindow inherits Window {
                                 visible: !connection.incoming;
                                 // One pixel of border plus eight pixels of clear space on both edges.
                                 private property <length> edge-inset: 9px;
-                                x: parent.width - self.width - self.edge-inset;
-                                y: parent.height - self.height - self.edge-inset;
+                                x: root.recent-list-mode ? card-menu.x - self.width - 8px
+                                    : parent.width - self.width - self.edge-inset;
+                                y: root.recent-list-mode ? (parent.height - self.height) / 2
+                                    : parent.height - self.height - self.edge-inset;
                                 width: connect-action.x + connect-action.width; height: view-action.height;
                                 view-action := RecentActionButton {
                                     x: 0px; y: 0px;
@@ -3221,6 +3308,7 @@ export component MainWindow inherits Window {
                                     pressed-background: UiTheme.pick(#d2ddea, ControlStyle.pressed);
                                     icon-image: @image-url("icons/monitor-play.svg");
                                     tooltip: UiStrings.view-only;
+                                    changed has-focus => { if self.has-focus { connection-card.reveal(); } }
                                     clicked => {
                                         root.copy-feedback = CopyFeedback.idle;
                                         root.recent-tooltip-visible = false;
@@ -3233,6 +3321,7 @@ export component MainWindow inherits Window {
                                     destructive: connection.connected;
                                     icon-image: connection.connected ? @image-url("icons/close-white.svg") : @image-url("icons/arrow-right-white.svg");
                                     tooltip: connection.connected ? GalleryStrings.texts[96] : UiStrings.connect;
+                                    changed has-focus => { if self.has-focus { connection-card.reveal(); } }
                                     clicked => {
                                         root.copy-feedback = CopyFeedback.idle;
                                         root.recent-tooltip-visible = false;
@@ -3247,39 +3336,22 @@ export component MainWindow inherits Window {
                             }
                         }
                         FlatSurface {
-                            width: parent.width; height: root.recent-card-height;
+                            width: parent.width; height: connection-card.height;
                              border-radius: UiRadius.surface;
                             outline-color: card-touch.has-hover || card-menu.menu-open ? UiSurface.hover : UiSurface.edge;
                             animate outline-color { duration: 120ms; }
                         }
                     }
                 }
-                }
             }
         }
 
         }
-        if root.support-queue-open && !root.gallery-mode && !root.support-mode && !root.support-dedicated: SupportQueueView {
-            x: 20px; y: 40px;
-            width: parent.width - 40px;
-            height: parent.height - self.y - 36px;
-            z: 2;
-            items: root.support-queue;
-            filter <=> root.support-queue-filter;
-            configured: root.support-queue-configured;
-            loading: root.support-queue-loading;
-            error: root.support-queue-error;
-            close => {
-                root.support-queue-open = false;
-                queue-button.focus();
-            }
-            refresh => { root.refresh-support-queue(); }
-            connect(id) => { root.connect-support-device(id); }
-        }
         gallery := GalleryView {
             y: 0px; width: parent.width;
             height: parent.height - self.y;
-            visible: root.gallery-mode;
+            visible: root.gallery-mode && !root.gallery-queue-visible;
+            show-workspace-tabs: root.gallery-tabs-visible;
             simplified: root.gallery-simplified;
             fullscreen: root.gallery-fullscreen;
             toggle-simplified => { root.gallery-simplified = !root.gallery-simplified; }
@@ -3293,7 +3365,7 @@ export component MainWindow inherits Window {
             use-remote-cursor: root.gallery-use-remote-cursor;
             remote-cursor-suppressed: root.gallery-remote-cursor-suppressed;
             group-controlling: root.gallery-group-controlling;
-            input-suspended: root.gallery-transitioning || root.lan-open;
+            input-suspended: root.gallery-transitioning || root.lan-open || root.gallery-queue-visible;
             ip-direct-enabled: root.ip-direct-enabled;
             pointer-input(button, kind, x, y) => { root.gallery-pointer(button, kind, x, y); }
             scroll-input(dx, dy, x, y) => { root.gallery-scroll(dx, dy, x, y); }
@@ -3326,6 +3398,58 @@ export component MainWindow inherits Window {
             remove-device(id) => {
                 root.delete-remote-id = id; root.delete-from-gallery = true; root.delete-open = true;
             }
+        }
+        FocusScope {
+            x: 29px; y: 12px; width: 152px; height: 24px;
+            visible: root.gallery-tabs-visible;
+            key-pressed(event) => {
+                if root.gallery-queue-visible && event.text == Key.Escape {
+                    root.close-gallery-queue();
+                    return accept;
+                }
+                return reject;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                deskhub-tab := GalleryWorkspaceTab {
+                    text: GalleryStrings.texts[54];
+                    width: 80px;
+                    selected: !root.gallery-queue-visible;
+                    enabled: !gallery.modal-open;
+                    clicked => {
+                        if root.gallery-queue-visible { root.close-gallery-queue(); }
+                    }
+                }
+                gallery-queue-tab := GalleryWorkspaceTab {
+                    text: "Queue";
+                    width: 66px;
+                    selected: root.gallery-queue-visible;
+                    enabled: !gallery.modal-open;
+                    clicked => {
+                        if !root.gallery-queue-visible {
+                            root.gallery-action("release", "");
+                            gallery.leave-workspace();
+                            GlobalTooltipState.active = false;
+                            root.support-queue-open = true;
+                            root.refresh-support-queue();
+                        }
+                    }
+                }
+            }
+        }
+        if root.gallery-queue-visible: SupportQueueView {
+            x: 29px; y: 48px;
+            width: parent.width - 58px;
+            height: parent.height - self.y - 12px;
+            z: 2;
+            items: root.support-queue;
+            filter <=> root.support-queue-filter;
+            configured: root.support-queue-configured;
+            loading: root.support-queue-loading;
+            error: root.support-queue-error;
+            close => { root.close-gallery-queue(); }
+            refresh => { root.refresh-support-queue(); }
+            connect(id) => { root.connect-support-device(id); }
         }
         // Reserve a row above the status bar so connections stay usable while
         // the startup correction is visible. Dialogs keep their usual priority.
@@ -3472,7 +3596,7 @@ export component MainWindow inherits Window {
 
     // Shared device details sit outside the clipped recent list and wall rail,
     // below the modal layer (z >= 39).
-    if (root.gallery-mode ? gallery.hovered-device.id != "" : root.recent-tooltip-visible && recent-panel.card-hovered)
+    if (root.gallery-mode ? !root.gallery-queue-visible && gallery.hovered-device.id != "" : root.recent-tooltip-visible && recent-panel.card-hovered)
         && !root.connection-dialog-open && !root.lan-open: device-tip := DetailPopup {
         private property <RecentConnection> recent: root.recent-connections[root.recent-tooltip-index];
         private property <bool> incoming: !root.gallery-mode && self.recent.incoming;
@@ -3489,7 +3613,8 @@ export component MainWindow inherits Window {
         private property <length> pointer-y: root.gallery-mode ? gallery.y + gallery.device-tooltip-y : recent-panel.y + recent-panel.mouse-y;
         // Keep the whole row of recent connection buttons clear, even for the last card at the window edge.
         private property <length> bottom-limit: root.gallery-mode ? parent.height - 8px
-            : recent-panel.y + recent-panel.cards-top + root.recent-preview-height - 4px;
+            : recent-panel.y + recent-panel.hovered-row-top
+                + (root.recent-list-mode ? 0px : root.recent-preview-height) - 4px;
         // Follow the pointer with a gap; change sides only when space runs out.
         x: clamp(self.pointer-x + self.width + 12px <= parent.width - 8px
                  ? self.pointer-x + 12px : self.pointer-x - self.width - 12px,
@@ -3779,6 +3904,15 @@ export component MainWindow inherits Window {
                 feedback-touch := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.menu-open = false; root.feedback-open = true; }
+                }
+            }
+            WorkbenchButton {
+                height: 30px;
+                text: root.host-chat-unread ? "AI Help and Chat · New message" : "AI Help and Chat";
+                quiet: true;
+                clicked => {
+                    root.menu-open = false;
+                    root.host-help-open-requested(root.host-chat-unread);
                 }
             }
         }
@@ -4354,7 +4488,8 @@ export component MainWindow inherits Window {
             width: min(parent.width - 32px, max(340px, prompt-actions.preferred-width + 48px));
             height: (root.prompt-password-required && !root.prompt-validating ? 236px : 168px)
                 + max(0px, connection-prompt-text.preferred-height - 46px)
-                + max(0px, invite-notice.height - 30px);
+                + max(0px, invite-notice.height - 30px)
+                + (root.prompt-can-request-approval ? 44px : 0px);
             connection-prompt-text := Text {
                 x: 24px; y: 24px; width: parent.width - 48px; height: max(46px, self.preferred-height);
                 text: root.gallery-mode && root.lan-open
@@ -4405,7 +4540,8 @@ export component MainWindow inherits Window {
                 text: GalleryStrings.texts[224]; font-size: 13px; font-weight: 500;
             }
             prompt-actions := HorizontalLayout {
-                x: 24px; y: parent.height - 60px; width: parent.width - 48px; height: 36px;
+                x: 24px; y: parent.height - (root.prompt-can-request-approval ? 104px : 60px);
+                width: parent.width - 48px; height: 36px;
                 spacing: 12px; alignment: center;
                 private property <length> available-width: root.width - 80px;
                 // Reserve room for Cancel, then share the remaining space between the two trust actions.
@@ -4441,6 +4577,24 @@ export component MainWindow inherits Window {
                     width: min(parent.pair-limit, max(112px, self.content-width));
                     primary: true; text: root.connection-retry-label;
                     clicked => { root.connection-retry(); }
+                }
+            }
+            if root.prompt-can-request-approval: WorkbenchButton {
+                x: (parent.width - self.width) / 2; y: parent.height - 60px;
+                width: max(144px, self.content-width); height: 36px;
+                text: "Ask to connect";
+                tooltip: "The remote user must accept your connection.";
+                clicked => {
+                    if root.lan-open {
+                        root.lan-access-password = "";
+                        root.lan-remember-password = false;
+                        root.lan-connect(root.lan-remote-address, root.lan-remote-port, "", false,
+                            root.lan-view-only, true);
+                    } else {
+                        root.connection-password = "";
+                        root.connection-remember-password = false;
+                        root.connection-request-approval();
+                    }
                 }
             }
         }
@@ -6544,7 +6698,8 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         horizontal-stretch: 1; spacing: 2px;
                         Text {
-                            text: "Incoming Connection Request";
+                            text: root.approval-without-password
+                                ? "Connection request without a password" : "Incoming Connection Request";
                             font-size: 14.5px; font-weight: 700; color: WorkbenchStyle.text;
                         }
                         Text {
@@ -6562,7 +6717,9 @@ export component MainWindow inherits Window {
                         font-size: 12.5px; color: #334155; wrap: word-wrap;
                     }
                     Text {
-                        text: root.approval-visible-remote-id == ""
+                        text: root.approval-source-address != ""
+                            ? "Source address " + root.approval-source-address
+                            : root.approval-visible-remote-id == ""
                             ? "Remote ID unavailable"
                             : (root.approval-temporary-remote-id ? "Session ID " : "Remote ID ") + root.approval-visible-remote-id;
                         font-size: 12.5px; color: #334155; wrap: word-wrap;

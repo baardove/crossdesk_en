@@ -662,10 +662,11 @@ bool VerifyMainWindowGeometry() {
     const float height = component->get_minimum_window_height();
     if (width != 640.0f || height != 472.0f) return false;
     if (restore) {
+      placement.connection_height = 620.0f;
       placement.BeginRestore();
       placement.PrepareForShow(
           window, false,
-          placement.RestoreSize(false, window.scale_factor(), height, width),
+          placement.RestoreSize(false, window.scale_factor(), height, width, true),
           std::nullopt);
     }
     window.show();
@@ -675,7 +676,7 @@ bool VerifyMainWindowGeometry() {
     timer.start(slint::TimerMode::Repeated, std::chrono::milliseconds(16), [&] {
       const auto actual = window.size();
       const auto expected = placement.RestoreSize(
-          false, window.scale_factor(), height, width);
+          false, window.scale_factor(), height, width, true);
       if (actual.width != expected.width || actual.height != expected.height) {
         std::cerr << "Startup geometry changed: restore=" << restore
                   << " sample=" << samples << " actual=" << actual.width
@@ -687,8 +688,7 @@ bool VerifyMainWindowGeometry() {
         if (!placement.NormalSizeRestored(actual, expected))
           window.set_size(expected);
       } else if (placement.Restoring()) {
-        // Match the application's fixed connection-window role. AppKit can
-        // report a fixed-size window as zoomed even at its normal dimensions.
+        // The connection window restores its normal width and saved height.
         placement.FinishRestore(false, actual, false, false);
       }
       if (++samples == 20) slint::quit_event_loop();
@@ -722,11 +722,11 @@ bool VerifyWorkbenchActions() {
   window->set_local_id("123 456 789");
   window->set_local_password("123456");
   int copies = 0, visibility_changes = 0, refreshes = 0, connections = 0;
-  bool gallery_opened = false;
+  int gallery_opens = 0;
   window->on_copy_local_id([&] { ++copies; return true; });
   window->on_toggle_password_visibility([&] { ++visibility_changes; });
   window->on_refresh_password([&] { ++refreshes; });
-  window->on_open_gallery([&] { gallery_opened = true; });
+  window->on_open_gallery([&] { ++gallery_opens; });
   window->set_remote_id_input("987 654 321");
   window->on_connect_requested([&](slint::SharedString id) {
     if (id == "987 654 321") ++connections;
@@ -773,23 +773,16 @@ bool VerifyWorkbenchActions() {
   click(gateway_x, 20);
   if (!window->get_gateway_popup_open()) return fail("open Gateways");
   window->set_gateway_popup_open(false);
-  // Queue and DeskHub are independent destinations in the same toolbar.
+  // The connection window routes its combined launcher to the gallery window.
   int queue_refreshes = 0;
   window->on_refresh_support_queue([&] { ++queue_refreshes; });
   click(width - 97, 20);
-  if (!window->get_support_queue_open() || gallery_opened || queue_refreshes != 1)
-    return fail("open Queue without opening DeskHub");
-  window->window().dispatch_key_press_event("\x1b");
-  window->window().dispatch_key_release_event("\x1b");
-  if (window->get_support_queue_open()) return fail("close Queue with Escape");
-  click(width - 97, 20);
-  click(width - 97, 20);
-  if (window->get_support_queue_open() || queue_refreshes != 2)
-    return fail("toggle Queue closed");
-  click(width - 97, 20);
-  click(width - 178, 20);
-  if (!gallery_opened || window->get_support_queue_open() || queue_refreshes != 3)
-    return fail("open DeskHub and close Queue");
+  if (gallery_opens != 1 || window->get_support_queue_open() || queue_refreshes != 0)
+    return fail("open DeskHub/Queue from the connection window");
+  window->window().dispatch_key_press_event(" ");
+  window->window().dispatch_key_release_event(" ");
+  if (gallery_opens != 2 || window->get_support_queue_open() || queue_refreshes != 0)
+    return fail("activate the DeskHub/Queue launcher with Space");
   // When controlled, the 3rd "Controlled" segment appears and shows the full card.
   crossdesk::ui::ControllerEntry ctrl{};
   ctrl.remote_id = "111222333";
@@ -831,7 +824,46 @@ bool VerifyWorkbenchActions() {
   click(width / 2 + 62, 312);
   click(width / 2 - 62, 312);
   if (!password_submitted || !cancelled) return fail("submit and cancel the connection password prompt");
+  int approval_requests = 0;
+  window->on_connection_request_approval([&] { ++approval_requests; });
+  const float approval_y = window->get_minimum_window_height() / 2 + 98;
+  click(width / 2, approval_y);
+  if (approval_requests != 0) return fail("hide ID approval without gateway support");
+  window->set_connection_approval_available(true);
+  window->set_connection_remember_password(true);
+  click(width / 2, approval_y);
+  if (approval_requests != 1 || !window->get_connection_password().empty() ||
+      window->get_connection_remember_password())
+    return fail("request ID approval without password or remember state");
+  window->set_connection_validating(true);
+  click(width / 2, approval_y);
+  if (approval_requests != 1) return fail("block approval while validating a password");
+  window->set_connection_validating(false);
   window->set_connection_dialog_open(false);
+
+  bool lan_approval = false;
+  window->on_lan_connect([&](slint::SharedString address, slint::SharedString port,
+                            slint::SharedString password, bool remember, bool view_only,
+                            bool request_approval) {
+    lan_approval = address == "192.0.2.1" && port == "9876" && password.empty() &&
+                   !remember && view_only && request_approval;
+  });
+  window->set_ip_direct_enabled(true);
+  window->on_lan_prepare_connect([](slint::SharedString, bool) { return slint::SharedString{}; });
+  window->invoke_request_lan_connection("192.0.2.1:9876", "", true, true);
+  window->set_lan_password_required(true);
+  window->set_lan_remote_address("192.0.2.1");
+  window->set_lan_remote_port("9876");
+  window->set_lan_remember_password(true);
+  window->set_lan_access_password("123456");
+  window->set_lan_retry_after(1);
+  click(width / 2, approval_y);
+  if (lan_approval) return fail("block LAN approval during authentication cooldown");
+  window->set_lan_retry_after(0);
+  click(width / 2, approval_y);
+  if (!lan_approval || window->get_lan_remember_password())
+    return fail("request LAN approval without password while preserving view-only mode");
+  window->set_lan_open(false);
 
   // Rounded frames must preserve editor focus, text bindings and Enter actions.
   auto type = [&](std::string_view text) {

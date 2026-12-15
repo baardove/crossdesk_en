@@ -1,4 +1,5 @@
 #include "../src/gui/runtime/voice_call_protocol.h"
+#include "../src/gui/runtime/session_chat.h"
 
 #include <cassert>
 #include <string>
@@ -34,4 +35,20 @@ int main() {
   assert(!Read(packet(static_cast<Message>(255)), true));
   token.fill(0);
   assert(!Read(packet(Message::invite), true));
+
+  using namespace crossdesk;
+  assert(chat::ValidText("Support message ✓"));
+  assert(!chat::ValidText(" \n\t"));
+  assert(!chat::ValidText(std::string("abc\0", 4)));
+  assert(!chat::ValidText("\xc0\x80"));
+  assert(!chat::ValidText(std::string(chat::kMaxTextBytes + 1, 'a')));
+  chat::Conversation conversation(12);
+  conversation.Append("Incoming", false);
+  for (std::size_t i = 0; i < chat::kMaxMessages; ++i)
+    conversation.Append("Outgoing", true);
+  auto summary = conversation.Snapshot(false);
+  const auto transcript = conversation.Snapshot(true);
+  assert(summary.available && summary.messages.empty() && summary.generation == 12);
+  assert(summary.received == 1 && summary.revision == chat::kMaxMessages + 1);
+  assert(transcript.messages.size() == chat::kMaxMessages && transcript.messages.front().outgoing);
 }

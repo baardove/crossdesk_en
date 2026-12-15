@@ -9,6 +9,9 @@ export struct SupportAiMessage { role: string, text: string }
 export component SupportAiPanel inherits Rectangle {
     in property <[SupportAiMessage]> messages;
     in property <bool> available;
+    in property <bool> support-mode: true;
+    in property <bool> live-available: root.support-mode;
+    in property <bool> show-close: true;
     in property <bool> sending;
     in property <bool> live;
     in property <bool> muted;
@@ -35,12 +38,16 @@ export component SupportAiPanel inherits Rectangle {
                 color: UiTheme.primary-text(#22324a); vertical-alignment: center;
                 horizontal-stretch: 1;
             }
-            VoiceButton { text: "Close AI Help"; clicked => { root.close(); } }
+            if root.show-close: VoiceButton { text: "Close AI Help"; clicked => { root.close(); } }
         }
-        Text {
+        if root.support-mode || root.live-available || !root.available: Text {
             text: root.technician-connected ? "AI Help is paused while a technician is connected."
-                : root.available ? "Your messages and the microphone audio you share during a live call are sent to Google Gemini."
-                : "AI Help is unavailable on this support service.";
+                : !root.available ? (root.support-mode
+                    ? "AI Help is unavailable on this support service."
+                    : "Configure an AI provider in Settings.")
+                : root.support-mode
+                    ? "Your messages and microphone audio shared during live calls are sent to Google Gemini."
+                    : "Microphone audio shared during live calls is sent to Google Gemini.";
             font-size: 12px; wrap: word-wrap; color: UiTheme.secondary-text(#505d6c);
         }
         ScrollView {
@@ -78,7 +85,8 @@ export component SupportAiPanel inherits Rectangle {
             }
         }
         if root.live: Text {
-            text: root.muted ? "Gemini Live · Microphone muted" : "Gemini Live · Microphone on";
+            text: (root.support-mode ? "Gemini Live" : "Gemini 4 Live") +
+                (root.muted ? " · Microphone muted" : " · Microphone on");
             font-size: 12px; font-weight: 600; color: UiTheme.primary-text(#22324a);
         }
         if root.live: HorizontalLayout {
@@ -86,8 +94,8 @@ export component SupportAiPanel inherits Rectangle {
             VoiceButton { text: root.muted ? "Unmute microphone" : "Mute microphone"; clicked => { root.toggle-mute(); } }
             VoiceButton { text: "End live call"; danger: true; clicked => { root.stop-live(); } }
         }
-        if !root.live && root.available && !root.technician-connected: VoiceButton {
-            text: "Start Gemini Live"; clicked => { root.start-live(); }
+        if root.live-available && !root.live && root.available && !root.technician-connected: VoiceButton {
+            text: root.support-mode ? "Start Gemini Live" : "Start Gemini 4 Live"; clicked => { root.start-live(); }
         }
     }
 }

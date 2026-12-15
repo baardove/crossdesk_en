@@ -1,0 +1,152 @@
+import { CompactComboBox, FontAwesomeIcons } from "common.slint";
+import { StreamChatItem, StreamChatPanel, SidebarTab } from "stream_tools_panels.slint";
+import { SupportAiMessage, SupportAiPanel } from "support_ai_panel.slint";
+import { SurfaceSeparator, UiSurface } from "ui_surface.slint";
+import { WorkbenchButton } from "workbench_controls.slint";
+import { UiTheme } from "ui_theme.slint";
+
+export component HostHelpSidebar inherits Window {
+    in-out property <bool> expanded: false;
+    in-out property <int> selected-tab: 1;
+    private property <length> handle-width: 34px;
+    private property <length> expanded-width: 360px;
+    out property <length> panel-width: root.expanded ? root.expanded-width : root.handle-width;
+    in property <bool> support-mode;
+    in property <[StreamChatItem]> chat-messages;
+    in property <bool> chat-unread;
+    in property <bool> chat-available;
+    in property <[string]> chat-peer-labels;
+    in-out property <int> chat-peer-index: 0;
+    in-out property <string> chat-draft-text;
+    in property <[SupportAiMessage]> ai-messages;
+    in property <bool> ai-available;
+    in property <bool> ai-sending;
+    in property <bool> ai-live;
+    in property <bool> ai-live-available: root.support-mode;
+    in property <bool> ai-muted;
+    in property <bool> ai-technician-connected;
+    in property <string> ai-error;
+    in-out property <string> ai-draft;
+    callback toggle-expanded();
+    callback chat-opened();
+    callback chat-peer-selected(int);
+    callback chat-send(string) -> bool;
+    callback ai-send(string) -> bool;
+    callback ai-start-live();
+    callback ai-stop-live();
+    callback ai-toggle-mute();
+    private property <bool> chat-visible: root.expanded && root.selected-tab == 0;
+    changed chat-visible => { if root.chat-visible { root.chat-opened(); } }
+
+    title: "CrossDesk Help";
+    no-frame: true;
+    background: UiTheme.surface;
+    min-width: root.handle-width;
+    max-width: root.expanded-width;
+    preferred-width: root.panel-width;
+    preferred-height: 600px;
+
+    function toggle-panel() {
+        root.expanded = !root.expanded;
+        root.toggle-expanded();
+        if !root.expanded { handle.focus(); }
+    }
+
+    FocusScope {
+        width: parent.width; height: parent.height;
+        key-pressed(event) => {
+            if event.text == Key.Escape && root.expanded {
+                root.toggle-panel();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            x: parent.width - root.expanded-width;
+            width: root.expanded-width - root.handle-width;
+            height: parent.height;
+            visible: parent.width > root.handle-width;
+            clip: true;
+            VerticalLayout {
+                Rectangle {
+                    height: 40px;
+                    HorizontalLayout {
+                        padding: 7px; spacing: 6px; alignment: start;
+                        SidebarTab {
+                            width: 82px; text: "Chat";
+                            selected: root.selected-tab == 0;
+                            unread: root.chat-unread;
+                            clicked => { root.selected-tab = 0; }
+                        }
+                        SidebarTab {
+                            width: 98px; text: "AI Help";
+                            selected: root.selected-tab == 1;
+                            clicked => { root.selected-tab = 1; }
+                        }
+                    }
+                    SurfaceSeparator { y: parent.height - 1px; width: parent.width; }
+                }
+                if root.selected-tab == 0: VerticalLayout {
+                    if root.chat-peer-labels.length > 1: HorizontalLayout {
+                        height: 42px; padding: 6px;
+                        CompactComboBox {
+                            height: 28px;
+                            horizontal-stretch: 1;
+                            accessible-label: "Chat with remote controller";
+                            model: root.chat-peer-labels;
+                            current-index <=> root.chat-peer-index;
+                            selected(index) => { root.chat-peer-selected(index); }
+                        }
+                    }
+                    StreamChatPanel {
+                        vertical-stretch: 1;
+                        messages: root.chat-messages;
+                        available: root.chat-available;
+                        draft-text <=> root.chat-draft-text;
+                        send-message(text) => { return root.chat-send(text); }
+                    }
+                }
+                if root.selected-tab == 1: SupportAiPanel {
+                    vertical-stretch: 1;
+                    support-mode: root.support-mode;
+                    live-available: root.ai-live-available;
+                    show-close: false;
+                    available: root.ai-available;
+                    messages: root.ai-messages;
+                    sending: root.ai-sending;
+                    live: root.ai-live;
+                    muted: root.ai-muted;
+                    technician-connected: root.support-mode && root.ai-technician-connected;
+                    error: root.ai-error;
+                    draft <=> root.ai-draft;
+                    send(text) => { return root.ai-send(text); }
+                    start-live => { root.ai-start-live(); }
+                    stop-live => { root.ai-stop-live(); }
+                    toggle-mute => { root.ai-toggle-mute(); }
+                }
+            }
+        }
+
+        Rectangle {
+            x: parent.width - root.handle-width;
+            width: root.handle-width; height: parent.height;
+            background: UiTheme.surface;
+            SurfaceSeparator { x: 0px; y: 0px; height: parent.height; vertical: true; }
+            SurfaceSeparator { x: parent.width - 1px; y: 0px; height: parent.height; vertical: true; }
+            handle := WorkbenchButton {
+                x: 4px; y: 6px; width: 26px; height: 28px;
+                icon: root.expanded ? FontAwesomeIcons.angle-left : FontAwesomeIcons.angle-right;
+                tooltip: root.expanded ? "Hide Help sidebar" : "Show Help sidebar";
+                outline-focused: self.has-focus;
+                outline-color: self.outline-focused ? UiSurface.focus : self.normal-outline-color;
+                clicked => { root.toggle-panel(); }
+            }
+            if root.chat-unread: Rectangle {
+                width: 7px; height: 7px; border-radius: 3.5px;
+                x: parent.width - 10px; y: 5px;
+                background: UiSurface.focus;
+            }
+        }
+    }
+}

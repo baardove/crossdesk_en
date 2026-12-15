@@ -3,6 +3,83 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.12-bom-0.18",
+      "version": "1.7.12-BOM-branch-0.18",
+      "title": "1.7.12-BOM-branch-0.18: Outgoing device views and Windows Support",
+      "date": "2026-12-15",
+      "body": "Expand the connection window vertically to see enabled Device ID and Direct IP connections together under Outgoing → All devices, in either Cards or List view. This update also covers rebuilding Windows Support with the password display, session chat, and Help sidebar.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.17",
+      "version": "1.7.12-BOM-branch-0.17",
+      "title": "1.7.12-BOM-branch-0.17: Phone icon for AI Live",
+      "date": "2026-12-15",
+      "body": "The Live button in the AI panel now has a phone icon so you can spot the voice control more easily.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.16",
+      "version": "1.7.12-BOM-branch-0.16",
+      "title": "1.7.12-BOM-branch-0.16: AI controls and grouped tool calls",
+      "date": "2026-12-15",
+      "body": "Start Gemini Live from the AI panel header. Consecutive tool calls in remote desktop and terminal AI conversations start collapsed. Expand a group to see the tool names and results in order.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.15",
+      "version": "1.7.12-BOM-branch-0.15",
+      "title": "1.7.12-BOM-branch-0.15: Gemini Live voice",
+      "date": "2026-12-15",
+      "body": "With a Gemini API key configured, the desktop app can start, mute, and stop a Gemini 4 Live voice conversation in the AI panel. The microphone starts after you select Live and Gemini connects.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.14",
+      "version": "1.7.12-BOM-branch-0.14",
+      "title": "1.7.12-BOM-branch-0.14: AI Help and session chat",
+      "date": "2026-12-15",
+      "body": "Chat directly with the person at the other end of an approved session. The session sidebar has separate AI and Chat tabs, and Support and host users can open a full-height Help panel from the left edge of the screen.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.13",
+      "version": "1.7.12-BOM-branch-0.13",
+      "title": "1.7.12-BOM-branch-0.13: Password in Support mode",
+      "date": "2026-12-15",
+      "body": "CrossDesk Support shows your connection password with your local ID. Use the eye to hide or reveal it, or copy it with the button beside it. Incoming connections still require your approval.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.12",
+      "version": "1.7.12-BOM-branch-0.12",
+      "title": "1.7.12-BOM-branch-0.12: Resizable connection window and list view",
+      "date": "2026-12-15",
+      "body": "Drag the top or bottom edge of the connection window to change its height. Use Cards or List in Recent connections to switch how devices are displayed.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.11",
+      "version": "1.7.12-BOM-branch-0.11",
+      "title": "1.7.12-BOM-branch-0.11: Ask to connect without a password",
+      "date": "2026-12-15",
+      "body": "Choose Ask to connect to request access over Direct IP or a supported Device ID gateway. The person at the remote device must accept before the connection can proceed. Both devices need compatible updates, and Device ID connections also require a compatible gateway.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.10",
+      "version": "1.7.12-BOM-branch-0.10",
+      "title": "1.7.12-BOM-branch-0.10: DeskHub and Queue tabs",
+      "date": "2026-12-15",
+      "body": "Use the DeskHub/Queue button in the connection window to open the larger window, where DeskHub and Queue have their own tabs.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.9",
+      "version": "1.7.12-BOM-branch-0.9",
+      "title": "1.7.12-BOM-branch-0.9: AI chat layout in short windows",
+      "date": "2026-12-15",
+      "body": "The AI chat input no longer covers the sample prompts. You can scroll to reach the prompts in short windows.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.8",
+      "version": "1.7.12-BOM-branch-0.8",
+      "title": "1.7.12-BOM-branch-0.8: macOS Support package",
+      "date": "2026-12-15",
+      "body": "The Apple Silicon Support app for macOS lets users request help, see their queue position, and approve incoming support sessions locally. The app only receives support sessions.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.12-bom-0.7",
       "version": "1.7.12-BOM-branch-0.7",
       "title": "1.7.12-BOM-branch-0.7: Windows Support service isolation",

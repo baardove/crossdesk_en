@@ -632,7 +632,29 @@ bool ConfigureDarkWindowChrome(void *opaque_slint_view) {
   }
 }
 
-bool ConfigureMainWindowChrome(void *opaque_slint_view, bool gallery) {
+bool PositionMacHostHelpSidebar(void *slint_view, void *owner_view,
+                                float width, bool animate) {
+  @autoreleasepool {
+    NSWindow *window = ((__bridge NSView *)slint_view).window;
+    NSWindow *owner = ((__bridge NSView *)owner_view).window;
+    NSScreen *screen = owner.screen ?: NSScreen.mainScreen;
+    if (!window || !screen || !std::isfinite(width) || width <= 0) return false;
+    const NSRect available = screen.visibleFrame;
+    const NSRect target = NSMakeRect(NSMinX(available), NSMinY(available),
+                                    std::min<CGFloat>(width, NSWidth(available)),
+                                    NSHeight(available));
+    window.tabbingMode = NSWindowTabbingModeDisallowed;
+    window.excludedFromWindowsMenu = YES;
+    window.level = NSFloatingWindowLevel;
+    window.hidesOnDeactivate = NO;
+    AnimateStreamWindowFrame(window, window.frame, target,
+        animate ? StreamWindowAnimationDuration(0.20) : 0, YES);
+    return true;
+  }
+}
+
+bool ConfigureMainWindowChrome(void *opaque_slint_view, bool gallery,
+                               bool resize_connection_height) {
   @autoreleasepool {
     NSView *slint_view = (__bridge NSView *)opaque_slint_view;
     NSWindow *window = slint_view.window;
@@ -650,7 +672,7 @@ bool ConfigureMainWindowChrome(void *opaque_slint_view, bool gallery) {
     window.excludedFromWindowsMenu = NO;
     if (gallery) gallery_window = window;
     if (gallery && gallery_fullscreen) return true;
-    if (gallery)
+    if (gallery || resize_connection_height)
       window.styleMask |= NSWindowStyleMaskResizable;
     else
       window.styleMask &= ~NSWindowStyleMaskResizable;

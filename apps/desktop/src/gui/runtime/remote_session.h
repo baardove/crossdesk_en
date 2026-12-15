@@ -115,10 +115,12 @@ struct RemoteSession {
     bool view_only = false;
     bool temporary_password = false;
     bool support_queue = false;
+    bool request_approval = false;
   };
 
   explicit RemoteSession(StartMode mode)
       : support_queue_(mode.support_queue),
+        request_approval_(mode.request_approval),
         wall_managed_(mode.background),
         enable_mouse_control_(!mode.background && !mode.view_only),
         audio_capture_button_pressed_(!mode.background),
@@ -127,6 +129,7 @@ struct RemoteSession {
         stream_window_open_(!mode.background) {}
 
   const bool support_queue_;
+  const bool request_approval_;
   std::shared_ptr<Thumbnail> history_store_;
   uint64_t history_generation_ = 0;
   uint64_t history_password_revision_ = 0;

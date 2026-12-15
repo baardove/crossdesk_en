@@ -93,6 +93,182 @@ bool VerifyWindowsCaption(TestPlatform& backend) {
   stream->hide();
   return hidden;
 }
+
+bool VerifyAiQuickPrompts(TestPlatform& backend) {
+  auto stream = crossdesk::ui::StreamWindow::create();
+  auto& window = stream->window();
+  stream->set_native_display_tabs(true);
+  stream->set_ai_sidebar_open(true);
+  stream->set_ai_has_api_key(true);
+  window.dispatch_resize_event(slint::LogicalSize({1280, 438}));
+  stream->show();
+  backend.adapter->Render();
+
+  if (!stream->get_chat_tab_selected()) {
+    std::cerr << "The remote Chat tab must open first\n";
+    return false;
+  }
+  const slint::LogicalPosition ai_tab({1280.0f - stream->get_ai_sidebar_width() + 120.0f, 18.0f});
+  window.dispatch_pointer_move_event(ai_tab);
+  window.dispatch_pointer_press_event(ai_tab, slint::PointerEventButton::Left);
+  window.dispatch_pointer_release_event(ai_tab, slint::PointerEventButton::Left);
+  if (stream->get_chat_tab_selected()) {
+    std::cerr << "The AI Assistant tab must open independently of remote Chat\n";
+    return false;
+  }
+
+  std::vector<std::string> prompts;
+  std::vector<int> hits;
+  stream->on_ai_send_message([&](slint::SharedString text) {
+    const std::string prompt(text);
+    if (prompts.empty() || prompts.back() != prompt) {
+      prompts.push_back(prompt);
+      hits.push_back(0);
+    }
+    ++hits.back();
+  });
+
+  // Sample the center of the prompt column above the 54 px composer.
+  // Scan vertically so wrapping the introductory text cannot shift the clicks off the prompts.
+  const float x = 1280 - stream->get_ai_sidebar_width() / 2;
+  for (float y = 84; y < 438 - 54; y += 4) {
+    const slint::LogicalPosition point({x, y});
+    window.dispatch_pointer_move_event(point);
+    window.dispatch_pointer_press_event(point, slint::PointerEventButton::Left);
+    window.dispatch_pointer_release_event(point, slint::PointerEventButton::Left);
+  }
+  stream->hide();
+  if (prompts != std::vector<std::string>{
+                     "Take a screenshot and describe what's on screen",
+                     "Check disk & memory usage via SSH",
+                     "List files in the remote home folder",
+                     "Open the File Transfer window",
+                 }) {
+    std::cerr << "All four quick prompts must be clickable above the composer in a 360 x 438 AI sidebar\n";
+    return false;
+  }
+  for (int count : hits) {
+    // A 32 px button should take at least seven hits, allowing for rounded edges.
+    if (count < 7) {
+      std::cerr << "A quick prompt is partially clipped in a 360 x 438 AI sidebar\n";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool VerifyAiHeaderLive(TestPlatform& backend) {
+  auto stream = crossdesk::ui::StreamWindow::create();
+  auto& window = stream->window();
+  stream->set_native_display_tabs(true);
+  stream->set_ai_sidebar_open(true);
+  stream->set_ai_has_api_key(true);  // Text AI can work without a Gemini Live key.
+  auto history = std::make_shared<slint::VectorModel<crossdesk::ui::AiChatItem>>(
+      std::vector<crossdesk::ui::AiChatItem>{{"user", "Can you help?", ""},
+                                            {"assistant", "Yes.", ""}});
+  stream->set_ai_messages(history);
+  window.dispatch_resize_event(slint::LogicalSize({1280, 438}));
+  stream->show();
+  backend.adapter->Render();
+
+  std::vector<std::string> actions;
+  stream->on_prepare_tools_settings([&](int tab) {
+    actions.push_back(tab == 1 ? "AI settings" : "other settings");
+  });
+  stream->on_ai_start_live([&] { actions.emplace_back("start"); });
+  stream->on_ai_stop_live([&] { actions.emplace_back("end"); });
+  stream->on_ai_clear_chat([&] { actions.emplace_back("clear"); });
+  const float sidebar_left = 1280.0f - stream->get_ai_sidebar_width();
+  const auto click = [&](float x, float y) {
+    const slint::LogicalPosition point({sidebar_left + x, y});
+    window.dispatch_pointer_move_event(point);
+    window.dispatch_pointer_press_event(point, slint::PointerEventButton::Left);
+    window.dispatch_pointer_release_event(point, slint::PointerEventButton::Left);
+  };
+  click(120, 18);  // Select AI Assistant.
+  click(256, 61);
+  stream->set_ai_live_available(true);
+  click(256, 61);
+  stream->set_ai_live(true);
+  click(256, 61);
+  stream->hide();
+
+  if (actions != std::vector<std::string>{"AI settings", "start", "end"}) {
+    std::cerr << "The AI header Live button must open settings, start, and end Live in the appropriate states\n";
+    return false;
+  }
+  return true;
+}
+
+bool VerifyAiToolGroups(TestPlatform& backend) {
+  auto stream = crossdesk::ui::StreamWindow::create();
+  auto& window = stream->window();
+  stream->set_native_display_tabs(true);
+  stream->set_ai_sidebar_open(true);
+  stream->set_ai_has_api_key(true);
+  auto history = std::make_shared<slint::VectorModel<crossdesk::ui::AiChatItem>>(
+      std::vector<crossdesk::ui::AiChatItem>{
+          {"user", "Before", ""},
+          {"tool", "screenshot: Captured desktop\nfiles: Listed home\nstatus: Checked connection", "3"},
+          {"user", "After", ""},
+      });
+  stream->set_ai_messages(history);
+  window.dispatch_resize_event(slint::LogicalSize({1280, 438}));
+  stream->show();
+  backend.adapter->Render();
+  const float sidebar_left = 1280.0f - stream->get_ai_sidebar_width();
+  const auto click = [&](float x, float y) {
+    const slint::LogicalPosition point({sidebar_left + x, y});
+    window.dispatch_pointer_move_event(point);
+    window.dispatch_pointer_press_event(point, slint::PointerEventButton::Left);
+    window.dispatch_pointer_release_event(point, slint::PointerEventButton::Left);
+    backend.adapter->Render();
+  };
+  const auto user_rows = [&] {
+    std::vector<int> rows;
+    bool inside = false;
+    // The band's leading edge tracks each right-aligned blue message bubble,
+    // independent of text metrics or the exact height of the expanded group.
+    for (int y = 84; y < 384; ++y) {
+      bool blue = false;
+      for (int x = 1246; x <= 1257; ++x) {
+        const auto pixel = backend.adapter->pixels[y * 1280 + x];
+        blue |= pixel.r == 44 && pixel.g == 107 && pixel.b == 224;
+      }
+      if (blue && !inside) rows.push_back(y);
+      inside = blue;
+    }
+    return rows;
+  };
+
+  click(120, 18);
+  const auto collapsed = user_rows();
+  click(66, 148);
+  const auto expanded = user_rows();
+  history->set_row_data(1, {"tool",
+      "screenshot: Captured desktop\nfiles: Listed home\nstatus: Checked connection\n"
+      "system: Checked disk space\nnetwork: Checked link quality", "5"});
+  backend.adapter->Render();
+  const auto extended = user_rows();
+  click(66, 148);
+  const auto closed_again = user_rows();
+  history->set_row_data(1, {"tool", "Details changed while collapsed", "6"});
+  backend.adapter->Render();
+  const auto still_collapsed = user_rows();
+  stream->hide();
+  if (collapsed.size() != 2 || expanded.size() != 2 ||
+      expanded.front() != collapsed.front() || expanded.back() <= collapsed.back() + 24 ||
+      closed_again != collapsed) {
+    std::cerr << "The AI tool group must expand and collapse while preserving surrounding messages\n";
+    return false;
+  }
+  if (extended.size() != 2 || extended.front() != expanded.front() ||
+      extended.back() <= expanded.back() || still_collapsed != collapsed) {
+    std::cerr << "Updates to a tool group must preserve its expanded or collapsed state\n";
+    return false;
+  }
+  return true;
+}
 }  // namespace
 
 int main() {
@@ -103,6 +279,9 @@ int main() {
     std::cerr << "Windows caption buttons and video must follow the current caption height\n";
     return 1;
   }
+  if (!VerifyAiQuickPrompts(*backend)) return 1;
+  if (!VerifyAiHeaderLive(*backend)) return 1;
+  if (!VerifyAiToolGroups(*backend)) return 1;
   auto stream = crossdesk::ui::StreamWindow::create();
   auto& adapter = *backend->adapter;
   stream->window().dispatch_resize_event(slint::LogicalSize({1280, 720}));

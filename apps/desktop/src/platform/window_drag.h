@@ -23,11 +23,14 @@ bool ConfigureOpaqueWindowChrome(void* slint_view);
 // Centers the complete AppKit window frame in its screen's usable area.
 // Returns false until its native window and screen are ready.
 bool CenterNativeWindowOnScreen(void* slint_view);
+// Anchors a standalone borderless help sidebar to the owner's display work area.
+bool PositionMacHostHelpSidebar(void* slint_view, void* owner_view, float width, bool animate);
 
 // Configures the connection or DeskHub window with a native titlebar.
-// Only DeskHub is resizable. |slint_view| is its AppKit NSView*.
+// |slint_view| is the AppKit NSView*. Slint supplies the content size limits.
 // Returns false while the native window or its titlebar controls are not ready.
-bool ConfigureMainWindowChrome(void* slint_view, bool gallery = false);
+bool ConfigureMainWindowChrome(void* slint_view, bool gallery = false,
+                               bool resize_connection_height = false);
 // Winit's initial macOS position is a content origin, while subsequent moves
 // use the outer frame. Return the logical titlebar inset for initial placement.
 float MainWindowInitialPositionYOffset();

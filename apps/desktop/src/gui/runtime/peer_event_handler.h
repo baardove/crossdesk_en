@@ -21,6 +21,7 @@
 #include "minirtc.h"
 #include "runtime/session_lifecycle.h"
 #include "runtime/device_login.h"
+#include "runtime/session_chat.h"
 
 namespace crossdesk {
 
@@ -52,6 +53,10 @@ public:
   bool CurrentRegistration() const;
   void BindIdViewer(const std::string& target) { viewer_target_ = target; }
   bool IsDirect() const { return direct_bound_; }
+  bool DirectApprovalGranted() const;
+  chat::Status ReadChat(const std::string& id, bool with_messages) const;
+  void AppendChat(const std::string& id, std::string_view text, bool outgoing,
+                  uint64_t generation);
   void BindPeer(MiniRtcPeerPtr* peer) { bound_peer_ = peer; }
   MiniRtcPeerPtr* BoundPeer(MiniRtcPeerPtr* fallback) const {
     return bound_peer_ || direct_bound_ ? bound_peer_ : fallback;
@@ -111,6 +116,9 @@ private:
   std::string HistoryControllerId(const std::string& remote_id) const;
   void RecordIncomingConnection(const std::string& remote_id, int64_t connected_at);
   void SendClientInfo(MiniRtcPeerPtr* viewer = nullptr);
+  void SetChatSupported(const std::string& id, bool supported);
+  mutable std::mutex session_chat_mutex_;
+  std::map<std::string, chat::Conversation> session_chat_;
   bool QueueEarlyData(const char* data, size_t size, const char* label,
                       size_t label_size);
   std::weak_ptr<lan::Session> direct_;

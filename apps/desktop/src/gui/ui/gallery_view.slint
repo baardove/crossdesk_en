@@ -154,6 +154,11 @@ export component GalleryView inherits Rectangle {
     in property <bool> group-controlling: false;
     in property <bool> input-suspended: false;
     in property <bool> simplified: false;
+    in property <bool> show-workspace-tabs: false;
+    out property <bool> modal-open: root.adding || root.importing || root.confirming
+        || (root.method-picker-device-id != "" && root.method-picker-items.length > 1);
+    private property <bool> share-workspace-toolbar: root.show-workspace-tabs
+        && root.width >= 800px && root.focused.id == "";
     in property <bool> fullscreen: false;
     in-out property <int> view-mode: 0; // 0 = Tiles, 1 = Cards, 2 = List
     callback toggle-simplified;
@@ -314,13 +319,18 @@ export component GalleryView inherits Rectangle {
         root.device-tooltip-y = y;
         root.device-tooltip-id = tile.id;
     }
-    public function reset-transient() {
+    public function leave-workspace() {
         group-filter.close-menu();
         root.resizing = false;
         root.focus-resizing = false;
         root.cancel-device-drag();
+        root.device-tooltip-id = "";
+        add-menu.close-menu();
+        batch-menu.close-menu();
+    }
+    public function reset-transient() {
+        root.leave-workspace();
         root.batch = false; root.adding = false; root.importing = false; root.confirming = false;
-        root.device-tooltip-id = ""; add-menu.close-menu(); batch-menu.close-menu();
     }
     changed batch => { root.device-tooltip-id = ""; root.cancel-device-drag(); add-menu.close-menu(); batch-menu.close-menu(); }
     function cancel-device-drag() {
@@ -405,10 +415,12 @@ export component GalleryView inherits Rectangle {
     }
     // Swap toolbar contents in place so selection never moves the grid or pager.
     toolbar := Rectangle {
-        x: 29px; y: 12px; width: parent.width - 58px - root.view-controls-space; height: 24px;
+        x: 29px; y: root.show-workspace-tabs && !root.share-workspace-toolbar ? 44px : 12px;
+        width: parent.width - 58px - root.view-controls-space; height: 24px;
         visible: root.focused.id == "" && !root.simplified;
         HorizontalLayout {
-            x: 0px; y: 0px; width: parent.width - selection-toggle.width - 6px; height: parent.height;
+            x: root.share-workspace-toolbar ? 160px : 0px; y: 0px;
+            width: parent.width - self.x - selection-toggle.width - 6px; height: parent.height;
             visible: !root.batch; spacing: 6px;
             group-filter := GroupFilter { width: 162px; height: 24px; system-count: 4; model: root.groups; current-index <=> root.group-index;
                 rename-label: GalleryStrings.texts[220];
@@ -482,8 +494,9 @@ export component GalleryView inherits Rectangle {
             }
         }
         selection-actions := HorizontalLayout {
-            x: 0px; y: 0px; height: parent.height;
-            visible: root.batch; width: parent.width - selection-toggle.width - 6px; spacing: 6px;
+            x: root.share-workspace-toolbar ? 160px : 0px; y: 0px;
+            width: parent.width - self.x - selection-toggle.width - 6px; height: parent.height;
+            visible: root.batch; spacing: 6px;
             Rectangle {
                 horizontal-stretch: 1; min-width: 0px;
                 Text {

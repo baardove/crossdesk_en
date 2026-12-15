@@ -17,6 +17,8 @@ class ConnectionAuthState {
   using Clock = std::chrono::steady_clock;
   struct Snapshot {
     bool password_required = false;
+    bool approval_available = false;
+    const char* approval_error = nullptr;
     bool validating = false;
     bool awaiting_handshake = false;
     bool checking_delivery = false, received = false, unresponsive = false;
@@ -53,14 +55,44 @@ class ConnectionAuthState {
     const bool was_handshake = state_.awaiting_handshake;
     state_ = {};
     state_.error = failure.kind;
-    state_.unresponsive = reply.value("error_code", "") == "REMOTE_UNRESPONSIVE";
+    const auto code = reply.find("error_code");
+    const std::string_view error_code = code != reply.end() && code->is_string()
+        ? std::string_view(code->get_ref<const std::string&>()) : std::string_view{};
+    state_.unresponsive = error_code == "REMOTE_UNRESPONSIVE";
+    if (error_code == "APPROVAL_DECLINED")
+      state_.approval_error = "The remote user declined the connection request.";
+    else if (error_code == "APPROVAL_TIMEOUT")
+      state_.approval_error = "The remote user did not answer the connection request in time.";
+    else if (error_code == "APPROVAL_UNAVAILABLE")
+      state_.approval_error = "Approval is unavailable. Connect with a password or try again later.";
+    else if (error_code == "APPROVAL_BUSY")
+      state_.approval_error = "The remote device is already handling a connection request.";
+    else if (error_code == "APPROVAL_RATE_LIMITED")
+      state_.approval_error = "Too many connection requests. Try again later.";
     state_.incorrect_password =
         !was_handshake &&
         failure.kind == MiniRtcJoinFailureKindAuthenticationFailed;
     state_.password_required =
         failure.kind == MiniRtcJoinFailureKindAuthenticationFailed ||
         failure.kind == MiniRtcJoinFailureKindPasswordRequired;
-    retry_at_ = now + std::chrono::seconds(failure.retry_after);
+    const auto approval = reply.find("approval_available");
+    state_.approval_available =
+        failure.kind == MiniRtcJoinFailureKindPasswordRequired &&
+        approval != reply.end() && approval->is_boolean() && approval->get<bool>();
+    auto retry_after = failure.retry_after;
+    if (error_code == "APPROVAL_RATE_LIMITED") {
+      const auto delay = reply.find("retry_after");
+      if (delay != reply.end() && delay->is_number_integer() && *delay > 0 && *delay <= 600)
+        retry_after = delay->get<int>();
+    }
+    retry_at_ = now + std::chrono::seconds(retry_after);
+  }
+
+  bool ConsumeApproval(Clock::time_point now = Clock::now()) {
+    std::lock_guard lock(mutex_);
+    if (!state_.approval_available || retry_at_ > now) return false;
+    state_.approval_available = false;
+    return true;
   }
 
   void Delivery(bool received) {

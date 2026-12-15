@@ -167,6 +167,7 @@ private:
   void SyncStreamWindow(StreamView& view);
   std::string ResolveRemoteHostAddress(const RemoteSession& session) const;
   void SyncStreamToolsState(StreamView& view);
+  void SyncStreamChat(StreamView& view);
   void EnsureStreamToolsSettingsWindow(StreamView& view);
   void OpenStreamToolsSettings(StreamView& view, int tab);
   void PrepareStreamToolsSettings(StreamView& view, int tab);
@@ -238,6 +239,14 @@ private:
   bool UpdateStreamKeyboardCapture(StreamView& view);
   bool AcceptStreamInput(StreamView& view, int slot = -1);
   void SyncHostVoiceWindow();
+  void SyncHostHelpSidebar();
+  void OpenHostHelpSidebar(bool chat);
+  void PositionHostHelpSidebar(bool animate);
+  void SelectHostChatPeer(int index);
+  bool SendHostAiMessage(std::string text);
+  void StartLocalAiLive(std::string owner);
+  void StopLocalAiLive(std::string_view owner);
+  void ToggleLocalAiMute(std::string_view owner);
   void SyncIncomingControllers();
   void SyncTrustedDevices();
   void SyncFileTransferNotifications();

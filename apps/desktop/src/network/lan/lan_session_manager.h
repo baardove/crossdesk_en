@@ -32,6 +32,7 @@ struct Session {
     Connecting,
     AwaitAuth,
     Authenticating,
+    AwaitApproval,
     Preparing,
     AwaitAuthResult,
     AwaitOffer,
@@ -48,6 +49,7 @@ struct Session {
   bool incoming = false;
   bool probe_only = false;
   bool temporary_password = false;
+  bool request_approval = false;
   int negotiated_protocol_version = protocol::kOriginalProtocolVersion;
   uint64_t epoch = 0, receive_seq = 0, send_seq = 0;
   std::chrono::steady_clock::time_point deadline;
@@ -85,6 +87,7 @@ class SessionManager {
     std::function<std::function<Prepared()>(const SessionPtr&)> prepare;
     std::function<void(const SessionPtr&)> attached, connected, closed;
     std::function<void(const std::string&)> error, diagnostic;
+    std::function<bool()> allow_approval;
   };
   SessionManager(std::filesystem::path directory, Hooks hooks);
   // Outgoing-only. The caller owns the registered peer and closes it after
@@ -120,7 +123,14 @@ class SessionManager {
                    const std::string& expected_key = {});
   SessionPtr Connect(const std::string& address, unsigned port,
                      std::string password, const std::string& expected_key = {},
-                     bool saved_password = false, bool temporary_password = false);
+                     bool saved_password = false, bool temporary_password = false,
+                     bool request_approval = false);
+  struct Approval {
+    std::string key, address;
+    int remaining_seconds;
+  };
+  std::optional<Approval> PendingApproval() const;
+  void RespondApproval(const std::string& key, bool accept);
   void Close(const SessionPtr& session, const std::string& error = {});
   void Tick();
   void Stop();
@@ -130,6 +140,7 @@ class SessionManager {
   std::string PendingWork() const;
 
  private:
+  bool CanApprove(const SessionPtr& session) const;
   void Prepare(const SessionPtr& session);
   void Message(const SessionPtr& session, const std::string& text);
   bool Send(const SessionPtr& session, nlohmann::json message,
@@ -173,6 +184,8 @@ class SessionManager {
   };
   std::map<std::string, Listener> listeners_;
   std::map<std::string, ListenerIssue> listener_errors_, listener_warnings_;
+  SessionPtr pending_approval_;
+  std::chrono::steady_clock::time_point approval_retry_at_{};
   uint64_t epoch_ = 1;
 #ifdef _WIN32
   std::shared_ptr<void> machine_listener_lease_;

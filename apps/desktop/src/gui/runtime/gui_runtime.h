@@ -167,6 +167,14 @@ class GuiRuntime : protected gui_detail::GuiState {
   // UI thread: mute this receiver without stopping audio for other controllers.
   void MuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);
   void UnmuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);
+  using ChatMessage = chat::Message;
+  using ChatStatus = chat::Status;
+  ChatStatus SessionChat(const std::string& id, bool host, bool with_messages = true);
+  bool SendSessionChat(const std::string& id, bool host, std::string_view text,
+                       uint64_t generation);
+  bool SessionChatSupported() const;
+  std::shared_ptr<PeerEventHandler> SessionChatPeer(const std::string& id, bool host);
+
   struct VoiceStatus {
     enum class Phase { idle, outgoing, incoming, active };
     Phase phase = Phase::idle;
@@ -269,6 +277,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   void HandleConnectionStatusChange();
   void HandlePendingRejoins();
   void PollPendingIdJoins();
+  bool RequestIdApproval(const std::shared_ptr<RemoteSession>& props);
   void PollIdJoin(const std::shared_ptr<RemoteSession>& props);
   void CancelPendingConnection(const std::string& remote_id);
   void HandlePendingPresenceProbe();
@@ -308,6 +317,8 @@ class GuiRuntime : protected gui_detail::GuiState {
     int remaining_seconds = 0;
   };
   std::optional<PendingApprovalRequest> CurrentPendingApproval();
+  std::optional<PendingApprovalRequest> PendingIdApproval();
+  void RespondIdApproval(const std::string& key, bool accept);
   void RespondToHostApproval(const std::string& remote_id, bool accept);
 
 #ifdef _WIN32
@@ -367,6 +378,19 @@ class GuiRuntime : protected gui_detail::GuiState {
              devices->Contains(verified->public_key);
     }
   };
+  struct IdApproval {
+    std::string request_id;
+    std::string controller_id;
+    uint64_t registration_generation;
+    std::chrono::steady_clock::time_point deadline;
+  };
+  std::mutex id_approval_mutex_;
+  std::optional<IdApproval> pending_id_approval_;
+  bool CanAdvertiseIdApproval(uint64_t generation) const;
+  bool CanPromptIdApproval(uint64_t generation);
+  bool CanPromptInteractiveApproval();
+  void ReceiveIdApproval(const nlohmann::json& message, uint64_t generation);
+  void CancelIdApproval(uint64_t generation);
   std::mutex controller_trust_mutex_;
   std::map<std::string, ControllerTrust> controller_trust_;
   void SetControllerPrivacySupport(const std::string& remote_id, bool supported);

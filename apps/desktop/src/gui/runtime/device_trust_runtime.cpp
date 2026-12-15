@@ -1,16 +1,20 @@
 #include "runtime/gui_runtime.h"
 
+#include <algorithm>
 #include <protocol_version.h>
 #include <string_view>
+#include <utility>
 
 #ifdef _WIN32
 #include "platform/windows/unlock/windows_unlock.h"
 #elif defined(__linux__) && !defined(__OHOS__)
+#include "platform/linux/headless/headless_console.h"
 #include "platform/linux/linux_unlock.h"
 #endif
 #include "runtime/peer_display_name.h"
 #include "platform.h"
 #include "rd_log.h"
+#include "screen_lock.h"
 
 namespace crossdesk {
 void GuiRuntime::InitializeTrustedDevices(const std::filesystem::path& directory) {
@@ -47,7 +51,9 @@ bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* e
   if (!events->IsDirect() && UsesHostMirror(id)) return TrustedControllerAllowed(id);
   const bool trust_required = config_center_->IsTrustedDevicesOnly();
   const bool approval_required = RequiresHostApproval();
-  const bool required = trust_required || approval_required;
+  // Direct IP admission already received a local decision on this channel.
+  const bool approval_granted = events->DirectApprovalGranted();
+  const bool required = trust_required || (approval_required && !approval_granted);
   std::lock_guard lock(controller_trust_mutex_);
   const auto previous = controller_trust_.find(id);
   // Non-connected statuses clear this state. Duplicate Connected notifications
@@ -70,6 +76,7 @@ bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* e
 #endif
   state.pending = required;
   state.approval_required = approval_required;
+  state.approval_granted = approval_granted;
   const auto now = std::chrono::steady_clock::now();
   state.deadline = now + std::chrono::seconds(10);
   state.approval_deadline = now + std::chrono::seconds(60);
@@ -395,6 +402,101 @@ void GuiRuntime::TickControllerTrust() {
 #if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
   TickSessionUnlock();
 #endif
+}
+
+bool GuiRuntime::CanAdvertiseIdApproval(uint64_t generation) const {
+#if defined(__linux__) && !defined(__OHOS__)
+  if (HeadlessConsole::Instance().active()) return false;
+#endif
+  return generation != 0 && generation == registration_generation_ &&
+         !unattended_host_ && !managed_host_frontend_ && !support_config_.enabled &&
+         !support_config_.dedicated && config_center_ && !config_center_->IsIpDirectOnly() &&
+         !config_center_->IsTrustedDevicesOnly();
+}
+
+bool GuiRuntime::CanPromptInteractiveApproval() {
+  if (QueryScreenLock() != ScreenLockState::unlocked) return false;
+  std::shared_lock lock(connection_status_mutex_);
+  return std::none_of(connection_status_.begin(), connection_status_.end(), [](const auto& entry) {
+    return entry.second == MiniRtcConnectionConnected;
+  });
+}
+
+bool GuiRuntime::CanPromptIdApproval(uint64_t generation) {
+  return signal_connected_ && CanAdvertiseIdApproval(generation) && CanPromptInteractiveApproval();
+}
+
+void GuiRuntime::ReceiveIdApproval(const nlohmann::json& message, uint64_t generation) {
+  const auto id = message.find("request_id");
+  if (id == message.end() || !id->is_string()) return;
+  const auto& key = id->get_ref<const std::string&>();
+  if (key.size() != 32 || !std::all_of(key.begin(), key.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+      })) return;
+
+  std::lock_guard lock(id_approval_mutex_);
+  if (message["type"] == "host_approval_cancel") {
+    if (pending_id_approval_ && pending_id_approval_->registration_generation == generation &&
+        pending_id_approval_->request_id == key)
+      pending_id_approval_.reset();
+    return;
+  }
+
+  if (!CanPromptIdApproval(generation)) return;
+  const auto controller = message.find("controller_id");
+  const auto expires = message.find("expires_in");
+  if (controller == message.end() || !controller->is_string() ||
+      expires == message.end() || !expires->is_number_integer() ||
+      *expires != 60) return;
+  const auto& viewer = controller->get_ref<const std::string&>();
+  if (viewer.empty() || viewer.size() > 128 || !std::all_of(viewer.begin(), viewer.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+               (c >= 'A' && c <= 'Z') || c == '-';
+      })) return;
+
+  const auto now = std::chrono::steady_clock::now();
+  if (pending_id_approval_ && pending_id_approval_->registration_generation == generation &&
+      pending_id_approval_->deadline > now) return;
+  pending_id_approval_ = IdApproval{key, viewer, generation, now + std::chrono::seconds(60)};
+}
+
+void GuiRuntime::CancelIdApproval(uint64_t generation) {
+  std::lock_guard lock(id_approval_mutex_);
+  if (pending_id_approval_ && pending_id_approval_->registration_generation == generation)
+    pending_id_approval_.reset();
+}
+
+std::optional<GuiRuntime::PendingApprovalRequest> GuiRuntime::PendingIdApproval() {
+  std::lock_guard lock(id_approval_mutex_);
+  if (!pending_id_approval_) return std::nullopt;
+  const auto now = std::chrono::steady_clock::now();
+  const auto& request = *pending_id_approval_;
+  if (!CanPromptIdApproval(request.registration_generation) || request.deadline <= now) {
+    pending_id_approval_.reset();
+    return std::nullopt;
+  }
+  PendingApprovalRequest result;
+  result.remote_id = "approval/" + request.request_id;
+  result.visible_remote_id = request.controller_id;
+  result.temporary_remote_id = request.controller_id.starts_with("C-guest-");
+  result.remaining_seconds = static_cast<int>(std::chrono::ceil<std::chrono::seconds>(
+      request.deadline - now).count());
+  return result;
+}
+
+void GuiRuntime::RespondIdApproval(const std::string& key, bool accept) {
+  std::optional<IdApproval> request;
+  {
+    std::lock_guard lock(id_approval_mutex_);
+    if (!pending_id_approval_ || key != "approval/" + pending_id_approval_->request_id) return;
+    request = std::exchange(pending_id_approval_, std::nullopt);
+  }
+  if (!CanPromptIdApproval(request->registration_generation) ||
+      request->deadline <= std::chrono::steady_clock::now()) return;
+  const auto response = nlohmann::json{{"type", "host_approval_response"},
+                                       {"request_id", request->request_id},
+                                       {"accepted", accept}}.dump();
+  SendRegistrationMessage(response.data(), response.size());
 }
 
 std::optional<GuiRuntime::PendingApprovalRequest> GuiRuntime::CurrentPendingApproval() {

@@ -164,6 +164,8 @@
 
 namespace crossdesk {
 namespace {
+constexpr std::string_view kLanApprovalPrefix = "lan-approval:";
+constexpr std::string_view kIdApprovalPrefix = "id-approval:";
 
 using namespace std::chrono_literals;
 
@@ -519,6 +521,41 @@ HICON LoadSlintTrayIcon() {
 
 slint::SharedString UiText(std::string_view value) {
   return slint::SharedString(value);
+}
+
+void UpdateAiChatRows(slint::VectorModel<ui::AiChatItem>& model,
+                      const std::vector<AiChatMessage>& history, bool reset = false) {
+  std::vector<ui::AiChatItem> rows;
+  rows.reserve(history.size());
+  for (auto message = history.begin(); message != history.end();) {
+    if (message->role != "tool") {
+      rows.push_back({UiText(message->role), UiText(message->content),
+                      UiText(message->tool_name)});
+      ++message;
+      continue;
+    }
+    std::string details;
+    size_t tool_count = 0;
+    do {
+      if (tool_count++ > 0) details += '\n';
+      const auto line = message->tool_name + ": " + message->content;
+      for (const auto ch : line) details += ch == '\n' || ch == '\r' ? ' ' : ch;
+      ++message;
+    } while (message != history.end() && message->role == "tool");
+    rows.push_back({UiText("tool"), UiText(details), UiText(std::to_string(tool_count))});
+  }
+
+  // Preserve delegates and their expanded state when streaming appends to a
+  // group or adds a following message. A shorter transcript replaces the model.
+  const auto existing = model.row_count();
+  if (reset || rows.size() < existing) {
+    model.set_vector(std::move(rows));
+    return;
+  }
+  for (size_t i = 0; i < existing; ++i) {
+    if (model.row_data(i) != rows[i]) model.set_row_data(i, rows[i]);
+  }
+  for (size_t i = existing; i < rows.size(); ++i) model.push_back(std::move(rows[i]));
 }
 
 slint::SharedString LocalDateTime(int64_t seconds) {
@@ -1507,6 +1544,11 @@ struct GuiApplication::StreamView {
   int ai_last_screenshot_width = 0;
   int ai_last_screenshot_height = 0;
   bool last_ai_sidebar_open = false;
+  uint64_t chat_generation = 0;
+  uint64_t chat_read = 0;
+  uint64_t chat_revision = 0;
+  std::shared_ptr<slint::VectorModel<ui::StreamChatItem>> chat_messages =
+      std::make_shared<slint::VectorModel<ui::StreamChatItem>>();
   std::optional<slint::ComponentHandle<ui::StreamToolsSettingsWindow>>
       tools_settings_window;
   std::optional<slint::ComponentHandle<ui::StreamTerminalWindow>> terminal_window;
@@ -1524,6 +1566,7 @@ struct GuiApplication::StreamView {
   uint64_t terminal_last_revision = 0;
   bool terminal_last_running = false;
   std::string terminal_last_rendered_tab_id;
+  std::string terminal_ai_tab_id;
   WindowDragState drag;
 #ifndef __OHOS__
   struct FileDrag {
@@ -1928,6 +1971,34 @@ struct GuiApplication::SlintUi {
   std::shared_ptr<slint::VectorModel<ui::ControllerEntry>> controller_model =
       std::make_shared<slint::VectorModel<ui::ControllerEntry>>();
   std::vector<std::string> controller_ids;
+  std::optional<slint::ComponentHandle<ui::HostHelpSidebar>> host_help_sidebar;
+  struct HostChatPeer {
+    std::string id;
+    uint64_t generation = 0;
+    uint64_t read = 0;
+    uint64_t received = 0;
+  };
+  std::vector<HostChatPeer> host_chat_peers;
+  std::optional<HostChatPeer> host_chat_selection;
+  uint64_t host_chat_revision = 0;
+  std::shared_ptr<slint::VectorModel<slint::SharedString>> host_chat_labels =
+      std::make_shared<slint::VectorModel<slint::SharedString>>();
+  std::shared_ptr<slint::VectorModel<ui::StreamChatItem>> host_chat_messages =
+      std::make_shared<slint::VectorModel<ui::StreamChatItem>>();
+  std::shared_ptr<slint::VectorModel<ui::SupportAiMessage>> host_ai_messages =
+      std::make_shared<slint::VectorModel<ui::SupportAiMessage>>();
+  std::vector<AiChatMessage> host_ai_history;
+  std::future<std::vector<AiChatMessage>> host_ai_reply;
+  std::shared_ptr<std::atomic<bool>> host_ai_cancel;
+  std::chrono::steady_clock::time_point host_help_next_position{};
+#ifndef __APPLE__
+  std::chrono::steady_clock::time_point host_help_slide_start{};
+  float host_help_slide_width = 0;
+#endif
+  std::optional<std::string> ai_live_owner;
+  std::weak_ptr<RemoteSession> ai_live_stream;
+  std::optional<std::string> ai_live_error_owner;
+  std::string ai_live_error_message;
   std::string trusted_device_signature;
   std::shared_ptr<slint::VectorModel<ui::TrustedDeviceEntry>> trusted_device_model =
       std::make_shared<slint::VectorModel<ui::TrustedDeviceEntry>>();
@@ -2565,7 +2636,7 @@ void GuiApplication::InitializeUi() {
   ui_->wall->set_gallery_tiles(ui_->gallery_model);
   ui_->wall->set_gallery_selected_devices(ui_->gallery_selected_model);
   ui_->wall->set_gallery_network_devices(ui_->gallery_network_model);
-  ui_->main->set_support_queue(ui_->support_queue_model);
+  ui_->wall->set_support_queue(ui_->support_queue_model);
   ui_->wall->set_gallery_mode(true);
   ui_->wall->set_release_note_blocks(ui_->release_note_blocks_model);
   ui_->wall->set_update_open(false);
@@ -2654,7 +2725,7 @@ void GuiApplication::PresentInitialMainWindow() {
 #if _WIN32
   ConfigureWindowsWindowIcons(ui_->main->window().win32_hwnd());
 #elif defined(__APPLE__)
-  ConfigureMainWindowChrome(ui_->main->window().appkit_view());
+  ConfigureMainWindowChrome(ui_->main->window().appkit_view(), false, !support_config_.enabled);
   PrepareNativeFileDialog();
 #endif
 }
@@ -2667,6 +2738,11 @@ void GuiApplication::ShowMainWindow(const std::string& activation_token) {
     return;
   }
   ui_->login_launch_tray.Cancel();
+  if (!support_config_.enabled && !ui_->main->window().is_visible() &&
+      ui_->connection_window.connection_height) {
+    ui_->connection_window.BeginRestore();
+    RestoreWindowGeometry(true);
+  }
   ui_->main->show();
   ui_->main->window().set_minimized(false);
 #if _WIN32
@@ -2676,7 +2752,7 @@ void GuiApplication::ShowMainWindow(const std::string& activation_token) {
   SetForegroundWindow(window);
 #endif
 #if defined(__APPLE__)
-  ConfigureMainWindowChrome(ui_->main->window().appkit_view());
+  ConfigureMainWindowChrome(ui_->main->window().appkit_view(), false, !support_config_.enabled);
   MacActivateWindow(ui_->main->window().appkit_view());
   // A window restored from the tray may only obtain its NSWindow after the
   // callback returns, so let the regular UI tick configure it.
@@ -2697,6 +2773,7 @@ void GuiApplication::InitializeSystemTray() {
   auto show_window = [this] { ShowMainWindow(); };
   auto hide_window = [this] {
     if (ui_) {
+      SyncWindowGeometry(false);
       ui_->main->hide();
     }
   };
@@ -2741,7 +2818,9 @@ bool GuiApplication::MinimizeMainWindowToTray() {
     return false;
   }
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
-  return ui_->tray && ui_->tray->MinimizeToTray();
+  if (!ui_->tray) return false;
+  SyncWindowGeometry(false);
+  return ui_->tray->MinimizeToTray();
 #else
   return false;
 #endif
@@ -2764,6 +2843,7 @@ void GuiApplication::ApplyWindowThemes() {
   if (ui_->transfer_window) ui_theme::Apply(*ui_->transfer_window, preference);
   if (ui_->clipboard_notification) ui_theme::Apply(*ui_->clipboard_notification, preference);
   if (ui_->host_voice_window) ui_theme::Apply(*ui_->host_voice_window, preference);
+  if (ui_->host_help_sidebar) ui_theme::Apply(*ui_->host_help_sidebar, preference);
 }
 
 void GuiApplication::ResetSettingsUi(bool gallery_window) {
@@ -2925,11 +3005,22 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   });
   main->on_open_gallery([this] { ShowGalleryWindow(); });
   main->on_respond_host_approval([this](slint::SharedString id, bool accept) {
+    const std::string key(id);
+    if (key.starts_with(kLanApprovalPrefix)) {
+      if (lan_) lan_->RespondApproval(key.substr(kLanApprovalPrefix.size()), accept);
+      SyncHostApprovalUi();
+      return;
+    }
+    if (key.starts_with(kIdApprovalPrefix)) {
+      RespondIdApproval(key.substr(kIdApprovalPrefix.size()), accept);
+      SyncHostApprovalUi();
+      return;
+    }
     if (accept && support_config_.enabled) {
-      support_ai_.StopLive();
+      StopLocalAiLive("");
       SetSupportHelpRequested(false);
     }
-    RespondToHostApproval(std::string(id), accept);
+    RespondToHostApproval(key, accept);
     SyncHostApprovalUi();
   });
   main->on_save_support_display_name([this, main] {
@@ -2946,6 +3037,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     SetSupportHelpRequested(requested);
   });
   main->on_support_ai_toggle([this](bool open) { SetSupportAiOpen(open); });
+  main->on_host_help_open_requested([this](bool chat) { OpenHostHelpSidebar(chat); });
   main->on_support_ai_send([this](slint::SharedString text) {
     return support_config_.enabled && ui_->main->get_support_ai_open() &&
            !HasActiveSession() && !CurrentPendingApproval() &&
@@ -2961,7 +3053,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   main->on_support_note_changed([main](slint::SharedString note) {
     main->set_support_description_nonblank(!Trim(std::string(note)).empty());
   });
-  if (!gallery_window && !support_config_.enabled) {
+  if (gallery_window && !support_config_.enabled) {
     main->on_connect_support_device([this](slint::SharedString id) {
       ConnectSupportQueueDevice(std::string(id));
     });
@@ -3325,12 +3417,18 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   });
   main->on_lan_connect([this, main](slint::SharedString address,
                               slint::SharedString port,
-                              slint::SharedString password, bool remember, bool view_only) {
+                              slint::SharedString password, bool remember, bool view_only,
+                              bool request_approval) {
+    if (request_approval &&
+        (!main->get_lan_open() || !main->get_lan_password_required() ||
+         main->get_lan_retry_after() > 0 || !main->get_lan_key_change().empty())) return;
     try {
       const bool temporary = !TemporaryPassword::Normalize(std::string_view(password)).empty();
       ConnectLan(std::string(address), lan::ParsePort(std::string(port)),
                  std::string(password), remember,
-                 {main->get_gallery_mode(), view_only, temporary});
+                 {.background = main->get_gallery_mode(),
+                  .view_only = view_only, .temporary_password = temporary,
+                  .request_approval = request_approval});
       if (lan_connecting_) {
         main->set_lan_key_change("");
         const int mode = std::exchange(ui_->pending_lan_connect_mode, 0);
@@ -3344,6 +3442,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
       lan_error_ = error.what();
     }
     main->set_lan_connecting(lan_connecting_ != nullptr);
+    main->set_lan_approval_requested(lan_connecting_ && lan_connecting_->request_approval);
     main->set_lan_message(UiText(lan_error_));
   });
   const auto connect = [this, main](slint::SharedString id) {
@@ -3755,6 +3854,11 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     props->remember_password_ = remember && !temporary;
     props->rejoin_ = true;
     need_to_rejoin_ = true;
+  });
+  main->on_connection_request_approval([this, main] {
+    if (!main->get_connection_dialog_open() || !main->get_connection_approval_available()) return;
+    const auto props = FindRemoteSession(ui_->connection_dialog_remote_id);
+    if (props && !props->support_queue_ && RequestIdApproval(props)) SyncConnectionDialog();
   });
   main->on_open_permissions([this, main] {
 #ifdef __APPLE__
@@ -4224,8 +4328,14 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     SyncAudioPlayback();
     SaveToolbarPreference(*props, &ToolbarPreferences::audio, props->audio_capture_button_pressed_);
   });
-  stream->on_toggle_microphone([this, &view] { ToggleMicrophone(view.session); });
-  stream->on_start_voice_call([this, &view] { StartVoiceCall(view.session->remote_id_); });
+  stream->on_toggle_microphone([this, &view] {
+    if (ui_->ai_live_owner) StopLocalAiLive(*ui_->ai_live_owner);
+    ToggleMicrophone(view.session);
+  });
+  stream->on_start_voice_call([this, &view] {
+    if (ui_->ai_live_owner) StopLocalAiLive(*ui_->ai_live_owner);
+    StartVoiceCall(view.session->remote_id_);
+  });
   stream->on_end_voice_call([this] { EndVoiceCall(); });
   stream->on_toggle_voice_mute([this] { ToggleVoiceMute(); });
   stream->on_select_file([this, &view] {
@@ -4490,6 +4600,15 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_ai_send_message([this, &view](slint::SharedString text) {
     StartAiChatTurn(view, std::string(text));
   });
+  stream->on_chat_send([this, &view](slint::SharedString text) {
+    if (FindRemoteSession(view.session->remote_id_) != view.session) return false;
+    return SendSessionChat(view.session->remote_id_, false, std::string_view(text),
+                           view.chat_generation);
+  });
+  stream->on_chat_opened([this, &view] { SyncStreamChat(view); });
+  stream->on_ai_start_live([this, &view] { StartLocalAiLive(view.session->remote_id_); });
+  stream->on_ai_stop_live([this, &view] { StopLocalAiLive(view.session->remote_id_); });
+  stream->on_ai_toggle_mute([this, &view] { ToggleLocalAiMute(view.session->remote_id_); });
   stream->on_ai_stop_generation([this, &view] { StopAiChatTurn(view); });
   stream->on_ai_respond_continue([this, &view](bool accepted) {
     view.window->set_ai_continue_prompt_open(false);
@@ -4587,7 +4706,13 @@ void GuiApplication::Tick() {
       lan_dialog->set_lan_password_required(false);
       lan_connecting_.reset();
     } else if (lan_connecting_ && lan_connecting_->closing) {
-      if (lan_connecting_->handshake_verified) {
+      if (lan_connecting_->request_approval &&
+          (lan_connecting_->error == "ApprovalUnavailable" ||
+           lan_connecting_->error == "ApprovalDeclined" ||
+           lan_connecting_->error == "ApprovalTimeout")) {
+        lan_error_ = lan_connecting_->error;
+        lan_dialog->set_lan_password_required(true);
+      } else if (lan_connecting_->handshake_verified) {
         if (lan_expected_key_.empty() && lan_connecting_->channel &&
             lan::ValidFingerprint(lan_connecting_->channel->peer_fingerprint)) {
           lan_expected_key_ = lan_connecting_->channel->peer_fingerprint;
@@ -4615,6 +4740,7 @@ void GuiApplication::Tick() {
       lan_connecting_.reset();
     }
     lan_dialog->set_lan_connecting(lan_connecting_ != nullptr);
+    lan_dialog->set_lan_approval_requested(lan_connecting_ && lan_connecting_->request_approval);
     int retry_after = 0;
     if (lan_dialog->get_lan_open()) {
       try {
@@ -4964,6 +5090,7 @@ void GuiApplication::Tick() {
   SyncSessionVideoStats();
   UpdateVideoFrameScheduler();
   SyncIncomingControllers();
+  SyncHostHelpSidebar();
   SyncTrustedDevices();
   for (auto it = ui_->file_browsers.begin(); it != ui_->file_browsers.end();) {
     if (!it->second->Tick()) it = ui_->file_browsers.erase(it);
@@ -5860,7 +5987,7 @@ void GuiApplication::SyncMainWindow() {
 #endif
 #if defined(__APPLE__)
   if (ui_->main_native_titlebar_attempts > 0) {
-    if (ConfigureMainWindowChrome(ui_->main->window().appkit_view())) {
+    if (ConfigureMainWindowChrome(ui_->main->window().appkit_view(), false, !support_config_.enabled)) {
       ui_->main_native_titlebar_attempts = 0;
     } else {
       --ui_->main_native_titlebar_attempts;
@@ -6086,27 +6213,40 @@ void GuiApplication::SyncMainWindow() {
     ui_->recent_preview_size = preview_size;
     ui_->recent_preview_images.clear();
   }
+  const bool direct_ip_enabled = config_center_->IsIpDirectEnabled();
+  const bool id_connections_allowed = IdConnectionsAllowed();
+  const auto is_lan_record = [](const Thumbnail::RecentConnection& connection) {
+    return connection.incoming_lan || !connection.lan.address.empty();
+  };
   const auto matches_view = [&](const Thumbnail::RecentConnection& connection) {
-    const bool is_lan = connection.incoming_lan || !connection.lan.address.empty();
-    return lan_mode == is_lan && incoming == !connection.controller_id.empty() &&
-           (incoming ||
+    if (incoming != !connection.controller_id.empty()) return false;
+    const bool is_lan = is_lan_record(connection);
+    if (incoming) return lan_mode == is_lan;
+    if (is_lan ? !direct_ip_enabled : !id_connections_allowed) return false;
+    // All devices includes both permitted routes. Named and ungrouped views
+    // continue to show the selected connection mode.
+    return !ui_->recent_group_filter ||
+           (lan_mode == is_lan &&
             ui_->gallery.MatchesGroup(connection.remote_id, ui_->recent_group_filter));
   };
-  std::ostringstream signature_builder;
-  signature_builder << save_previews << '\n'
-                    << preview_size.width << ':' << preview_size.height << '\n'
-                    << lan_mode << ':' << incoming << '\n'
-                    << bool(ui_->recent_group_filter) << '\0'
-                    << ui_->recent_group_filter.value_or("") << '\n';
+  const bool has_active_gateway = config_center_->HasActiveGateway();
   const std::string active_gw_host = config_center_->IsSelfHosted()
                                          ? config_center_->GetSignalServerHost()
                                          : config_center_->GetDefaultServerHost();
   const int active_gw_port = config_center_->IsSelfHosted()
                                  ? config_center_->GetSignalServerPort()
                                  : config_center_->GetDefaultSignalServerPort();
+  std::ostringstream signature_builder;
+  signature_builder << save_previews << '\n'
+                    << preview_size.width << ':' << preview_size.height << '\n'
+                    << lan_mode << ':' << incoming << '\n'
+                    << direct_ip_enabled << ':' << id_connections_allowed << '\n'
+                    << has_active_gateway << ':' << active_gw_host << ':' << active_gw_port << '\n'
+                    << bool(ui_->recent_group_filter) << '\0'
+                    << ui_->recent_group_filter.value_or("") << '\n';
   const auto is_online = [&](const Thumbnail::RecentConnection& connection) {
     const auto& gateway = connection.gateway;
-    return connection.lan.address.empty() && config_center_->HasActiveGateway() &&
+    return connection.lan.address.empty() && has_active_gateway &&
         (gateway.host.empty() ||
          (gateway.host == active_gw_host && gateway.port == active_gw_port)) &&
         device_presence_cache_.IsOnline(connection.remote_id);
@@ -6115,7 +6255,8 @@ void GuiApplication::SyncMainWindow() {
     if (!matches_view(connection)) continue;
     signature_builder << key << '\0' << connection.remote_id << '\0'
                       << connection.lan.address << ':' << connection.lan.port << '\0'
-                      << connection.gateway.host << ':' << connection.gateway.port << '\0'
+                      << connection.gateway.host << ':' << connection.gateway.port << ':'
+                      << connection.gateway.self_hosted << '\0'
                       << connection.remote_host_name << '\0'
                       << static_cast<int>(connection.platform) << '\0'
                       << settings_.RecentConnectionDisplayName(connection) << '\0';
@@ -6155,7 +6296,7 @@ void GuiApplication::SyncMainWindow() {
     }
     if (suffix != name_begin) item.name_suffix = suffix;
     item.platform = UiText(HostPlatformName(connection.platform));
-    item.lan = lan_mode;
+    item.lan = is_lan_record(connection);
     item.incoming = incoming;
     if (incoming) {
       item.source = UiText(connection.controller_id);
@@ -6254,10 +6395,14 @@ void GuiApplication::SyncConnectionDialog() {
            : auth.incorrect_password
                ? localization::reinput_password[localization_language_index_]
                : localization::Literal("请输入对方的固定密码或临时密码", localization_language_index_);
+  } else if (auth.approval_error) {
+    text = auth.approval_error;
   } else if (auth.unresponsive) {
     text = localization::join_unresponsive[localization_language_index_];
   } else if (pending && props->join_handed_off_) {
     text = localization::p2p_connecting[localization_language_index_];
+  } else if (pending && props->request_approval_) {
+    text = "Waiting for the remote user to accept your connection...";
   } else if (pending && auth.checking_delivery) {
     text = localization::join_checking[localization_language_index_];
   } else if (pending && auth.received) {
@@ -6286,6 +6431,8 @@ void GuiApplication::SyncConnectionDialog() {
   dialog->set_connection_pending(pending);
   dialog->set_connection_password_required(password_required);
   dialog->set_connection_validating(password_required && auth.validating);
+  dialog->set_connection_approval_available(password_required && auth.approval_available &&
+      !auth.validating && auth.retry_after == 0 && props && !props->support_queue_);
   dialog->set_connection_retry_label(error && !waiting_cleanup
       ? UiText(localization::Literal("重试", localization_language_index_)) : slint::SharedString{});
   if (password_required && !auth.validating &&
@@ -6589,6 +6736,10 @@ bool GuiApplication::WindowFullscreenKeyDown() {
 
 bool GuiApplication::SyncGalleryInputFocus() {
   if (ui_->gallery_control_id.empty() || ui_->releasing_input) return false;
+  if (!ui_->wall->window().is_visible() || ui_->wall->get_support_queue_open()) {
+    ReleaseControl();
+    return false;
+  }
   bool focused = ui_->gallery_video_focused;
 #if defined(__APPLE__)
   focused = focused && IsGalleryWindowActive();
@@ -6892,6 +7043,7 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   stream->set_browser_options(view.browser_option_model);
   stream->set_ai_model_options(view.ai_model_option_model);
   stream->set_ai_messages(view.ai_messages_model);
+  stream->set_chat_messages(view.chat_messages);
   SyncStreamToolsState(view);
   stream->set_native_cursor_supported(kHasNativeStreamCursor);
   BindStreamCallbacks(view);
@@ -7357,8 +7509,50 @@ void GuiApplication::SyncStreamDisplayTabs(StreamView& view, bool connected) {
   stream->set_selected_display(selected);
 }
 
+void GuiApplication::SyncStreamChat(StreamView& view) {
+  auto& stream = view.window;
+  const bool reading = view.Visible() && stream->get_window_active() &&
+                       stream->get_ai_sidebar_open() && stream->get_chat_tab_selected();
+  auto chat = SessionChat(view.session->remote_id_, false, false);
+  if (view.chat_generation != chat.generation) {
+    view.chat_generation = chat.generation;
+    view.chat_read = 0;
+    view.chat_revision = 0;
+    stream->set_chat_draft_text("");
+    ui::UpdateModelRows(*view.chat_messages, std::vector<ui::StreamChatItem>{});
+  }
+  if (reading && chat.generation == view.chat_generation) {
+    if (chat.revision != view.chat_revision) {
+      chat = SessionChat(view.session->remote_id_, false);
+      if (chat.generation == view.chat_generation) {
+        std::vector<ui::StreamChatItem> rows;
+        rows.reserve(chat.messages.size());
+        for (const auto& message : chat.messages)
+          rows.push_back({UiText(message.text), !message.outgoing});
+        ui::UpdateModelRows(*view.chat_messages, std::move(rows));
+        view.chat_revision = chat.revision;
+      }
+    }
+    if (chat.generation == view.chat_generation) view.chat_read = chat.received;
+  }
+  stream->set_chat_available(chat.available);
+  stream->set_chat_unread(chat.received > view.chat_read);
+  if (ui_->ai_live_owner == view.session->remote_id_ &&
+      (!stream->get_ai_sidebar_open() || stream->get_chat_tab_selected() || !view.Visible()))
+    StopLocalAiLive(view.session->remote_id_);
+  const bool owns_live = ui_->ai_live_owner == view.session->remote_id_;
+  const bool show_live_error = ui_->ai_live_error_owner == view.session->remote_id_;
+  const auto ai = owns_live ? support_ai_.Get() : SupportAi::Snapshot{};
+  stream->set_ai_live_available(!support_config_.enabled && support_ai_.LiveAvailable());
+  stream->set_ai_live(owns_live && ai.live);
+  stream->set_ai_muted(owns_live && ai.muted);
+  stream->set_ai_live_error(show_live_error ? UiText(ui_->ai_live_error_message)
+                                           : slint::SharedString{});
+}
+
 void GuiApplication::SyncStreamWindow(StreamView& view) {
   SyncSessionUnlock(view);
+  SyncStreamChat(view);
   auto& stream = view.window;
   const auto& props = view.session;
   const auto voice = VoiceFor(props->remote_id_);
@@ -8362,6 +8556,7 @@ void GuiApplication::SyncActiveTerminalAiUi(StreamView& view) {
   auto& tw = *view.terminal_window;
   auto tab = ActiveHumanTerminalTab(view);
   if (!tab) {
+    view.terminal_ai_tab_id.clear();
     tw->set_active_tab_id("");
     tw->set_active_tab_title("Shell");
     tw->set_active_tab_ai_focus_label("");
@@ -8377,6 +8572,8 @@ void GuiApplication::SyncActiveTerminalAiUi(StreamView& view) {
     return;
   }
 
+  const bool tab_changed = view.terminal_ai_tab_id != tab->id;
+  view.terminal_ai_tab_id = tab->id;
   tw->set_active_tab_id(UiText(tab->id));
   tw->set_active_tab_title(UiText(tab->title));
   std::string focus_label;
@@ -8394,12 +8591,7 @@ void GuiApplication::SyncActiveTerminalAiUi(StreamView& view) {
   tw->set_ai_continue_prompt_open(tab->ai_continue_prompt_open);
   tw->set_ai_continue_prompt_text(UiText(tab->ai_continue_prompt_text));
 
-  std::vector<ui::AiChatItem> rows;
-  rows.reserve(tab->ai_history.size());
-  for (const auto& m : tab->ai_history) {
-    rows.push_back({UiText(m.role), UiText(m.content), UiText(m.tool_name)});
-  }
-  ui::UpdateModelRows(*view.terminal_ai_messages_model, std::move(rows));
+  UpdateAiChatRows(*view.terminal_ai_messages_model, tab->ai_history, tab_changed);
 }
 
 bool GuiApplication::SelectHumanTerminalTab(StreamView& view,
@@ -9302,14 +9494,7 @@ void GuiApplication::StartAiChatTurn(StreamView& view,
   if (view.ai_worker.joinable()) view.ai_worker.join();
 
   view.ai_history.push_back({"user", prompt, ""});
-  {
-    std::vector<ui::AiChatItem> rows;
-    rows.reserve(view.ai_history.size());
-    for (const auto& m : view.ai_history) {
-      rows.push_back({UiText(m.role), UiText(m.content), UiText(m.tool_name)});
-    }
-    ui::UpdateModelRows(*view.ai_messages_model, std::move(rows));
-  }
+  UpdateAiChatRows(*view.ai_messages_model, view.ai_history);
 
   const auto ai_cfg = config_center_->GetAiLlmConfig();
   const std::string remote_id = view.session->remote_id_;
@@ -9336,13 +9521,7 @@ void GuiApplication::StartAiChatTurn(StreamView& view,
         auto* v = FindStreamView(remote_id);
         if (!v) return;
         v->ai_history.push_back(msg);
-        std::vector<ui::AiChatItem> rows;
-        rows.reserve(v->ai_history.size());
-        for (const auto& m : v->ai_history) {
-          rows.push_back(
-              {UiText(m.role), UiText(m.content), UiText(m.tool_name)});
-        }
-        ui::UpdateModelRows(*v->ai_messages_model, std::move(rows));
+        UpdateAiChatRows(*v->ai_messages_model, v->ai_history);
         if (msg.role == "tool") {
           v->window->set_ai_status_text(UiText("Ran " + msg.tool_name));
         }
@@ -11298,6 +11477,362 @@ void GuiApplication::SyncTrustedDevices() {
   }
 }
 
+void GuiApplication::StartLocalAiLive(std::string owner) {
+  const auto show_error = [&](std::string message) {
+    ui_->ai_live_error_owner = owner;
+    ui_->ai_live_error_message = std::move(message);
+  };
+  if (ui_->ai_live_owner) {
+    if (*ui_->ai_live_owner != owner) show_error("Gemini Live is open in another panel.");
+    return;
+  }
+  if (voice_audio_active_.load() || microphone_target_) {
+    show_error("End the voice call or stop sharing the microphone before starting Gemini Live.");
+    return;
+  }
+  if (ui_->main->get_approval_dialog_open()) {
+    show_error("Finish the incoming connection request before starting Gemini Live.");
+    return;
+  }
+  if (support_config_.enabled && (!owner.empty() || HasActiveSession())) return;
+  if (!owner.empty()) {
+    auto* stream = FindStreamView(owner);
+    if (!stream || !stream->Visible() || !stream->window->get_ai_sidebar_open() ||
+        stream->window->get_chat_tab_selected()) return;
+    ui_->ai_live_stream = stream->session;
+  }
+  if (support_ai_.StartLive()) {
+    ui_->ai_live_error_owner.reset();
+    ui_->ai_live_error_message.clear();
+    ui_->ai_live_owner = std::move(owner);
+  } else {
+    auto error = support_ai_.Get().error;
+    show_error(error.empty() ? "Gemini Live is unavailable right now." : std::move(error));
+  }
+}
+
+void GuiApplication::StopLocalAiLive(std::string_view owner) {
+  if (ui_->ai_live_owner && *ui_->ai_live_owner == owner) {
+    support_ai_.StopLive();
+    ui_->ai_live_owner.reset();
+    ui_->ai_live_stream.reset();
+  }
+}
+
+void GuiApplication::ToggleLocalAiMute(std::string_view owner) {
+  if (ui_->ai_live_owner && *ui_->ai_live_owner == owner) support_ai_.ToggleMute();
+}
+
+bool GuiApplication::SendHostAiMessage(std::string text) {
+  text = Trim(std::move(text));
+  if (text.empty() || text.size() > 8192) return false;
+  if (support_config_.enabled) {
+    return !HasActiveSession() && !ui_->main->get_approval_dialog_open() &&
+           support_ai_.Send(std::move(text));
+  }
+  if (ui_->host_ai_reply.valid()) return false;
+  auto config = config_center_->GetAiLlmConfig();
+  const auto key = config.api_keys.find(config.provider);
+  if (key == config.api_keys.end() || key->second.empty()) return false;
+  config.allow_control = false;
+  config.show_tool_windows = false;
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
+  auto history = ui_->host_ai_history;
+  ui_->host_ai_history.push_back({"user", text, {}});
+  ui_->host_ai_cancel = cancel;
+  ui_->host_ai_reply = std::async(std::launch::async,
+      [config = std::move(config), history = std::move(history), text = std::move(text), cancel] {
+        std::vector<AiChatMessage> replies;
+        RunAiAssistantTurn(config,
+            "You are helping the local CrossDesk user. This is a standalone question "
+            "and answer conversation. You have no access to the local or remote device.",
+            history, text,
+            [](const std::string&, const nlohmann::json&) {
+              return AiToolResult{.ok = false, .summary = "Device tools are unavailable in AI Help."};
+            },
+            [&](const AiChatMessage& message) {
+              if (message.role != "tool") replies.push_back(message);
+            },
+            cancel.get(), 1);
+        return replies;
+      });
+  return true;
+}
+
+void GuiApplication::SelectHostChatPeer(int index) {
+  if (index < 0 || index >= static_cast<int>(ui_->host_chat_peers.size())) return;
+  const auto& peer = ui_->host_chat_peers[index];
+  const auto& selected = ui_->host_chat_selection;
+  if (selected && selected->id == peer.id && selected->generation == peer.generation) return;
+  ui_->host_chat_selection = peer;
+  ui_->host_chat_revision = 0;
+  auto& edge = *ui_->host_help_sidebar;
+  edge->set_chat_draft_text("");
+  ui::UpdateModelRows(*ui_->host_chat_messages, std::vector<ui::StreamChatItem>{});
+}
+
+void GuiApplication::PositionHostHelpSidebar(bool animate) {
+  const auto now = std::chrono::steady_clock::now();
+  if (animate) ui_->host_help_next_position = now + 500ms;
+  auto& edge = *ui_->host_help_sidebar;
+  auto& window = edge->window();
+#ifdef __APPLE__
+  if (PositionMacHostHelpSidebar(window.appkit_view(), ui_->main->window().appkit_view(),
+                                 edge->get_panel_width(), animate)) return;
+#endif
+  auto display = DisplayForSlintWindow(ui_->main->window());
+  SDL_Rect bounds{};
+  if (!display || !SDL_GetDisplayUsableBounds(display, &bounds)) {
+    display = SDL_GetPrimaryDisplay();
+    if (!SDL_GetDisplayUsableBounds(display, &bounds)) return;
+  }
+#ifdef __APPLE__
+  const float scale = 1.0f;
+#else
+  const float scale = std::max(0.01f, SDL_GetDisplayContentScale(display));
+#endif
+  float width = edge->get_panel_width();
+  const float height = bounds.h / scale;
+  const auto size = window.size();
+  const auto window_scale = std::max(0.01f, window.scale_factor());
+#ifndef __APPLE__
+  if (animate && CanUseGlobalPointerPosition()) {
+    ui_->host_help_slide_start = now;
+    ui_->host_help_slide_width = size.width / window_scale;
+  }
+  if (ui_->host_help_slide_start != std::chrono::steady_clock::time_point{}) {
+    const float progress = std::chrono::duration<float, std::milli>(
+        now - ui_->host_help_slide_start).count() / 180.0f;
+    if (progress < 1.0f) {
+      const float remainder = 1.0f - progress;
+      width += (ui_->host_help_slide_width - width) * remainder * remainder;
+    } else {
+      ui_->host_help_slide_start = {};
+    }
+  }
+#endif
+  if (std::abs(size.width / window_scale - width) > 0.5f ||
+      std::abs(size.height / window_scale - height) > 0.5f)
+    window.set_size(slint::LogicalSize({width, height}));
+  if (CanUseGlobalPointerPosition()) {
+#ifdef __APPLE__
+    window.set_position(slint::LogicalPosition({float(bounds.x), float(bounds.y)}));
+#else
+    const auto position = window.position();
+#ifdef _WIN32
+    if (const HWND hwnd = window.win32_hwnd();
+        hwnd && (position.x != bounds.x || position.y != bounds.y ||
+                 !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))) {
+      SetWindowPos(hwnd, HWND_TOPMOST, bounds.x, bounds.y, 0, 0,
+                   SWP_NOACTIVATE | SWP_NOSIZE);
+      return;
+    }
+#endif
+    if (position.x != bounds.x || position.y != bounds.y)
+      window.set_position(slint::PhysicalPosition({bounds.x, bounds.y}));
+#endif
+  }
+}
+
+void GuiApplication::OpenHostHelpSidebar(bool chat) {
+  if (!ui_->host_help_sidebar) SyncHostHelpSidebar();
+  if (!ui_->host_help_sidebar) return;
+  auto& edge = *ui_->host_help_sidebar;
+  if (chat) StopLocalAiLive("");
+  if (chat) {
+    const auto unread = std::find_if(ui_->host_chat_peers.begin(), ui_->host_chat_peers.end(),
+        [](const auto& peer) { return peer.received > peer.read; });
+    if (unread != ui_->host_chat_peers.end())
+      SelectHostChatPeer(static_cast<int>(unread - ui_->host_chat_peers.begin()));
+  }
+  edge->set_selected_tab(chat ? 0 : 1);
+  edge->set_expanded(true);
+  const bool visible = edge->window().is_visible();
+  if (!visible) edge->show();
+  PositionHostHelpSidebar(visible);
+}
+
+void GuiApplication::SyncHostHelpSidebar() {
+  if (unattended_host_) return;
+  if (!ui_->host_help_sidebar) {
+    auto& edge = ui_->host_help_sidebar.emplace(ui::HostHelpSidebar::create());
+    ui_theme::Apply(edge, config_center_->GetThemePreference());
+    RegisterFontAwesome(edge->window());
+    ConfigurePlatformUiFont(edge);
+    edge->set_support_mode(support_config_.enabled);
+    edge->set_chat_messages(ui_->host_chat_messages);
+    edge->set_chat_peer_labels(ui_->host_chat_labels);
+    edge->set_ai_messages(support_config_.enabled ? ui_->support_ai_messages : ui_->host_ai_messages);
+    edge->on_chat_peer_selected([this](int index) { SelectHostChatPeer(index); });
+    edge->on_chat_opened([this] { StopLocalAiLive(""); });
+    edge->on_chat_send([this](slint::SharedString text) {
+      const auto& selected = ui_->host_chat_selection;
+      return selected && SendSessionChat(selected->id, true, std::string_view(text),
+                                         selected->generation);
+    });
+    edge->on_ai_send([this](slint::SharedString text) {
+      return SendHostAiMessage(std::string(text));
+    });
+    edge->on_ai_start_live([this] { StartLocalAiLive(""); });
+    edge->on_ai_stop_live([this] { StopLocalAiLive(""); });
+    edge->on_ai_toggle_mute([this] { ToggleLocalAiMute(""); });
+    edge->on_toggle_expanded([this] {
+      if (!(*ui_->host_help_sidebar)->get_expanded()) StopLocalAiLive("");
+      PositionHostHelpSidebar(true);
+    });
+    edge->window().on_close_requested([this] {
+      StopLocalAiLive("");
+      (*ui_->host_help_sidebar)->set_expanded(false);
+      if (!CanUseGlobalPointerPosition()) return slint::CloseRequestResponse::HideWindow;
+      PositionHostHelpSidebar(true);
+      return slint::CloseRequestResponse::KeepWindowShown;
+    });
+  }
+  auto& edge = *ui_->host_help_sidebar;
+  const bool automatic = CanUseGlobalPointerPosition() &&
+                         (support_config_.enabled || !ui_->controller_ids.empty());
+  if (automatic && !edge->window().is_visible()) {
+    PositionHostHelpSidebar(false);
+#ifdef _WIN32
+    const HWND native = edge->window().win32_hwnd();
+    const LONG_PTR style = native ? GetWindowLongPtrW(native, GWL_EXSTYLE) : 0;
+    if (native) SetWindowLongPtrW(native, GWL_EXSTYLE, style | WS_EX_NOACTIVATE);
+#endif
+    edge->show();
+#ifdef _WIN32
+    if (native) SetWindowLongPtrW(native, GWL_EXSTYLE, style);
+#endif
+    PositionHostHelpSidebar(false);
+  } else if (!automatic && !edge->get_expanded() && edge->window().is_visible()) {
+    edge->hide();
+  }
+  const auto now = std::chrono::steady_clock::now();
+  bool sliding = false;
+#ifndef __APPLE__
+  sliding = ui_->host_help_slide_start != std::chrono::steady_clock::time_point{};
+#endif
+  if (edge->window().is_visible() && (sliding || now >= ui_->host_help_next_position)) {
+    ui_->host_help_next_position = now + 500ms;
+    PositionHostHelpSidebar(false);
+  }
+
+  std::vector<SlintUi::HostChatPeer> peers;
+  std::vector<slint::SharedString> labels;
+  int selected = -1;
+  int first_unread = -1;
+  for (const auto& id : ui_->controller_ids) {
+    const auto status = SessionChat(id, true, false);
+    if (!status.available) continue;
+    SlintUi::HostChatPeer peer{id, status.generation, 0, status.received};
+    const auto existing = std::find_if(ui_->host_chat_peers.begin(), ui_->host_chat_peers.end(),
+        [&](const auto& row) { return row.id == id && row.generation == peer.generation; });
+    if (existing != ui_->host_chat_peers.end()) peer.read = existing->read;
+    if (ui_->host_chat_selection && ui_->host_chat_selection->id == id &&
+        ui_->host_chat_selection->generation == peer.generation) selected = peers.size();
+    if (first_unread < 0 && peer.received > peer.read) first_unread = peers.size();
+    const auto name = SessionDisplayName(id);
+    labels.push_back(UiText(name.empty() || name == id ? id : name + " · " + id));
+    peers.push_back(std::move(peer));
+  }
+  ui_->host_chat_peers = std::move(peers);
+  ui::UpdateModelRows(*ui_->host_chat_labels, std::move(labels));
+  if (selected < 0 && !ui_->host_chat_peers.empty()) {
+    selected = first_unread < 0 ? 0 : first_unread;
+    SelectHostChatPeer(selected);
+  } else if (selected < 0 && ui_->host_chat_selection) {
+    ui_->host_chat_selection.reset();
+    ui_->host_chat_revision = 0;
+    edge->set_chat_draft_text("");
+    ui::UpdateModelRows(*ui_->host_chat_messages, std::vector<ui::StreamChatItem>{});
+  }
+  edge->set_chat_peer_index(selected);
+  edge->set_chat_available(selected >= 0);
+  if (selected >= 0 && edge->window().is_visible() && edge->get_expanded() &&
+      edge->get_selected_tab() == 0) {
+    auto& peer = ui_->host_chat_peers[selected];
+    auto chat = SessionChat(peer.id, true, false);
+    if (chat.revision != ui_->host_chat_revision) chat = SessionChat(peer.id, true);
+    if (chat.generation == peer.generation && chat.available) {
+      peer.read = chat.received;
+      if (chat.revision != ui_->host_chat_revision) {
+        std::vector<ui::StreamChatItem> rows;
+        rows.reserve(chat.messages.size());
+        for (const auto& message : chat.messages)
+          rows.push_back({UiText(message.text), !message.outgoing});
+        ui::UpdateModelRows(*ui_->host_chat_messages, std::move(rows));
+        ui_->host_chat_revision = chat.revision;
+      }
+    }
+  }
+  const bool unread = std::any_of(ui_->host_chat_peers.begin(), ui_->host_chat_peers.end(),
+      [](const auto& peer) { return peer.received > peer.read; });
+  edge->set_chat_unread(unread);
+  ui_->main->set_host_chat_unread(unread);
+
+  if (!support_config_.enabled) {
+    const auto config = config_center_->GetAiLlmConfig();
+    const auto gemini = config.api_keys.find("gemini");
+    support_ai_.ConfigureGeminiLive(gemini == config.api_keys.end() ? std::string{} : gemini->second);
+    support_ai_.Tick();
+    if (ui_->host_ai_reply.valid() && ui_->host_ai_reply.wait_for(0s) == std::future_status::ready) {
+      try {
+        auto reply = ui_->host_ai_reply.get();
+        ui_->host_ai_history.insert(ui_->host_ai_history.end(),
+                                   std::make_move_iterator(reply.begin()),
+                                   std::make_move_iterator(reply.end()));
+      } catch (const std::exception&) {
+        ui_->host_ai_history.push_back({"error", "The AI request failed.", {}});
+      }
+      while (ui_->host_ai_history.size() > 40) ui_->host_ai_history.erase(ui_->host_ai_history.begin());
+    }
+    const auto provider_key = config.api_keys.find(config.provider);
+    edge->set_ai_available(provider_key != config.api_keys.end() && !provider_key->second.empty());
+    edge->set_ai_sending(ui_->host_ai_reply.valid());
+    if (edge->get_expanded() && edge->get_selected_tab() == 1) {
+      std::vector<ui::SupportAiMessage> rows;
+      rows.reserve(ui_->host_ai_history.size());
+      for (const auto& message : ui_->host_ai_history)
+        rows.push_back({UiText(message.role), UiText(message.content)});
+      ui::UpdateModelRows(*ui_->host_ai_messages, std::move(rows));
+    }
+  } else {
+    edge->set_ai_available(support_ai_.Available());
+    edge->set_ai_technician_connected(HasActiveSession());
+  }
+  const auto ai = support_ai_.Get();
+  if (ui_->ai_live_owner) {
+    const auto owner = *ui_->ai_live_owner;
+    const auto* stream = owner.empty() ? nullptr : FindStreamView(owner);
+    const bool owner_visible = owner.empty()
+        ? edge->window().is_visible() && edge->get_expanded() && edge->get_selected_tab() == 1
+        : stream && stream->session == ui_->ai_live_stream.lock() && stream->Visible();
+    if (!ai.live) {
+      ui_->ai_live_error_owner = owner;
+      ui_->ai_live_error_message = ai.error;
+      StopLocalAiLive(owner);
+    } else if (!owner_visible || ui_->main->get_approval_dialog_open() ||
+               voice_audio_active_.load() || microphone_target_) {
+      StopLocalAiLive(owner);
+    }
+  }
+  const bool owns_live = ui_->ai_live_owner && ui_->ai_live_owner->empty();
+  edge->set_ai_live_available(support_ai_.LiveAvailable());
+  edge->set_ai_live(owns_live && ai.live);
+  edge->set_ai_muted(owns_live && ai.muted);
+  const bool show_live_error = ui_->ai_live_error_owner && ui_->ai_live_error_owner->empty();
+  edge->set_ai_error(show_live_error ? UiText(ui_->ai_live_error_message)
+      : support_config_.enabled ? UiText(ai.error) : slint::SharedString{});
+  if (support_config_.enabled) {
+    edge->set_ai_sending(ai.sending);
+    if (edge->get_expanded() && edge->get_selected_tab() == 1) {
+      std::vector<ui::SupportAiMessage> rows;
+      rows.reserve(ai.messages.size());
+      for (const auto& message : ai.messages) rows.push_back({UiText(message.role), UiText(message.text)});
+      ui::UpdateModelRows(*ui_->support_ai_messages, std::move(rows));
+    }
+  }
+}
+
 void GuiApplication::SyncHostVoiceWindow() {
   const auto voice = HostVoice();
   if (voice.phase == VoiceStatus::Phase::idle) {
@@ -11314,7 +11849,10 @@ void GuiApplication::SyncHostVoiceWindow() {
     ui_theme::Apply(prompt, config_center_->GetThemePreference());
     ConfigurePlatformUiFont(prompt);
     LocalizeVoice(prompt, localization_language_index_);
-    prompt->on_accept_call([this] { AcceptVoiceCall(); });
+    prompt->on_accept_call([this] {
+      if (ui_->ai_live_owner) StopLocalAiLive(*ui_->ai_live_owner);
+      AcceptVoiceCall();
+    });
     prompt->on_mute([this] { ToggleVoiceMute(); });
     const auto dismiss = [this] {
       if (ui_->host_voice_window) (*ui_->host_voice_window)->hide();
@@ -12454,7 +12992,7 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
         "保存失败，请重试", localization_language_index_)));
     return false;
   }
-  if (ui_->main->get_support_queue_open()) PollSupportQueue(true);
+  if (ui_->wall->get_support_queue_open()) PollSupportQueue(true);
   TickControllerTrust();
   if (!PublishSharedIdentity(true)) {
     main->set_settings_save_error(UiText(localization::Literal(
@@ -14607,6 +15145,8 @@ void GuiApplication::ShowGalleryWindow() {
 
 void GuiApplication::CloseGalleryWindow() {
   if (!ui_) return;
+  ui_->wall->set_support_queue_open(false);
+  PollSupportQueue();
   if (ui_->wall->get_lan_open()) {
     ui_->wall->invoke_lan_cancel_connect();
     ui_->wall->set_lan_open(false);
@@ -15151,6 +15691,9 @@ void GuiApplication::GalleryAction(const std::string& action,
     if (auto viewer = FindRemoteSession(ui_->gallery_control_id))
       CaptureClipboard(viewer, RemoteSession::ClipboardTarget::Gallery);
   } else if (action == "control" || action == "group-control") {
+    if (!gallery_window || !ui_->wall->window().is_visible() ||
+        ui_->wall->get_support_queue_open())
+      return;
     ReleaseControl();
     auto props = FindRemoteSession(value);
     if (value != ui_->gallery_focus || !props || props->view_only_ || !props->peer_ ||
@@ -15426,10 +15969,12 @@ void GuiApplication::RestoreWindowGeometry(bool before_show,
   auto& window = component->window();
   const auto current_size = window.size();
   const bool wall_mode = gallery_window;
+  const bool resize_connection_height = !wall_mode && !support_config_.enabled;
   const float compact_width = component->get_minimum_window_width();
   const float compact_height = component->get_minimum_window_height();
   const float scale = std::max(window.scale_factor(), 1.0f);
-  auto target_size = placement.RestoreSize(wall_mode, scale, compact_height, compact_width);
+  auto target_size = placement.RestoreSize(
+      wall_mode, scale, compact_height, compact_width, resize_connection_height);
   auto restore_position = placement.RestorePosition(wall_mode, scale, before_show);
   if (restore_position) {
 #if defined(__APPLE__)
@@ -15479,7 +16024,8 @@ void GuiApplication::RestoreWindowGeometry(bool before_show,
           float(available.x + std::max(0, available.w - int(safe_size.width)))) / scale;
       restore_position->y = std::clamp(y, float(available.y),
           float(available.y + std::max(0, available.h - int(safe_size.height) - int(margin)))) / scale;
-      if (wall_mode) target_size = safe_size;
+      if (wall_mode || resize_connection_height) target_size = safe_size;
+      if (resize_connection_height) placement.connection_height = safe_size.height / scale;
     }
   }
   if (before_show) {
@@ -15534,6 +16080,7 @@ void GuiApplication::SyncWindowGeometry(bool gallery_window) {
   const auto current_size = window.size();
   auto& placement = gallery_window ? ui_->gallery_window : ui_->connection_window;
   const bool wall_mode = gallery_window;
+  const bool resize_connection_height = !wall_mode && !support_config_.enabled;
   const bool transitioning = gallery_window && ui_->gallery_transition.Active();
   const float compact_width = component->get_minimum_window_width();
   const float compact_height = component->get_minimum_window_height();
@@ -15551,17 +16098,17 @@ void GuiApplication::SyncWindowGeometry(bool gallery_window) {
   if (!transitioning && placement.RecoverSizeMismatch(wall_mode, window.position(), current_size,
                                  window.scale_factor(), window.is_visible(),
                                  window.is_minimized(), fullscreen, maximized,
-                                 compact_height, compact_width)) {
+                                 compact_height, compact_width, resize_connection_height)) {
     ui_->restore_ticks[gallery_window] = 0;
     const auto target = placement.RestoreSize(wall_mode, window.scale_factor(),
-                                               compact_height, compact_width);
+                                               compact_height, compact_width, resize_connection_height);
     LOG_WARN("DeskHub window size mismatch: wall={} client={}x{} scale={}; restoring={}x{}",
              wall_mode, current_size.width, current_size.height,
              window.scale_factor(), target.width, target.height);
   }
   if (placement.Restoring() && ++ui_->restore_ticks[gallery_window] == 120) {
     const auto target = placement.RestoreSize(wall_mode, window.scale_factor(),
-                                            compact_height, compact_width);
+                                            compact_height, compact_width, resize_connection_height);
     LOG_WARN("DeskHub window restore delayed: wall={} client={}x{} target={}x{} scale={} fullscreen={} maximized={}",
              wall_mode, current_size.width, current_size.height, target.width,
              target.height, window.scale_factor(), fullscreen, maximized);
@@ -15575,7 +16122,7 @@ void GuiApplication::SyncWindowGeometry(bool gallery_window) {
                current_size.height, window.scale_factor(), fullscreen, maximized);
   } else if (window.is_visible() && !window.is_minimized() && !transitioning) {
     placement.Observe(wall_mode, window.position(), current_size, window.scale_factor(),
-                      fullscreen, maximized, compact_height, compact_width);
+                      fullscreen, maximized, compact_height, compact_width, resize_connection_height);
   }
 }
 
@@ -15620,7 +16167,8 @@ void GuiApplication::SyncGallery() {
     // Only the selected control source owns the wall cursor, including group
     // control. Followers can report different shapes without replacing it.
     auto controlled = FindRemoteSession(ui_->gallery_control_id);
-    if (!visible || !controlled || controlled->closing_ ||
+    if (!visible || ui_->wall->get_support_queue_open() ||
+        !controlled || controlled->closing_ ||
         controlled->connection_status_ != MiniRtcConnectionConnected) {
       ReleaseControl();
     } else {
@@ -16702,7 +17250,25 @@ void GuiApplication::SyncGallery() {
 
 void GuiApplication::SyncHostApprovalUi() {
   if (!ui_) return;
-  const auto pending = CurrentPendingApproval();
+  auto pending = CurrentPendingApproval();
+  std::string source_address;
+  bool without_password = false;
+  if (!pending) {
+    pending = PendingIdApproval();
+    if (pending) {
+      pending->remote_id.insert(0, kIdApprovalPrefix);
+      without_password = true;
+    } else if (lan_) {
+      if (const auto lan_request = lan_->PendingApproval()) {
+        pending = PendingApprovalRequest{
+            .remote_id = std::string(kLanApprovalPrefix) + lan_request->key,
+            .remaining_seconds = lan_request->remaining_seconds,
+        };
+        source_address = lan_request->address;
+        without_password = true;
+      }
+    }
+  }
   if (pending) {
     if (last_approval_prompt_id_ != pending->remote_id) {
       last_approval_prompt_id_ = pending->remote_id;
@@ -16715,6 +17281,8 @@ void GuiApplication::SyncHostApprovalUi() {
       window->set_approval_temporary_remote_id(pending->temporary_remote_id);
       window->set_approval_controller_name(UiText(pending->display_name));
       window->set_approval_remaining_seconds(pending->remaining_seconds);
+      window->set_approval_without_password(without_password);
+      window->set_approval_source_address(UiText(source_address));
     }
   } else {
     last_approval_prompt_id_.clear();
@@ -16775,12 +17343,13 @@ void GuiApplication::SetSupportHelpRequested(bool requested) {
 
 void GuiApplication::SetSupportAiOpen(bool open) {
   if (!support_config_.enabled) return;
-  if (!open) support_ai_.StopLive();
-  auto& main = ui_->main;
-  main->set_support_ai_open(open);
-  const float width = main->get_minimum_window_width();
-  const float height = main->get_minimum_window_height();
-  main->window().set_size(slint::LogicalSize({width, height}));
+  if (open) {
+    OpenHostHelpSidebar(false);
+  } else if (ui_->host_help_sidebar) {
+    StopLocalAiLive("");
+    (*ui_->host_help_sidebar)->set_expanded(false);
+    PositionHostHelpSidebar(false);
+  }
 }
 
 void GuiApplication::SyncSupportModeUi() {
@@ -16790,7 +17359,7 @@ void GuiApplication::SyncSupportModeUi() {
       support_help_cancellation_.wait_for(0s) == std::future_status::ready)
     support_help_cancellation_.get();
   if (!ui_->controller_ids.empty()) SetSupportHelpRequested(false);
-  if (HasActiveSession() || CurrentPendingApproval()) support_ai_.StopLive();
+  if (HasActiveSession() || ui_->main->get_approval_dialog_open()) StopLocalAiLive("");
   support_ai_.Tick();
   const auto ai = support_ai_.Get();
   main->set_support_ai_available(support_ai_.Available());
@@ -16856,8 +17425,8 @@ void GuiApplication::PollSupportQueue(bool force) {
 #if defined(__linux__) && !defined(__OHOS__)
   if (HeadlessConsole::Instance().active() || std::getenv("CROSSDESK_HEADLESS_ACTIVE")) return;
 #endif
-  auto& main = ui_->main;
-  const bool open = main->get_support_queue_open();
+  auto& wall = ui_->wall;
+  const bool open = wall->window().is_visible() && wall->get_support_queue_open();
   std::pair<std::string, std::string> config;
   if (open) {
     config = {config_center_->GetSupportCallHomeUrl(), config_center_->GetSupportCallHomeToken()};
@@ -16869,12 +17438,13 @@ void GuiApplication::PollSupportQueue(bool force) {
     last_support_queue_poll_ = {};
     support_queue_entries_.clear();
     ui_->support_queue_model->set_vector({});
-    main->set_support_queue_error("");
-    main->set_support_queue_loading(open);
+    wall->set_support_queue_configured(false);
+    wall->set_support_queue_error("");
+    wall->set_support_queue_loading(open);
   }
 
-  if (open && main->get_support_queue_filter() != support_queue_filter_) {
-    support_queue_filter_ = main->get_support_queue_filter();
+  if (open && wall->get_support_queue_filter() != support_queue_filter_) {
+    support_queue_filter_ = wall->get_support_queue_filter();
     SyncSupportQueueRows();
   }
 
@@ -16888,9 +17458,9 @@ void GuiApplication::PollSupportQueue(bool force) {
       });
       support_queue_entries_ = std::move(entries);
       SyncSupportQueueRows();
-      main->set_support_queue_configured(result.configured);
-      main->set_support_queue_error(UiText(result.error));
-      main->set_support_queue_loading(false);
+      wall->set_support_queue_configured(result.configured);
+      wall->set_support_queue_error(UiText(result.error));
+      wall->set_support_queue_loading(false);
     }
   }
   if (!open) return;
@@ -16898,7 +17468,7 @@ void GuiApplication::PollSupportQueue(bool force) {
   if (!force && now - last_support_queue_poll_ < std::chrono::seconds(5)) return;
   last_support_queue_poll_ = now;
   support_queue_poll_obsolete_ = false;
-  if (force || support_queue_entries_.empty()) main->set_support_queue_loading(true);
+  if (force || support_queue_entries_.empty()) wall->set_support_queue_loading(true);
 
   support_queue_poll_ = std::async(std::launch::async, [config = std::move(config)] {
     SupportQueuePollResult result;
@@ -17063,7 +17633,9 @@ void GuiApplication::PollSupportLaunch() {
 }
 
 void GuiApplication::ConnectSupportQueueDevice(const std::string& device_id) {
-  if (support_config_.enabled || unattended_host_ || !ui_->main->get_support_queue_open()) return;
+  if (support_config_.enabled || unattended_host_ || !ui_->wall->window().is_visible() ||
+      !ui_->wall->get_support_queue_open())
+    return;
   if (support_queue_config_ != std::pair(config_center_->GetSupportCallHomeUrl(),
                                          config_center_->GetSupportCallHomeToken())) {
     PollSupportQueue(true);
@@ -17083,7 +17655,7 @@ void GuiApplication::ConnectSupportQueueDevice(const std::string& device_id) {
   const auto entry = *target;
   support_launch_queue_config_ = support_queue_config_;
   support_launch_url_ = support_queue_config_.first;
-  ui_->main->set_support_queue_open(false);
+  ui_->wall->set_support_queue_open(false);
   PollSupportQueue();
   support_launch_redemption_ = std::async(std::launch::async,
       [entry, config = *support_launch_queue_config_] {
@@ -17222,6 +17794,8 @@ void GuiApplication::HandleWindowsServiceAction(const std::string& action) {
 void GuiApplication::Cleanup() {
   EndVoiceCall();
   support_ai_.StopLive();
+  if (ui_ && ui_->host_ai_cancel) ui_->host_ai_cancel->store(true);
+  if (ui_ && ui_->host_help_sidebar) (*ui_->host_help_sidebar)->hide();
   if (support_help_cancellation_.valid()) support_help_cancellation_.get();
   support_call_home_.Stop();
   if (support_queue_poll_.valid()) support_queue_poll_.wait();

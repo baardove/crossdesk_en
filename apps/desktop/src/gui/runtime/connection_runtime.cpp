@@ -252,13 +252,36 @@ void GuiRuntime::PollIdJoin(const std::shared_ptr<RemoteSession>& props) {
   }
 }
 
+bool GuiRuntime::RequestIdApproval(const std::shared_ptr<RemoteSession>& props) {
+  if (!props || props->closing_ || props->lan_session_ || props->connection_established_ ||
+      props->request_approval_ || props->support_queue_ || support_config_.enabled ||
+      !IdConnectionsAllowed() || FindRemoteSession(props->remote_id_) != props ||
+      pending_reconnects_.count(props->remote_id_) || !props->connection_auth_.ConsumeApproval())
+    return false;
+
+  RemoteSession::StartMode mode;
+  mode.view_only = props->view_only_;
+  mode.request_approval = true;
+  const std::string id = props->remote_id_;
+  pending_reconnects_[id] = {"", false, props->gateway_host_, props->gateway_port_,
+                             props->gateway_self_hosted_, mode};
+  reconnect_errors_.erase(id);
+  props->rejoin_ = false;
+  props->remember_password_ = false;
+  props->remote_password_[0] = '\0';
+  connection_dialog_target_ = id;
+  show_connection_status_window_ = true;
+  CloseRemoteSession(props);
+  return true;
+}
+
 void GuiRuntime::HandlePendingRejoins() {
   need_to_rejoin_ = false;
   std::vector<std::shared_ptr<RemoteSession>> pending;
   {
     std::shared_lock lock(remote_sessions_mutex_);
     for (const auto& [_, props] : remote_sessions_) {
-      if (props && props->rejoin_ && !props->closing_)
+      if (props && props->rejoin_ && !props->closing_ && !props->request_approval_)
         pending.push_back(props);
     }
   }
@@ -637,6 +660,11 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   }
   if (props->closing_.exchange(true)) return;
   if (props->join_attempt_) {
+    if (props->request_approval_ && !props->join_handed_off_ && props->peer_) {
+      const auto cancel = nlohmann::json{{"type", "host_approval_cancel"},
+          {"request_id", std::to_string(props->join_attempt_)}}.dump();
+      PeerSendSignalMessage(props->peer_, cancel.data(), cancel.size());
+    }
     MiniRtcCancelTrackedJoin(props->peer_, props->join_attempt_);
     props->polling_join_ = false;
   }
@@ -908,10 +936,12 @@ void GuiRuntime::HandleSessionCleanup() {
         reconnects.emplace_back(id, std::move(it->second));
       }
     }
+    if (const auto error = reconnect_errors_.find(id); error != reconnect_errors_.end())
+      error->second.mode.request_approval = false;
     it = pending_reconnects_.erase(it);
   }
   for (const auto& [id, request] : reconnects) {
-    ConnectTo(id, request.password.c_str(), request.remember_password, false,
+    ConnectTo(id, request.password.c_str(), request.remember_password, request.mode.request_approval,
               request.mode, request.gateway_host, request.gateway_port,
               request.gateway_self_hosted);
   }
@@ -1288,14 +1318,16 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     props->used_temporary_password_ = mode.temporary_password;
     if (props->used_temporary_password_) props->remember_password_ = false;
     std::string remote_id_with_pwd = remote_id + "@" +
-        (mode.temporary_password ? "invite:" + invitation : std::string(props->remote_password_));
+        (mode.request_approval ? "approval:" :
+         mode.temporary_password ? "invite:" + invitation : std::string(props->remote_password_));
     if (props->peer_) {
       static std::atomic<uint64_t> next_attempt{1};
       props->join_attempt_ = next_attempt.fetch_add(1, std::memory_order_relaxed);
       props->join_started_ = std::chrono::steady_clock::now();
       props->polling_join_ = true;
       props->rejoin_ = false;
-      MiniRtcStartTrackedJoin(props->peer_, remote_id_with_pwd.c_str(), props->join_attempt_, 30000);
+      MiniRtcStartTrackedJoin(props->peer_, remote_id_with_pwd.c_str(), props->join_attempt_,
+                              mode.request_approval ? 70000 : 30000);
       PollIdJoin(props);
     }
   }

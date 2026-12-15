@@ -138,6 +138,19 @@ void PeerEventHandler::OnReceiveDataBuffer(
 
   std::string source_id = std::string(src_id, src_id_size);
   const auto remote_id = handler->ConnectionKey(user_id, user_id_size);
+  const std::string_view frame(data, size);
+  if (frame.starts_with(chat::kMagic)) {
+    // Chat always stays on the native reliable control channel and must
+    // never enter input handling, clipboard sync, service forwarding or AI.
+    if (source_id != runtime->control_data_label_) return;
+    const auto source = runtime->SessionChatPeer(remote_id, !runtime->FindRemoteSession(remote_id));
+    if (source.get() != handler) return;
+    const auto text = frame.substr(chat::kMagic.size());
+    const auto status = source->ReadChat(remote_id, false);
+    if (status.available && chat::ValidText(text))
+      source->AppendChat(remote_id, text, false, status.generation);
+    return;
+  }
   if (source_id == runtime->control_data_label_ &&
       runtime->HandleDeviceTrustMessage(remote_id, handler, data, size)) return;
   const auto viewer = runtime->FindRemoteSession(remote_id);
@@ -572,9 +585,19 @@ void PeerEventHandler::OnReceiveDataBuffer(
   }
 
   if (remote_action.type == ControlType::host_infomation) {
-    const auto display_name = source_id == runtime->control_data_label_
-        ? ReadPeerDisplayName(preview_json.is_object() ? preview_json : GuiRuntime::ParseLargeHostInfo(data, size))
-        : std::string{};
+    std::string display_name;
+    if (source_id == runtime->control_data_label_) {
+      const auto metadata = preview_json.is_object() ? preview_json
+                                                     : GuiRuntime::ParseLargeHostInfo(data, size);
+      display_name = ReadPeerDisplayName(metadata);
+      const auto info = metadata.find("host_info");
+      if (info != metadata.end() && info->is_object()) {
+        const auto chat_version = info->find("session_chat_version");
+        const bool supported = chat_version != info->end() &&
+                               chat_version->is_number_integer() && *chat_version == 1;
+        handler->SetChatSupported(remote_id, supported);
+      }
+    }
     if (viewer && source_id == kControlStream)
       viewer->supports_voice_call_.store(remote_action.i.supports_voice_call);
     if (source_id == runtime->control_data_label_ || source_id == kWebControlStream) {

@@ -84,6 +84,14 @@ void GuiRuntime::InitializeLan() {
     return;
   }
   lan::SessionManager::Hooks hooks;
+  hooks.allow_approval = [this] {
+    if (stopping_ || lan_stopping_ || unattended_host_ || support_config_.enabled ||
+        support_config_.dedicated || config_center_->IsTrustedDevicesOnly()) return false;
+#if defined(__linux__) && !defined(__OHOS__)
+    if (HeadlessConsole::Instance().active()) return false;
+#endif
+    return CanPromptInteractiveApproval();
+  };
   hooks.diagnostic = [](const std::string& line) {
     LOG_INFO("LAN dial {}", line);
   };
@@ -260,12 +268,15 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
   try {
     auto props = std::make_shared<RemoteSession>(mode);
     props->used_temporary_password_ = mode.temporary_password;
-    props->remember_password_ = remember_password && !props->used_temporary_password_;
-    if (remember_password && lan::ValidPassword(password))
+    props->remember_password_ = remember_password && !props->used_temporary_password_ &&
+                                !mode.request_approval;
+    if (props->remember_password_ && lan::ValidPassword(password))
       std::memcpy(props->remote_password_, password.data(), password.size());
+    const bool use_saved_password = std::exchange(lan_saved_password_, false);
     auto session =
-        lan_->Connect(address, port, std::move(password), lan_expected_key_,
-                      std::exchange(lan_saved_password_, false), mode.temporary_password);
+        lan_->Connect(address, port, mode.request_approval ? std::string{} : std::move(password),
+                      lan_expected_key_, use_saved_password && !mode.request_approval,
+                      mode.temporary_password && !mode.request_approval, mode.request_approval);
     lan_connecting_ = session;
     props->history_store_ = thumbnail_;
     props->lan_record_id_ = Thumbnail::LanRecordId(session->target.address, session->target.port);
