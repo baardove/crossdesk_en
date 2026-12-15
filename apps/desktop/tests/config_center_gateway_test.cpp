@@ -1,6 +1,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -120,6 +121,54 @@ void TestLocalDisplayNameRoundTrip() {
   std::filesystem::remove_all(path.parent_path());
 }
 
+void TestAiLiveSettingsRoundTrip() {
+  const auto path = MakeTempConfigPath("ai_live");
+  {
+    crossdesk::ConfigCenter cfg(path.string());
+    const auto defaults = cfg.GetAiLlmConfig();
+    CHECK(defaults.live_model == "gemini-4-live");
+    CHECK(defaults.live_voice.empty());
+  }
+  {
+    std::ofstream config(path, std::ios::trunc);
+    CHECK(config.is_open());
+    config << "[Settings]\nai_live_model=\nai_live_voice=\n";
+    config.close();
+    CHECK(config.good());
+  }
+  {
+    crossdesk::ConfigCenter cfg(path.string());
+    auto ai = cfg.GetAiLlmConfig();
+    CHECK(ai.live_model == "gemini-4-live");
+    CHECK(ai.live_voice.empty());
+    ai.provider = "openai";
+    ai.model = "test-chat-model";
+    ai.live_model = "gemini-test-live";
+    ai.live_voice = "Kore";
+    CHECK(cfg.SetAiLlmConfig(ai) == 0);
+  }
+  {
+    crossdesk::ConfigCenter cfg(path.string());
+    auto ai = cfg.GetAiLlmConfig();
+    CHECK(ai.provider == "openai");
+    CHECK(ai.model == "test-chat-model");
+    CHECK(ai.live_model == "gemini-test-live");
+    CHECK(ai.live_voice == "Kore");
+    CHECK(ai.api_keys.empty());
+    ai.live_model.clear();
+    ai.live_voice.clear();
+    CHECK(cfg.SetAiLlmConfig(ai) == 0);
+  }
+  {
+    crossdesk::ConfigCenter cfg(path.string());
+    const auto ai = cfg.GetAiLlmConfig();
+    CHECK(ai.model == "test-chat-model");
+    CHECK(ai.live_model == "gemini-4-live");
+    CHECK(ai.live_voice.empty());
+  }
+  std::filesystem::remove_all(path.parent_path());
+}
+
 void TestSharedHostConfigRoundTrip() {
   const auto src_path = MakeTempConfigPath("shared_src");
   const auto dst_path = MakeTempConfigPath("shared_dst");
@@ -156,6 +205,7 @@ int main() {
   TestDisabledSavedGatewaysDoNotFallBackToDisabledOfficial();
   TestLocalDisplayNameRoundTrip();
   TestSharedHostConfigRoundTrip();
+  TestAiLiveSettingsRoundTrip();
   std::cout << "All config_center_gateway_test checks passed.\n";
   return 0;
 }

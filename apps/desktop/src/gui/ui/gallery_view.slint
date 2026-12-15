@@ -155,10 +155,12 @@ export component GalleryView inherits Rectangle {
     in property <bool> input-suspended: false;
     in property <bool> simplified: false;
     in property <bool> show-workspace-tabs: false;
+    in property <length> workspace-tabs-width;
+    private property <length> workspace-toolbar-inset: root.workspace-tabs-width + 8px;
     out property <bool> modal-open: root.adding || root.importing || root.confirming
         || (root.method-picker-device-id != "" && root.method-picker-items.length > 1);
     private property <bool> share-workspace-toolbar: root.show-workspace-tabs
-        && root.width >= 800px && root.focused.id == "";
+        && root.width >= 640px + root.workspace-toolbar-inset && root.focused.id == "";
     in property <bool> fullscreen: false;
     in-out property <int> view-mode: 0; // 0 = Tiles, 1 = Cards, 2 = List
     callback toggle-simplified;
@@ -419,7 +421,7 @@ export component GalleryView inherits Rectangle {
         width: parent.width - 58px - root.view-controls-space; height: 24px;
         visible: root.focused.id == "" && !root.simplified;
         HorizontalLayout {
-            x: root.share-workspace-toolbar ? 160px : 0px; y: 0px;
+            x: root.share-workspace-toolbar ? root.workspace-toolbar-inset : 0px; y: 0px;
             width: parent.width - self.x - selection-toggle.width - 6px; height: parent.height;
             visible: !root.batch; spacing: 6px;
             group-filter := GroupFilter { width: 162px; height: 24px; system-count: 4; model: root.groups; current-index <=> root.group-index;
@@ -494,7 +496,7 @@ export component GalleryView inherits Rectangle {
             }
         }
         selection-actions := HorizontalLayout {
-            x: root.share-workspace-toolbar ? 160px : 0px; y: 0px;
+            x: root.share-workspace-toolbar ? root.workspace-toolbar-inset : 0px; y: 0px;
             width: parent.width - self.x - selection-toggle.width - 6px; height: parent.height;
             visible: root.batch; spacing: 6px;
             Rectangle {

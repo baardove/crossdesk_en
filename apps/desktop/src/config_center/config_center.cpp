@@ -494,6 +494,9 @@ int ConfigCenter::Load(LoadMode mode) {
   }
   ai_llm_config_.model = ini_->GetValue(section_, "ai_llm_model", "gpt-5.4");
   if (ai_llm_config_.model.empty()) ai_llm_config_.model = "gpt-5.4";
+  ai_llm_config_.live_model = ini_->GetValue(section_, "ai_live_model", AiLlmConfig::kDefaultLiveModel);
+  if (ai_llm_config_.live_model.empty()) ai_llm_config_.live_model = AiLlmConfig::kDefaultLiveModel;
+  ai_llm_config_.live_voice = ini_->GetValue(section_, "ai_live_voice", "");
   ai_llm_config_.base_url = ini_->GetValue(section_, "ai_llm_base_url", "");
   ai_llm_config_.allow_control =
       ini_->GetBoolValue(section_, "ai_llm_allow_control", true);
@@ -761,6 +764,8 @@ int ConfigCenter::Save() {
   ini_->SetLongValue(section_, "ssh_default_port", ssh_default_port_);
   ini_->SetValue(section_, "ai_llm_provider", ai_llm_config_.provider.c_str());
   ini_->SetValue(section_, "ai_llm_model", ai_llm_config_.model.c_str());
+  ini_->SetValue(section_, "ai_live_model", ai_llm_config_.live_model.c_str());
+  ini_->SetValue(section_, "ai_live_voice", ai_llm_config_.live_voice.c_str());
   ini_->SetValue(section_, "ai_llm_base_url", ai_llm_config_.base_url.c_str());
   ini_->SetBoolValue(section_, "ai_llm_allow_control",
                      ai_llm_config_.allow_control);
@@ -1905,9 +1910,12 @@ int ConfigCenter::SetAiLlmConfig(const AiLlmConfig& config) {
     else if (cleaned.provider == "grok") cleaned.model = "grok-4";
     else cleaned.model = "gpt-5.4";
   }
+  if (cleaned.live_model.empty()) cleaned.live_model = AiLlmConfig::kDefaultLiveModel;
   cleaned.max_tool_steps = std::clamp(cleaned.max_tool_steps, 1, 100);
   if (StoreValues({{"ai_llm_provider", cleaned.provider},
                    {"ai_llm_model", cleaned.model},
+                   {"ai_live_model", cleaned.live_model},
+                   {"ai_live_voice", cleaned.live_voice},
                    {"ai_llm_base_url", cleaned.base_url},
                    {"ai_llm_allow_control",
                     cleaned.allow_control ? "true" : "false"},

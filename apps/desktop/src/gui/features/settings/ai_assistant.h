@@ -49,13 +49,14 @@ struct AiModelFetchResult {
   bool ok = false;
   std::vector<std::string> models;
   std::string error;
+  std::vector<std::string> live_models;
 };
 
 // Returns supported providers and fallback curated models (OpenAI, Claude, Gemini, Grok).
 std::vector<AiProviderInfo> GetAiProviders();
 
-// Dynamically fetches available chat/multimodal models from the provider's API
-// using |api_key| and optional custom |base_url|. Safe to call on a worker thread.
+// Fetches available chat models and, from the official Gemini API, Live models.
+// Uses |api_key| and optional custom |base_url|. Safe to call on a worker thread.
 AiModelFetchResult FetchAiProviderModels(const std::string& provider_id,
                                          const std::string& api_key,
                                          const std::string& base_url);

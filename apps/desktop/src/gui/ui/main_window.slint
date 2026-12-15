@@ -83,9 +83,12 @@ enum SponsorPlatform { afdian, kofi, github }
 
 component GalleryWorkspaceTab inherits WorkbenchButton {
     in property <bool> selected;
+    in property <string> title;
+    in property <int> total;
+    in property <length> minimum-tab-width;
+    private property <string> count-label: root.total < 0 ? "–" : "" + root.total;
+    width: max(root.minimum-tab-width, tab-content.preferred-width + 12px);
     height: 24px;
-    text-size: 12px;
-    text-color: root.selected ? white : WorkbenchStyle.text;
     normal-background: root.selected ? ButtonStyle.selected : UiTheme.surface;
     hover-background: root.selected ? ButtonStyle.selected-hover : ButtonStyle.hover;
     pressed-background: root.selected ? ButtonStyle.selected-pressed : ButtonStyle.pressed;
@@ -95,6 +98,35 @@ component GalleryWorkspaceTab inherits WorkbenchButton {
         ? (root.selected ? white : UiSurface.focus) : root.normal-outline-color;
     accessible-role: radio-button;
     accessible-checked: root.selected;
+    accessible-label: root.title + (root.total < 0 ? ", count unavailable" : ", " + root.count-label);
+
+    tab-content := HorizontalLayout {
+        x: (parent.width - self.width) / 2;
+        width: self.preferred-width;
+        spacing: 5px;
+        Text {
+            width: self.preferred-width;
+            text: root.title;
+            font-size: 12px; font-weight: 500;
+            color: root.selected ? white : WorkbenchStyle.text;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: max(22px, count-text.preferred-width + 8px); height: 16px;
+            border-radius: 8px;
+            background: root.selected ? #18398f : UiTheme.neutral-fill(#eaf0f8);
+            count-text := Text {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                text: root.count-label;
+                color: root.selected ? white : WorkbenchStyle.text;
+                font-size: 10px; font-weight: 600;
+                vertical-alignment: center; horizontal-alignment: center;
+                accessible-role: none;
+            }
+        }
+    }
 }
 
 component UpdateBadge inherits WorkbenchButton {
@@ -608,6 +640,7 @@ export component MainWindow inherits Window {
     in property <[SupportQueueItem]> support-queue;
     in property <bool> support-queue-configured: false;
     in property <bool> support-queue-loading: false;
+    in property <int> support-queue-total-count: -1;
     in-out property <int> support-queue-filter: 0;
     in property <string> support-queue-error: "";
     in-out property <bool> support-queue-open: false;
@@ -657,6 +690,7 @@ export component MainWindow inherits Window {
     out property <bool> gallery-resizing: gallery.resizing || gallery.focus-resizing;
     in property <int> gallery-page: 0;
     in property <int> gallery-pages: 1;
+    in property <int> gallery-total-count: 0;
     in property <int> gallery-count: 0;
     in property <int> gallery-connected: 0;
     in property <int> gallery-selected: 0;
@@ -3352,6 +3386,7 @@ export component MainWindow inherits Window {
             height: parent.height - self.y;
             visible: root.gallery-mode && !root.gallery-queue-visible;
             show-workspace-tabs: root.gallery-tabs-visible;
+            workspace-tabs-width: gallery-tabs.width;
             simplified: root.gallery-simplified;
             fullscreen: root.gallery-fullscreen;
             toggle-simplified => { root.gallery-simplified = !root.gallery-simplified; }
@@ -3399,8 +3434,10 @@ export component MainWindow inherits Window {
                 root.delete-remote-id = id; root.delete-from-gallery = true; root.delete-open = true;
             }
         }
-        FocusScope {
-            x: 29px; y: 12px; width: 152px; height: 24px;
+        gallery-tabs := FocusScope {
+            x: 29px; y: 12px;
+            width: deskhub-tab.width + 6px + gallery-queue-tab.width;
+            height: 24px;
             visible: root.gallery-tabs-visible;
             key-pressed(event) => {
                 if root.gallery-queue-visible && event.text == Key.Escape {
@@ -3412,8 +3449,9 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 spacing: 6px;
                 deskhub-tab := GalleryWorkspaceTab {
-                    text: GalleryStrings.texts[54];
-                    width: 80px;
+                    title: GalleryStrings.texts[54];
+                    minimum-tab-width: 92px;
+                    total: root.gallery-total-count;
                     selected: !root.gallery-queue-visible;
                     enabled: !gallery.modal-open;
                     clicked => {
@@ -3421,8 +3459,9 @@ export component MainWindow inherits Window {
                     }
                 }
                 gallery-queue-tab := GalleryWorkspaceTab {
-                    text: "Queue";
-                    width: 66px;
+                    title: "Queue";
+                    minimum-tab-width: 78px;
+                    total: root.support-queue-total-count;
                     selected: root.gallery-queue-visible;
                     enabled: !gallery.modal-open;
                     clicked => {

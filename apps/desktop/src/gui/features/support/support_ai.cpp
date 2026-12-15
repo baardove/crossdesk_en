@@ -74,9 +74,10 @@ class SupportAi::GeminiSocket {
     std::string pcm;
   };
 
-  explicit GeminiSocket(std::string key)
-      : worker_([this, key = std::move(key)]() mutable {
-          try { Run(key); } catch (...) { /* UI receives a credential-free error. */ }
+  GeminiSocket(std::string key, std::string model, std::string voice)
+      : worker_([this, key = std::move(key), model = std::move(model),
+                 voice = std::move(voice)]() mutable {
+          try { Run(key, model, voice); } catch (...) { /* UI receives a credential-free error. */ }
           OPENSSL_cleanse(key.data(), key.size());
           finished_ = true;
         }) {}
@@ -150,7 +151,7 @@ class SupportAi::GeminiSocket {
     return tls;
   }
 
-  void Run(const std::string& key) {
+  void Run(const std::string& key, const std::string& model, const std::string& voice) {
     if (stop_) return;
     using websocketpp::frame::opcode::text;
     auto tls = TlsContext();
@@ -188,7 +189,7 @@ class SupportAi::GeminiSocket {
     connection->set_open_handler([&](Handle) {
       opened = true;
       if (stop_) close();
-      else send(gemini_live::Setup());
+      else send(gemini_live::Setup(model, voice));
     });
     connection->set_message_handler([&](Handle, const Client::message_ptr& message) {
       if (closing || stop_) return;
@@ -312,17 +313,24 @@ void SupportAi::Configure(const SupportConfig& config) {
   TickStatus();
 }
 
-void SupportAi::ConfigureGeminiLive(std::string key) {
+void SupportAi::ConfigureGeminiLive(std::string key, std::string model, std::string voice) {
   if (!gemini_live::ValidKey(key)) key.clear();
-  if (gemini_key_ == key) return;
-  if (gemini_socket_) StopLive();
-  OPENSSL_cleanse(gemini_key_.data(), gemini_key_.size());
-  gemini_key_ = std::move(key);
-  state_.error.clear();
+  model = gemini_live::NormalizeModel(model);
+  const bool key_changed = gemini_key_ != key;
+  if (!key_changed && gemini_model_ == model && gemini_voice_ == voice) return;
+  if (key_changed) {
+    if (gemini_socket_) StopLive();
+    OPENSSL_cleanse(gemini_key_.data(), gemini_key_.size());
+    gemini_key_ = std::move(key);
+  }
+  gemini_model_ = std::move(model);
+  gemini_voice_ = std::move(voice);
+  if (!state_.live) state_.error.clear();
 }
 
 bool SupportAi::LiveAvailable() const {
-  return endpoint_.origin.empty() ? !gemini_key_.empty() : Available();
+  if (!endpoint_.origin.empty()) return Available();
+  return !gemini_key_.empty() && !gemini_model_.empty() && gemini_live::ValidVoice(gemini_voice_);
 }
 
 void SupportAi::TickStatus() {
@@ -376,7 +384,7 @@ bool SupportAi::StartLive() {
   state_.muted = false;
   if (endpoint_.origin.empty()) {
     try {
-      gemini_socket_ = std::make_unique<GeminiSocket>(gemini_key_);
+      gemini_socket_ = std::make_unique<GeminiSocket>(gemini_key_, gemini_model_, gemini_voice_);
     } catch (...) {
       state_.error = "Could not start Gemini Live.";
       StopLive();

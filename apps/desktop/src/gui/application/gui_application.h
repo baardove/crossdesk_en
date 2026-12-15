@@ -173,6 +173,8 @@ private:
   void PrepareStreamToolsSettings(StreamView& view, int tab);
   void ApplyAiModelList(StreamView& view, std::vector<std::string> models,
                         const std::string& preferred_model);
+  void ApplyAiLiveModelList(StreamView& view,
+                            std::optional<std::string_view> configured_model = std::nullopt);
   void FetchStreamAiModels(StreamView& view, bool force_refresh);
   void SaveStreamToolsSettings(StreamView& view);
   void OpenStreamSshTerminal(StreamView& view);
@@ -244,6 +246,7 @@ private:
   void PositionHostHelpSidebar(bool animate);
   void SelectHostChatPeer(int index);
   bool SendHostAiMessage(std::string text);
+  void ConfigureLocalGeminiLive(const ConfigCenter::AiLlmConfig& config);
   void StartLocalAiLive(std::string owner);
   void StopLocalAiLive(std::string_view owner);
   void ToggleLocalAiMute(std::string_view owner);
@@ -404,7 +407,7 @@ private:
   std::vector<SupportQueueEntry> support_queue_entries_;
   std::future<SupportQueuePollResult> support_queue_poll_;
   std::pair<std::string, std::string> support_queue_config_;
-  bool support_queue_open_ = false;
+  bool support_queue_polling_visible_ = false;
   int support_queue_filter_ = 0;
   bool support_queue_poll_obsolete_ = false;
   std::chrono::steady_clock::time_point last_support_queue_poll_{};

@@ -524,24 +524,46 @@ bool VerifyGalleryQueue(RenderTestPlatform& platform) {
   const auto gallery = gallery_region();
   if (!Check(!wall->get_support_queue_open() && refreshes == 0,
              "The large window must start on DeskHub")) return false;
-  screen.Click(148, 24);
+  // Sample the full tab so the check is independent of font metrics within the badge.
+  const auto queue_tab_pixels = [&] { return screen.Region(127, 12, 78, 24); };
+  const auto unknown_queue = queue_tab_pixels();
+  wall->set_support_queue_total_count(0);
+  screen.Settle();
+  const auto empty_queue = queue_tab_pixels();
+  wall->set_support_queue_total_count(42);
+  screen.Settle();
+  if (!Check(unknown_queue != empty_queue && empty_queue != queue_tab_pixels() &&
+                 !wall->get_support_queue_open() && refreshes == 0,
+             "The Queue badge must distinguish unknown, zero, and a known count while DeskHub is selected"))
+    return false;
+
+  screen.Click(166, 24);
   if (!Check(wall->get_support_queue_open() && refreshes == 1 && gallery_region() != gallery,
              "The Queue tab must show and refresh the support queue")) return false;
+  const auto empty_deskhub = screen.Region(29, 12, 92, 24);
+  wall->set_gallery_total_count(17);
+  screen.Settle();
+  if (!Check(screen.Region(29, 12, 92, 24) != empty_deskhub && wall->get_support_queue_open(),
+             "The DeskHub badge must update while Queue is selected")) return false;
+
   screen.Click(813, 80);
   if (!Check(refreshes == 2, "The Queue Refresh button must request a refresh")) return false;
   screen.Click(698, 80);
   screen.Click(698, 138);
   if (!Check(wall->get_support_queue_filter() == 1,
              "Selecting General must update the Queue filter")) return false;
-  screen.Click(69, 24);
+  screen.Click(75, 24);
   if (!Check(!wall->get_support_queue_open() && closes == 0 && gallery_region() == gallery,
              "The DeskHub tab must restore the gallery in the same window")) return false;
 
-  screen.Click(148, 24);
+  screen.Click(166, 24);
   screen.Key(slint::platform::key_codes::Escape);
   if (!Check(!wall->get_support_queue_open() && closes == 0 && gallery_region() == gallery,
              "Escape from Queue must restore DeskHub in the same window")) return false;
-  screen.Click(148, 24);
+  screen.Key("\t");
+  screen.Key(" ");
+  if (!Check(wall->get_support_queue_open() && refreshes == 4,
+             "Tab and Space must activate Queue after returning to DeskHub with Escape")) return false;
   screen.Click(802, 148);
   return Check(connected_device == request.device_id,
                "Connect must pass the selected support request's device ID");

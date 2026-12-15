@@ -1177,6 +1177,12 @@ export component StreamWindow inherits Window {
     in property <bool> ai-models-loading: false;
     in property <string> ai-models-status: "";
     in-out property <string> ai-custom-model: "";
+    in property <[string]> ai-live-model-options;
+    in-out property <int> ai-live-model-index: 0;
+    in-out property <string> ai-live-model: "";
+    in property <[string]> ai-live-voice-options;
+    in-out property <int> ai-live-voice-index: 0;
+    in-out property <string> ai-live-voice-name: "";
     in-out property <string> ai-api-key: "";
     in-out property <string> ai-base-url: "";
     in-out property <bool> ai-allow-control: true;
@@ -3660,7 +3666,6 @@ export component StreamWindow inherits Window {
                 y: 38px; width: parent.width; height: parent.height - self.y;
                 show-close: false;
                 show-live: true;
-                live-available: root.ai-live-available;
                 live: root.ai-live;
                 muted: root.ai-muted;
                 live-error: root.ai-live-error;
@@ -3721,6 +3726,12 @@ export component StreamWindow inherits Window {
                 ai-models-loading: root.ai-models-loading;
                 ai-models-status: root.ai-models-status;
                 ai-custom-model <=> root.ai-custom-model;
+                ai-live-model-options: root.ai-live-model-options;
+                ai-live-model-index <=> root.ai-live-model-index;
+                ai-live-model <=> root.ai-live-model;
+                ai-live-voice-options: root.ai-live-voice-options;
+                ai-live-voice-index <=> root.ai-live-voice-index;
+                ai-live-voice-name <=> root.ai-live-voice-name;
                 ai-api-key <=> root.ai-api-key;
                 ai-base-url <=> root.ai-base-url;
                 ai-allow-control <=> root.ai-allow-control;

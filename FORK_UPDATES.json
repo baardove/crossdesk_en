@@ -3,6 +3,27 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.12-bom-0.21",
+      "version": "1.7.12-BOM-branch-0.21",
+      "title": "1.7.12-BOM-branch-0.21: Gemini Live model picker and launch",
+      "date": "2026-12-15",
+      "body": "Choose a Gemini Live model from the model picker in Tools & AI Settings, or select Other… to enter its ID. The Live button uses your current Gemini settings and shows a message in the AI panel if a setting needs attention.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.20",
+      "version": "1.7.12-BOM-branch-0.20",
+      "title": "1.7.12-BOM-branch-0.20: Gemini Live model and voice settings",
+      "date": "2026-12-15",
+      "body": "Tools & AI Settings lets you choose a Gemini Live model and voice independently of your chat provider and model. Use the provider's default voice, select a preset, or enter a voice name. Changes apply to the next Live conversation.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
+      "id": "fork-1.7.12-bom-0.19",
+      "version": "1.7.12-BOM-branch-0.19",
+      "title": "1.7.12-BOM-branch-0.19: DeskHub and Queue counts",
+      "date": "2026-12-15",
+      "body": "The large DeskHub window shows the total number of distinct devices on the DeskHub tab and the total number of waiting requests on the Queue tab, regardless of the selected group or filter.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.12-bom-0.18",
       "version": "1.7.12-BOM-branch-0.18",
       "title": "1.7.12-BOM-branch-0.18: Outgoing device views and Windows Support",

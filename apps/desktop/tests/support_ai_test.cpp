@@ -55,7 +55,36 @@ int main() {
   const auto setup = live::Setup();
   Require(setup["setup"]["model"] == "models/gemini-4-live" &&
               setup["setup"]["generationConfig"]["responseModalities"] == json::array({"AUDIO"}),
-          "Gemini Live uses the separate voice model and audio response mode");
+          "Gemini Live defaults to the voice model and audio response mode");
+  Require(!setup["setup"]["generationConfig"].contains("speechConfig"),
+          "The default Gemini Live voice omits speech configuration");
+  const auto kore_setup = live::Setup("models/gemini-4-live", "Kore");
+  Require(kore_setup["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]
+                    ["prebuiltVoiceConfig"]["voiceName"] == "Kore",
+          "Gemini Live sends the selected prebuilt voice in speech configuration");
+  for (const auto voice : live::kVoices) {
+    Require(!voice.empty() && live::ValidVoice(voice),
+            "Every Gemini Live preset is a valid nonempty voice name");
+  }
+  Require(live::ValidVoice("Live_voice-2.1") && !live::ValidVoice(std::string(129, 'x')),
+          "Gemini Live accepts bounded bare voice names");
+  for (std::string_view invalid : {"https://example.test/Kore", "voices/Kore", "Kore live",
+                                   "Kore\n", "voice?name=Kore", ".."}) {
+    Require(!live::ValidVoice(invalid) && live::Setup(live::kDefaultModel, invalid).is_null(),
+            "Gemini Live refuses invalid voice names before setup");
+  }
+  Require(live::NormalizeModel(" \t\r\n") == "gemini-4-live" &&
+              live::NormalizeModel(" Gemini_live-2.1 ") == "Gemini_live-2.1" &&
+              live::Setup(" models/Gemini_live-2.1\n")["setup"]["model"] == "models/Gemini_live-2.1",
+          "Gemini Live normalizes default and custom model IDs");
+  for (std::string_view invalid : {"https://example.test/models/live", "models/models/live",
+                                   "models/", "../live", "model?alt=live", "model name", "."}) {
+    Require(live::NormalizeModel(invalid).empty() && live::Setup(invalid).is_null(),
+            "Gemini Live rejects invalid model IDs before setup");
+  }
+  Require(live::NormalizeModel(std::string(128, 'x')).size() == 128 &&
+              live::NormalizeModel(std::string(129, 'x')).empty(),
+          "Gemini Live bounds the model ID length");
   const auto audio = live::Audio("AQI=");
   Require(audio["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000" &&
               audio["realtimeInput"]["audio"]["data"] == "AQI=" &&
@@ -77,10 +106,25 @@ int main() {
     crossdesk::SupportAi local;
     local.ConfigureGeminiLive("invalid&key");
     Require(!local.LiveAvailable(), "Invalid Gemini credential must not be used");
+    local.ConfigureGeminiLive("synthetic.key-for-test");
+    Require(local.LiveAvailable() && !local.Live(),
+            "A dotted Gemini key enables direct Live without starting it");
     local.ConfigureGeminiLive("fake-test-key");
     Require(local.LiveAvailable() && !local.Available() && !local.Live() &&
                 !local.Send("No request should be sent"),
             "The Gemini Live key enables voice only after explicit start");
+    local.ConfigureGeminiLive("fake-test-key", "models/invalid/model");
+    Require(!local.LiveAvailable() && !local.StartLive(),
+            "An invalid configured model disables direct Gemini Live");
+    local.ConfigureGeminiLive("fake-test-key", " models/custom-live-2.1 ");
+    Require(local.LiveAvailable() && !local.Live(),
+            "A custom model keeps Gemini Live available without starting it");
+    local.ConfigureGeminiLive("fake-test-key", "gemini-4-live", "voices/Kore");
+    Require(!local.LiveAvailable() && !local.StartLive(),
+            "An invalid configured voice disables direct Gemini Live");
+    local.ConfigureGeminiLive("fake-test-key", "gemini-4-live", "Kore");
+    Require(local.LiveAvailable() && !local.Live(),
+            "A selected voice keeps Gemini Live available without starting it");
     local.ConfigureGeminiLive("");
     Require(!local.LiveAvailable(), "Removing the key disables Gemini Live");
   }

@@ -103,8 +103,11 @@ class ConfigCenter {
   };
 
   struct AiLlmConfig {
+    static constexpr char kDefaultLiveModel[] = "gemini-4-live";
     std::string provider = "openai";  // openai, claude, gemini, grok
     std::string model = "gpt-5.4";
+    std::string live_model = kDefaultLiveModel;
+    std::string live_voice;  // Empty uses the provider default.
     std::string base_url;
     bool allow_control = true;
     bool show_tool_windows = true;

@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "features/support/gemini_live_protocol.h"
 #include "nv12_scaler.h"
 #include "rd_log.h"
 #include "thumbnail/stb_image_write.h"
@@ -333,6 +334,13 @@ bool IsLikelyGeminiChatModel(const std::string& id) {
     if (lower.find(excluded) != std::string::npos) return false;
   }
   return true;
+}
+
+bool IsLikelyGeminiLiveModel(const std::string& id) {
+  const std::string lower = ToLowerAscii(id);
+  return lower.starts_with("gemini-") &&
+         (lower.ends_with("-live") || lower.find("-live-") != std::string::npos ||
+          lower.ends_with("-native-audio") || lower.find("-native-audio-") != std::string::npos);
 }
 
 std::pair<int, int> ExtractGeminiVersion(const std::string& id) {
@@ -948,7 +956,7 @@ AiModelFetchResult FetchAiProviderModels(const std::string& provider_id,
   AiModelFetchResult result;
   const bool has_custom_url = !base_url.empty();
   if (api_key.empty() && !has_custom_url) {
-    result.error = "Enter an API key to fetch live models.";
+    result.error = "Enter an API key to fetch chat models.";
     return result;
   }
 
@@ -988,36 +996,45 @@ AiModelFetchResult FetchAiProviderModels(const std::string& provider_id,
       result.error = "Unexpected Gemini models response.";
       return result;
     }
-    std::vector<std::string> ids;
+    std::string origin, path;
+    SplitOriginAndBasePath(url, &origin, &path);
+    origin = ToLowerAscii(std::move(origin));
+    const std::string official_origin = std::string("https://") + gemini_live::kHost;
+    const bool official_gemini = origin == official_origin || origin == official_origin + ":443";
+    std::unordered_set<std::string> seen_live;
     for (const auto& entry : res.body["models"]) {
       if (!entry.is_object()) continue;
-      std::string name = entry.value("name", "");
-      if (name.rfind("models/", 0) == 0) name.erase(0, 7);
-      if (name.empty() || !seen.insert(name).second) continue;
+      const auto resource = entry.find("name");
+      if (resource == entry.end() || !resource->is_string()) continue;
+      const auto& model_name = resource->get_ref<const std::string&>();
+      std::string name = model_name.starts_with("models/") ? model_name.substr(7) : model_name;
+      if (name.empty()) continue;
 
-      bool supports_generate = false;
-      if (entry.contains("supportedGenerationMethods") &&
-          entry["supportedGenerationMethods"].is_array()) {
-        for (const auto& m : entry["supportedGenerationMethods"]) {
-          if (m.is_string() && m.get<std::string>() == "generateContent") {
-            supports_generate = true;
-            break;
-          }
+      const auto methods = entry.find("supportedGenerationMethods");
+      const bool methods_missing = methods == entry.end();
+      const bool live_by_name = official_gemini && methods_missing && IsLikelyGeminiLiveModel(name);
+      bool supports_generate = (methods_missing || !methods->is_array()) && !live_by_name;
+      bool supports_live = live_by_name;
+      if (!methods_missing && methods->is_array()) {
+        for (const auto& method : *methods) {
+          if (method == "generateContent") supports_generate = true;
+          if (method == "bidiGenerateContent") supports_live = true;
         }
-      } else {
-        supports_generate = true;
       }
-      if (!supports_generate) continue;
-      if (!has_custom_url && !IsLikelyGeminiChatModel(name)) continue;
-      ids.push_back(std::move(name));
+      if (official_gemini && supports_live && gemini_live::NormalizeModel(model_name) == name &&
+          seen_live.insert(name).second)
+        result.live_models.push_back(name);
+      if (supports_generate && (has_custom_url || IsLikelyGeminiChatModel(name)) &&
+          seen.insert(name).second)
+        result.models.push_back(std::move(name));
     }
-    std::sort(ids.begin(), ids.end(), [](const std::string& a, const std::string& b) {
+    std::sort(result.models.begin(), result.models.end(), [](const std::string& a, const std::string& b) {
       const auto va = ExtractGeminiVersion(a);
       const auto vb = ExtractGeminiVersion(b);
       if (va != vb) return va > vb;
       return a < b;
     });
-    result.models = std::move(ids);
+    std::sort(result.live_models.begin(), result.live_models.end());
   } else if (provider_id == "claude") {
     if (!res.body.is_object() || !res.body.contains("data") ||
         !res.body["data"].is_array()) {
@@ -1064,7 +1081,7 @@ AiModelFetchResult FetchAiProviderModels(const std::string& provider_id,
     for (auto& item : items) result.models.push_back(std::move(item.id));
   }
 
-  if (result.models.empty()) {
+  if (result.models.empty() && result.live_models.empty()) {
     result.error = "No compatible chat models returned by API.";
     return result;
   }

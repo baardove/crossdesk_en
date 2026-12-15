@@ -65,6 +65,7 @@
 #include "relative_mouse_motion.h"
 #include "features/input/stream_keyboard_focus.h"
 #include "features/settings/ai_assistant.h"
+#include "features/support/gemini_live_protocol.h"
 #include "features/settings/host_tools.h"
 #include "features/settings/ssh_terminal_session.h"
 #include "features/support/support_credentials.h"
@@ -556,6 +557,11 @@ void UpdateAiChatRows(slint::VectorModel<ui::AiChatItem>& model,
     if (model.row_data(i) != rows[i]) model.set_row_data(i, rows[i]);
   }
   for (size_t i = existing; i < rows.size(); ++i) model.push_back(std::move(rows[i]));
+}
+
+std::string_view GeminiApiKey(const ConfigCenter::AiLlmConfig& config) {
+  const auto gemini = config.api_keys.find("gemini");
+  return gemini == config.api_keys.end() ? std::string_view{} : std::string_view(gemini->second);
 }
 
 slint::SharedString LocalDateTime(int64_t seconds) {
@@ -1534,6 +1540,7 @@ struct GuiApplication::StreamView {
   std::vector<ExternalAppOption> detected_browsers;
   std::vector<std::string> ai_available_models;
   uint64_t ai_model_fetch_gen = 0;
+  std::vector<std::string> ai_available_live_models;
   std::vector<AiChatMessage> ai_history;
   ConfigCenter::AiLlmConfig ai_draft_config;
   std::shared_ptr<std::atomic<bool>> ai_cancel =
@@ -1816,6 +1823,7 @@ struct GuiApplication::SlintUi {
   std::shared_ptr<std::atomic<bool>> alive =
       std::make_shared<std::atomic<bool>>(true);
   std::unordered_map<std::string, std::vector<std::string>> ai_cached_models;
+  std::vector<std::string> ai_cached_live_models;
   struct GroupEditor {
     std::string id;
     std::shared_ptr<slint::VectorModel<ui::DeviceGroupOption>> options =
@@ -8284,6 +8292,19 @@ void GuiApplication::PrepareStreamToolsSettings(StreamView& view, int tab) {
       UiText(key_it != view.ai_draft_config.api_keys.end() ? key_it->second
                                                            : ""));
   sw->set_ai_base_url(UiText(view.ai_draft_config.base_url));
+  ApplyAiLiveModelList(view, view.ai_draft_config.live_model);
+  std::vector<slint::SharedString> voices{"Default"};
+  for (const auto voice : gemini_live::kVoices) voices.push_back(UiText(voice));
+  voices.emplace_back("Other…");
+  sw->set_ai_live_voice_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(std::move(voices)));
+  const auto& live_voice = view.ai_draft_config.live_voice;
+  const auto preset = std::find(gemini_live::kVoices.begin(), gemini_live::kVoices.end(), live_voice);
+  const bool custom_voice = !live_voice.empty() && preset == gemini_live::kVoices.end();
+  const int voice_index = live_voice.empty() ? 0 :
+      static_cast<int>(std::distance(gemini_live::kVoices.begin(), preset)) + 1;
+  sw->set_ai_live_voice_index(voice_index);
+  sw->set_ai_live_voice_name(custom_voice ? UiText(live_voice) : slint::SharedString{});
   sw->set_ai_allow_control(view.ai_draft_config.allow_control);
   sw->set_ai_show_tool_windows(view.ai_draft_config.show_tool_windows);
   sw->set_ai_max_tool_steps(
@@ -8322,6 +8343,53 @@ void GuiApplication::ApplyAiModelList(StreamView& view,
   }
 }
 
+void GuiApplication::ApplyAiLiveModelList(
+    StreamView& view, std::optional<std::string_view> configured_model) {
+  if (!ui_ || !view.tools_settings_window) return;
+  auto& sw = *view.tools_settings_window;
+  std::vector<std::string> models{
+      ConfigCenter::AiLlmConfig::kDefaultLiveModel,
+      "gemini-3.8-live",
+      "gemini-3.8-live-extended-thinking"};
+  for (const auto& id : ui_->ai_cached_live_models) {
+    if (std::find(models.begin(), models.end(), id) == models.end())
+      models.push_back(id);
+  }
+  if (!configured_model && models == view.ai_available_live_models) return;
+
+  std::string selected = ConfigCenter::AiLlmConfig::kDefaultLiveModel;
+  std::string custom;
+  bool keep_custom = false;
+  if (configured_model) {
+    selected = gemini_live::NormalizeModel(*configured_model);
+    if (selected.empty()) selected = std::string(*configured_model);
+  } else {
+    const auto previous_index = sw->get_ai_live_model_index();
+    const auto previous_size = static_cast<int>(view.ai_available_live_models.size());
+    custom = std::string(sw->get_ai_live_model());
+    keep_custom = previous_index == previous_size && previous_size > 0;
+    if (previous_index >= 0 && previous_index < previous_size)
+      selected = view.ai_available_live_models[previous_index];
+  }
+  const auto found = std::find(models.begin(), models.end(), selected);
+  if (!keep_custom && found == models.end()) custom = selected;
+  const int model_index = keep_custom ? static_cast<int>(models.size()) :
+      static_cast<int>(std::distance(models.begin(), found));
+
+  std::vector<slint::SharedString> labels;
+  labels.reserve(models.size() + 1);
+  for (const auto& id : models) labels.push_back(UiText(id));
+  labels.emplace_back("Other…");
+  auto options = std::make_shared<slint::VectorModel<slint::SharedString>>(std::move(labels));
+  view.ai_available_live_models = std::move(models);
+  sw->set_ai_live_model_options(options);
+  sw->set_ai_live_model_index(model_index);
+  sw->set_ai_live_model(UiText(custom));
+  view.window->set_ai_live_model_options(options);
+  view.window->set_ai_live_model_index(model_index);
+  view.window->set_ai_live_model(UiText(custom));
+}
+
 void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
   if (!ui_ || !view.tools_settings_window) return;
   auto& sw = *view.tools_settings_window;
@@ -8333,6 +8401,8 @@ void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
   const std::string base_url(sw->get_ai_base_url());
   const std::string current_model(sw->get_ai_custom_model());
   const std::string cache_key = provider_id + "|" + base_url;
+  const uint64_t gen = ++view.ai_model_fetch_gen;
+  ApplyAiLiveModelList(view);
 
   if (!force_refresh) {
     const auto cached = ui_->ai_cached_models.find(cache_key);
@@ -8341,7 +8411,7 @@ void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
       sw->set_ai_models_loading(false);
       sw->set_ai_models_status(
           UiText("Loaded " + std::to_string(cached->second.size()) +
-                 " live models (cached). Click Refresh to update."));
+                 " chat models (cached). Click Refresh to update."));
       return;
     }
   }
@@ -8349,15 +8419,14 @@ void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
   if (api_key.empty() && base_url.empty()) {
     sw->set_ai_models_loading(false);
     sw->set_ai_models_status(
-        "Enter an API key and click Refresh to fetch live models (showing fallback presets).");
+        "Enter an API key and click Refresh to fetch chat models (showing fallback presets).");
     return;
   }
 
-  const uint64_t gen = ++view.ai_model_fetch_gen;
   const std::string remote_id = view.session->remote_id_;
   auto alive = ui_->alive;
   sw->set_ai_models_loading(true);
-  sw->set_ai_models_status("Fetching latest models from API…");
+  sw->set_ai_models_status("Fetching latest chat models from API…");
 
   std::thread([this, alive, remote_id, gen, provider_id, api_key, base_url,
                cache_key]() {
@@ -8372,26 +8441,25 @@ void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
           }
           auto& w = *v->tools_settings_window;
           w->set_ai_models_loading(false);
-          if (!res.ok || res.models.empty()) {
-            w->set_ai_models_status(UiText(
-                "Could not fetch models: " + res.error +
-                " (showing fallback presets)"));
+          if (!res.live_models.empty()) {
+            ui_->ai_cached_live_models = std::move(res.live_models);
+            ApplyAiLiveModelList(*v);
+          }
+          if (res.models.empty()) {
+            w->set_ai_models_status(res.ok
+                ? UiText("No chat models returned. Showing fallback presets.")
+                : UiText("Could not fetch chat models: " + res.error +
+                         " (showing fallback presets)"));
             return;
           }
           ui_->ai_cached_models[cache_key] = res.models;
-          const std::string cur_model(w->get_ai_custom_model());
-          std::string preferred = cur_model;
-          const bool in_live =
-              std::find(res.models.begin(), res.models.end(), cur_model) !=
-              res.models.end();
-          if (!in_live && cur_model.empty()) {
-            preferred = res.models[0];
-          }
+          auto preferred = std::string(w->get_ai_custom_model());
+          if (preferred.empty()) preferred = res.models.front();
           const size_t count = res.models.size();
           ApplyAiModelList(*v, std::move(res.models), preferred);
           w->set_ai_models_status(
               UiText("Loaded " + std::to_string(count) +
-                     " models from " + provider_id + " API."));
+                     " chat models from " + provider_id + " API."));
         });
   }).detach();
 }
@@ -8399,6 +8467,63 @@ void GuiApplication::FetchStreamAiModels(StreamView& view, bool force_refresh) {
 void GuiApplication::SaveStreamToolsSettings(StreamView& view) {
   if (!config_center_ || !view.tools_settings_window) return;
   auto& sw = *view.tools_settings_window;
+  const int live_model_index = sw->get_ai_live_model_index();
+  const int other_model_index = static_cast<int>(view.ai_available_live_models.size());
+  if (live_model_index < 0 || live_model_index > other_model_index || other_model_index == 0) {
+    sw->set_tools_settings_feedback("Choose a Gemini Live model.");
+    return;
+  }
+  const auto live_model = gemini_live::NormalizeModel(
+      live_model_index == other_model_index ? std::string(sw->get_ai_live_model())
+                                           : view.ai_available_live_models[live_model_index]);
+  if (live_model.empty()) {
+    sw->set_tools_settings_feedback("Enter a valid Gemini Live model ID, such as gemini-4-live.");
+    return;
+  }
+  const int voice_index = sw->get_ai_live_voice_index();
+  const int other_voice_index = static_cast<int>(gemini_live::kVoices.size()) + 1;
+  if (voice_index < 0 || voice_index > other_voice_index) {
+    sw->set_tools_settings_feedback("Choose a Gemini Live voice or the provider default.");
+    return;
+  }
+  std::string live_voice;
+  if (voice_index == other_voice_index) {
+    live_voice = Trim(std::string(sw->get_ai_live_voice_name()));
+    if (live_voice.empty() || !gemini_live::ValidVoice(live_voice)) {
+      sw->set_tools_settings_feedback("Enter a valid Gemini Live voice name, such as Kore.");
+      return;
+    }
+  } else if (voice_index > 0) {
+    live_voice = gemini_live::kVoices[voice_index - 1];
+  }
+  auto draft = view.ai_draft_config;
+  draft.live_model = live_model;
+  draft.live_voice = std::move(live_voice);
+  const auto providers = GetAiProviders();
+  const int p_idx = sw->get_ai_provider_index();
+  if (p_idx >= 0 && p_idx < static_cast<int>(providers.size())) {
+    draft.provider = providers[p_idx].id;
+  }
+  draft.model = std::string(sw->get_ai_custom_model());
+  draft.base_url = std::string(sw->get_ai_base_url());
+  draft.allow_control = sw->get_ai_allow_control();
+  draft.show_tool_windows = sw->get_ai_show_tool_windows();
+  try {
+    const std::string ms(sw->get_ai_max_tool_steps());
+    if (!ms.empty()) {
+      draft.max_tool_steps = std::clamp(std::stoi(ms), 1, 100);
+    }
+  } catch (...) {
+    draft.max_tool_steps = 12;
+  }
+  draft.api_keys[draft.provider] =
+      std::string(sw->get_ai_api_key());
+  if (config_center_->SetAiLlmConfig(draft) != 0) {
+    sw->set_tools_settings_feedback("Could not save AI settings.");
+    return;
+  }
+  view.ai_draft_config = config_center_->GetAiLlmConfig();
+
   const int term_idx = sw->get_terminal_index();
   if (term_idx >= 0 &&
       term_idx < static_cast<int>(view.detected_terminals.size())) {
@@ -8436,27 +8561,6 @@ void GuiApplication::SaveStreamToolsSettings(StreamView& view) {
   }
   config_center_->SetDeviceHostOverride(view.session->device_preference_key_,
                                         ov);
-
-  const auto providers = GetAiProviders();
-  const int p_idx = sw->get_ai_provider_index();
-  if (p_idx >= 0 && p_idx < static_cast<int>(providers.size())) {
-    view.ai_draft_config.provider = providers[p_idx].id;
-  }
-  view.ai_draft_config.model = std::string(sw->get_ai_custom_model());
-  view.ai_draft_config.base_url = std::string(sw->get_ai_base_url());
-  view.ai_draft_config.allow_control = sw->get_ai_allow_control();
-  view.ai_draft_config.show_tool_windows = sw->get_ai_show_tool_windows();
-  try {
-    const std::string ms(sw->get_ai_max_tool_steps());
-    if (!ms.empty()) {
-      view.ai_draft_config.max_tool_steps = std::clamp(std::stoi(ms), 1, 100);
-    }
-  } catch (...) {
-    view.ai_draft_config.max_tool_steps = 12;
-  }
-  view.ai_draft_config.api_keys[view.ai_draft_config.provider] =
-      std::string(sw->get_ai_api_key());
-  config_center_->SetAiLlmConfig(view.ai_draft_config);
 
   for (auto& [_, other] : ui_->streams) {
     SyncStreamToolsState(other);
@@ -11477,6 +11581,11 @@ void GuiApplication::SyncTrustedDevices() {
   }
 }
 
+void GuiApplication::ConfigureLocalGeminiLive(const ConfigCenter::AiLlmConfig& config) {
+  support_ai_.ConfigureGeminiLive(std::string(GeminiApiKey(config)), config.live_model,
+                                  config.live_voice);
+}
+
 void GuiApplication::StartLocalAiLive(std::string owner) {
   const auto show_error = [&](std::string message) {
     ui_->ai_live_error_owner = owner;
@@ -11495,15 +11604,37 @@ void GuiApplication::StartLocalAiLive(std::string owner) {
     return;
   }
   if (support_config_.enabled && (!owner.empty() || HasActiveSession())) return;
+  std::weak_ptr<RemoteSession> live_stream;
   if (!owner.empty()) {
     auto* stream = FindStreamView(owner);
     if (!stream || !stream->Visible() || !stream->window->get_ai_sidebar_open() ||
         stream->window->get_chat_tab_selected()) return;
-    ui_->ai_live_stream = stream->session;
+    live_stream = stream->session;
+  }
+  if (!support_config_.enabled) {
+    if (!config_center_) {
+      show_error("Gemini Live settings are unavailable.");
+      return;
+    }
+    const auto config = config_center_->GetAiLlmConfig();
+    ConfigureLocalGeminiLive(config);
+    if (!support_ai_.LiveAvailable()) {
+      const auto key = GeminiApiKey(config);
+      if (key.empty()) show_error("Add a Gemini API key in Tools & AI Settings to start Live.");
+      else if (!gemini_live::ValidKey(key))
+        show_error("The Gemini API key is invalid. Check it in Tools & AI Settings.");
+      else if (gemini_live::NormalizeModel(config.live_model).empty())
+        show_error("Choose a valid Gemini Live model in Tools & AI Settings.");
+      else if (!gemini_live::ValidVoice(config.live_voice))
+        show_error("Choose a valid Gemini Live voice in Tools & AI Settings.");
+      else show_error("Gemini Live is unavailable right now.");
+      return;
+    }
   }
   if (support_ai_.StartLive()) {
     ui_->ai_live_error_owner.reset();
     ui_->ai_live_error_message.clear();
+    ui_->ai_live_stream = std::move(live_stream);
     ui_->ai_live_owner = std::move(owner);
   } else {
     auto error = support_ai_.Get().error;
@@ -11771,8 +11902,7 @@ void GuiApplication::SyncHostHelpSidebar() {
 
   if (!support_config_.enabled) {
     const auto config = config_center_->GetAiLlmConfig();
-    const auto gemini = config.api_keys.find("gemini");
-    support_ai_.ConfigureGeminiLive(gemini == config.api_keys.end() ? std::string{} : gemini->second);
+    ConfigureLocalGeminiLive(config);
     support_ai_.Tick();
     if (ui_->host_ai_reply.valid() && ui_->host_ai_reply.wait_for(0s) == std::future_status::ready) {
       try {
@@ -15146,7 +15276,6 @@ void GuiApplication::ShowGalleryWindow() {
 void GuiApplication::CloseGalleryWindow() {
   if (!ui_) return;
   ui_->wall->set_support_queue_open(false);
-  PollSupportQueue();
   if (ui_->wall->get_lan_open()) {
     ui_->wall->invoke_lan_cancel_connect();
     ui_->wall->set_lan_open(false);
@@ -15199,6 +15328,7 @@ void GuiApplication::CloseGalleryWindow() {
   }
 #endif
   ui_->wall->hide();
+  PollSupportQueue();
   ui_->gallery_synced = {};
   SyncGallery();
   SyncStreamWindows();
@@ -16692,26 +16822,36 @@ void GuiApplication::SyncGallery() {
     }
     return rec;
   };
+  // The tab badge follows All devices, independently of the current group.
+  auto all_ids = wall.Ids("");
+  std::set<std::string> seen_all(all_ids.begin(), all_ids.end());
+  {
+    std::shared_lock lock(remote_sessions_mutex_);
+    std::vector<std::string> active;
+    for (const auto& [_, props] : remote_sessions_) {
+      if (!props || props->closing_) continue;
+      const auto& id = props->DeviceRecordId();
+      if (!ui_->gallery_hidden_active_ids.count(id) && seen_all.insert(id).second)
+        active.push_back(id);
+    }
+    std::sort(active.begin(), active.end());
+    all_ids.insert(all_ids.end(), active.begin(), active.end());
+  }
+  const auto recent_ids = collect_recent_ids();
+  for (const auto& id : recent_ids) {
+    if (seen_all.insert(id).second) all_ids.push_back(id);
+  }
+  int total_devices = 0;
+  std::set<const gallery::DeviceProfile*> counted_profiles;
+  for (const auto& id : all_ids) {
+    const auto* profile = wall.FindProfileForRecord(id);
+    if (!profile || counted_profiles.insert(profile).second) ++total_devices;
+  }
+  ui_->wall->set_gallery_total_count(total_devices);
+
   std::vector<std::string> ids;
   if (group_index == 0) {
-    // All devices: saved wall + active sessions + retained recent connections
-    ids = wall.Ids("");
-    std::set<std::string> seen(ids.begin(), ids.end());
-    {
-      std::shared_lock lock(remote_sessions_mutex_);
-      std::vector<std::string> active;
-      for (const auto& [_, props] : remote_sessions_) {
-        if (!props || props->closing_) continue;
-        const auto& id = props->DeviceRecordId();
-        if (!ui_->gallery_hidden_active_ids.count(id) && seen.insert(id).second)
-          active.push_back(id);
-      }
-      std::sort(active.begin(), active.end());
-      ids.insert(ids.end(), active.begin(), active.end());
-    }
-    for (const auto& rid : collect_recent_ids()) {
-      if (seen.insert(rid).second) ids.push_back(rid);
-    }
+    ids = std::move(all_ids);
   } else if (group_index == 1) {
     // ★ Favorites
     auto all_candidates = wall.Ids("");
@@ -16724,7 +16864,7 @@ void GuiApplication::SyncGallery() {
         if (seen.insert(id).second) all_candidates.push_back(id);
       }
     }
-    for (const auto& rid : collect_recent_ids()) {
+    for (const auto& rid : recent_ids) {
       if (seen.insert(rid).second) all_candidates.push_back(rid);
     }
     for (const auto& fav_id : wall.Favorites()) {
@@ -16735,7 +16875,7 @@ void GuiApplication::SyncGallery() {
     }
   } else if (group_index == 2) {
     // Recent connections only
-    ids = collect_recent_ids();
+    ids = recent_ids;
   } else if (group_index == 3) {
     // Saved wall only (+ active sessions), hiding un-added recent connections
     ids = wall.Ids("");
@@ -17426,24 +17566,25 @@ void GuiApplication::PollSupportQueue(bool force) {
   if (HeadlessConsole::Instance().active() || std::getenv("CROSSDESK_HEADLESS_ACTIVE")) return;
 #endif
   auto& wall = ui_->wall;
-  const bool open = wall->window().is_visible() && wall->get_support_queue_open();
+  const bool visible = wall->window().is_visible() && !wall->window().is_minimized();
   std::pair<std::string, std::string> config;
-  if (open) {
+  if (visible) {
     config = {config_center_->GetSupportCallHomeUrl(), config_center_->GetSupportCallHomeToken()};
   }
-  if (open != support_queue_open_ || config != support_queue_config_) {
-    support_queue_open_ = open;
+  if (visible != support_queue_polling_visible_ || config != support_queue_config_) {
+    support_queue_polling_visible_ = visible;
     support_queue_config_ = config;
     support_queue_poll_obsolete_ = true;
     last_support_queue_poll_ = {};
     support_queue_entries_.clear();
     ui_->support_queue_model->set_vector({});
+    wall->set_support_queue_total_count(-1);
     wall->set_support_queue_configured(false);
     wall->set_support_queue_error("");
-    wall->set_support_queue_loading(open);
+    wall->set_support_queue_loading(visible);
   }
 
-  if (open && wall->get_support_queue_filter() != support_queue_filter_) {
+  if (visible && wall->get_support_queue_filter() != support_queue_filter_) {
     support_queue_filter_ = wall->get_support_queue_filter();
     SyncSupportQueueRows();
   }
@@ -17451,19 +17592,21 @@ void GuiApplication::PollSupportQueue(bool force) {
   if (support_queue_poll_.valid()) {
     if (support_queue_poll_.wait_for(0ms) != std::future_status::ready) return;
     auto result = support_queue_poll_.get();
-    if (open && !support_queue_poll_obsolete_) {
+    if (visible && !support_queue_poll_obsolete_) {
       auto& entries = result.entries;
       std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
         return a.waiting_seconds > b.waiting_seconds;
       });
       support_queue_entries_ = std::move(entries);
       SyncSupportQueueRows();
+      wall->set_support_queue_total_count(result.configured && result.error.empty()
+          ? static_cast<int>(support_queue_entries_.size()) : -1);
       wall->set_support_queue_configured(result.configured);
       wall->set_support_queue_error(UiText(result.error));
       wall->set_support_queue_loading(false);
     }
   }
-  if (!open) return;
+  if (!visible) return;
   const auto now = std::chrono::steady_clock::now();
   if (!force && now - last_support_queue_poll_ < std::chrono::seconds(5)) return;
   last_support_queue_poll_ = now;

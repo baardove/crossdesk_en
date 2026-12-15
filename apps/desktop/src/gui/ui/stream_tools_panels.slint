@@ -249,7 +249,6 @@ export component StreamAiSidebar inherits Rectangle {
         "Open the File Transfer window",
     ];
     in property <bool> show-live: false;
-    in property <bool> live-available;
     in property <bool> live;
     in property <bool> muted;
     in property <string> live-error;
@@ -322,8 +321,7 @@ export component StreamAiSidebar inherits Rectangle {
                     icon: root.live ? "" : "\u{f095}";
                     icon-size: 11px; icon-gap: 5px; icon-color: white;
                     label-padding: 6px; text-size: 12px; text-color: white;
-                    tooltip: root.live ? "End Gemini 4 Live"
-                        : root.live-available ? "Start Gemini 4 Live" : "Set up Gemini 4 Live";
+                    tooltip: root.live ? "End Gemini Live" : "Start Gemini Live";
                     normal-background: ButtonStyle.selected;
                     hover-background: ButtonStyle.selected-hover;
                     pressed-background: ButtonStyle.selected-pressed;
@@ -333,8 +331,7 @@ export component StreamAiSidebar inherits Rectangle {
                         ? UiTheme.pick(#10234e, white) : self.normal-outline-color;
                     clicked => {
                         if root.live { root.stop-live(); }
-                        else if root.live-available { root.start-live(); }
-                        else { root.open-ai-settings(); }
+                        else { root.start-live(); }
                     }
                 }
                 IconButton {
@@ -672,6 +669,12 @@ export component StreamToolsSettingsDialog inherits SettingsDialog {
     in property <bool> ai-models-loading: false;
     in property <string> ai-models-status: "";
     in-out property <string> ai-custom-model: "";
+    in property <[string]> ai-live-model-options;
+    in-out property <int> ai-live-model-index: 0;
+    in-out property <string> ai-live-model: "";
+    in property <[string]> ai-live-voice-options;
+    in-out property <int> ai-live-voice-index: 0;
+    in-out property <string> ai-live-voice-name: "";
     in-out property <string> ai-api-key: "";
     in-out property <string> ai-base-url: "";
     in-out property <bool> ai-allow-control: true;
@@ -920,7 +923,7 @@ export component StreamToolsSettingsDialog inherits SettingsDialog {
 
                 SettingsGroup {
                     title: "AI LLM Provider & Model";
-                    rows: 5;
+                    rows: 7;
                     SettingsRow {
                         label: "Provider";
                         label-reserve: self.width * 0.65 + 16px;
@@ -964,6 +967,54 @@ export component StreamToolsSettingsDialog inherits SettingsDialog {
                             x: parent.width * 0.35; y: 4px; width: parent.width * 0.65 - 12px; height: 28px;
                             text <=> root.ai-custom-model;
                             placeholder-text: "e.g. gpt-5.4 / claude-sonnet-4-6";
+                        }
+                    }
+                    SettingsRow {
+                        label: "Gemini Live model";
+                        label-reserve: self.width * 0.65 + 16px;
+                        live-model-controls := Rectangle {
+                            x: parent.width * 0.35; y: 4px; width: parent.width * 0.65 - 12px; height: 28px;
+                            private property <bool> custom: root.ai-live-model-index > 0 &&
+                                root.ai-live-model-index == root.ai-live-model-options.length - 1;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                SettingsSelect {
+                                    width: live-model-controls.custom ? min(132px, live-model-controls.width * 0.45)
+                                        : live-model-controls.width;
+                                    maximum-popup-height: 220px;
+                                    model: root.ai-live-model-options;
+                                    current-index <=> root.ai-live-model-index;
+                                }
+                                if live-model-controls.custom: RoundedLineEdit {
+                                    height: 28px; horizontal-stretch: 1;
+                                    text <=> root.ai-live-model;
+                                    placeholder-text: "gemini-4-live";
+                                }
+                            }
+                        }
+                    }
+                    SettingsRow {
+                        label: "Gemini Live voice";
+                        label-reserve: self.width * 0.65 + 16px;
+                        voice-controls := Rectangle {
+                            x: parent.width * 0.35; y: 4px; width: parent.width * 0.65 - 12px; height: 28px;
+                            private property <bool> custom: root.ai-live-voice-index > 0 &&
+                                root.ai-live-voice-index == root.ai-live-voice-options.length - 1;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                SettingsSelect {
+                                    width: voice-controls.custom ? min(132px, voice-controls.width * 0.45)
+                                        : voice-controls.width;
+                                    maximum-popup-height: 220px;
+                                    model: root.ai-live-voice-options;
+                                    current-index <=> root.ai-live-voice-index;
+                                }
+                                if voice-controls.custom: RoundedLineEdit {
+                                    height: 28px; horizontal-stretch: 1;
+                                    text <=> root.ai-live-voice-name;
+                                    placeholder-text: "Voice name";
+                                }
+                            }
                         }
                     }
                     SettingsRow {
@@ -1095,6 +1146,12 @@ export component StreamToolsSettingsWindow inherits Window {
     in property <bool> ai-models-loading: false;
     in property <string> ai-models-status: "";
     in-out property <string> ai-custom-model: "";
+    in property <[string]> ai-live-model-options;
+    in-out property <int> ai-live-model-index: 0;
+    in-out property <string> ai-live-model: "";
+    in property <[string]> ai-live-voice-options;
+    in-out property <int> ai-live-voice-index: 0;
+    in-out property <string> ai-live-voice-name: "";
     in-out property <string> ai-api-key: "";
     in-out property <string> ai-base-url: "";
     in-out property <bool> ai-allow-control: true;
@@ -1152,6 +1209,12 @@ export component StreamToolsSettingsWindow inherits Window {
             ai-models-loading: root.ai-models-loading;
             ai-models-status: root.ai-models-status;
             ai-custom-model <=> root.ai-custom-model;
+            ai-live-model-options: root.ai-live-model-options;
+            ai-live-model-index <=> root.ai-live-model-index;
+            ai-live-model <=> root.ai-live-model;
+            ai-live-voice-options: root.ai-live-voice-options;
+            ai-live-voice-index <=> root.ai-live-voice-index;
+            ai-live-voice-name <=> root.ai-live-voice-name;
             ai-api-key <=> root.ai-api-key;
             ai-base-url <=> root.ai-base-url;
             ai-allow-control <=> root.ai-allow-control;

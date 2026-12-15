@@ -20,7 +20,14 @@ class TestWindow : public slint::platform::WindowAdapter {
       slint::platform::SoftwareRenderer::RepaintBufferType::ReusedBuffer};
   std::vector<slint::Rgb8Pixel> pixels = std::vector<slint::Rgb8Pixel>(1280 * 720);
   bool dirty = true;
-  slint::PhysicalSize size() override { return slint::PhysicalSize({1280, 720}); }
+  slint::PhysicalSize extent{{1280, 720}};
+  slint::PhysicalSize size() override { return extent; }
+  void ResizeForTest(slint::PhysicalSize size) {
+    extent = size;
+    dirty = true;
+    window().dispatch_resize_event(slint::LogicalSize(
+        {static_cast<float>(extent.width), static_cast<float>(extent.height)}));
+  }
   slint::platform::AbstractRenderer& renderer() override { return software; }
   void request_redraw() override { dirty = true; }
   void Render() {
@@ -92,6 +99,99 @@ bool VerifyWindowsCaption(TestPlatform& backend) {
   if (!hidden) std::cerr << "Fullscreen caption must not occupy space\n";
   stream->hide();
   return hidden;
+}
+
+bool VerifyIndependentAiModels(TestPlatform& backend) {
+  const auto click = [](slint::Window& window, float x, float y) {
+    const slint::LogicalPosition point({x, y});
+    window.dispatch_pointer_move_event(point);
+    window.dispatch_pointer_press_event(point, slint::PointerEventButton::Left);
+    window.dispatch_pointer_release_event(point, slint::PointerEventButton::Left);
+  };
+  const auto type_at = [&](slint::Window& window, float x, float y, const std::string& value) {
+    click(window, x, y);
+    for (const char character : value) {
+      const slint::SharedString key(std::string(1, character).c_str());
+      window.dispatch_key_press_event(key);
+      window.dispatch_key_release_event(key);
+    }
+  };
+  const auto verify_edits = [&](const auto& settings, const char* surface,
+                                float x, float custom_x, float top) {
+    const auto fail = [&](const char* stage) {
+      std::cerr << surface << " settings failed after " << stage
+                << ": text=" << settings->get_ai_custom_model().data()
+                << ", live=" << settings->get_ai_live_model().data()
+                << ", model index=" << settings->get_ai_live_model_index()
+                << ", voice=" << settings->get_ai_live_voice_name().data()
+                << ", voice index=" << settings->get_ai_live_voice_index() << '\n';
+      return false;
+    };
+    auto& window = settings->window();
+    // Body starts at 98px; the group heading and first two rows precede Model ID.
+    constexpr float text_model_y = 98 + 24 + 2 * 36 + 18;
+    constexpr float live_model_y = text_model_y + 36;
+    backend.adapter->Render();
+    type_at(window, x, top + text_model_y, "local-text");
+    if (settings->get_ai_custom_model() != "local-text" ||
+        settings->get_ai_live_model() != "") return fail("editing the text model");
+    settings->set_ai_live_model_options(std::make_shared<slint::VectorModel<slint::SharedString>>(
+        std::vector{slint::SharedString("gemini-4-live"), slint::SharedString("gemini-3.8-live"),
+                    slint::SharedString("Other…")}));
+    const auto choose_model = [&](int index) {
+      click(window, x, top + live_model_y);
+      for (int frame = 0; frame < 14; ++frame) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        slint::platform::update_timers_and_animations();
+        backend.adapter->Render();
+      }
+      // Popup begins 4px below a 28px field, with 4px padding and 23px rows.
+      click(window, x, top + live_model_y + 14 + 4 + 4 + index * 23 + 11);
+    };
+    choose_model(1);
+    if (settings->get_ai_live_model_index() != 1 ||
+        settings->get_ai_live_model() != "" ||
+        settings->get_ai_custom_model() != "local-text") return fail("selecting the Live preset");
+    choose_model(2);
+    if (settings->get_ai_live_model_index() != 2) return fail("selecting Other for the Live model");
+    type_at(window, custom_x, top + live_model_y, "local-live");
+    if (settings->get_ai_custom_model() != "local-text" ||
+        settings->get_ai_live_model() != "local-live") return fail("editing the Live model");
+
+    settings->set_ai_live_voice_options(std::make_shared<slint::VectorModel<slint::SharedString>>(
+        std::vector{slint::SharedString("Default"), slint::SharedString("Kore"),
+                    slint::SharedString("Other…")}));
+    settings->set_ai_live_voice_index(2);
+    backend.adapter->Render();
+    type_at(window, custom_x, top + live_model_y + 36, "Puck");
+    if (settings->get_ai_live_voice_index() != 2 ||
+        settings->get_ai_live_voice_name() != "Puck" ||
+        settings->get_ai_custom_model() != "local-text" ||
+        settings->get_ai_live_model() != "local-live") return fail("editing the voice name");
+    return true;
+  };
+
+  auto detached = crossdesk::ui::StreamToolsSettingsWindow::create();
+  detached->set_active_tab(1);
+  detached->set_ai_provider_index(0);  // The Live field is available with OpenAI for text.
+  detached->show();
+  backend.adapter->ResizeForTest(slint::PhysicalSize({540, 460}));
+  const bool detached_ok = verify_edits(detached, "Detached", 330, 415, 0);
+  detached->hide();
+
+  auto stream = crossdesk::ui::StreamWindow::create();
+  stream->set_native_display_tabs(true);
+  stream->set_tools_settings_tab(1);
+  stream->set_tools_settings_open(true);
+  stream->set_ai_provider_index(1);
+  stream->window().dispatch_resize_event(slint::LogicalSize({1280, 720}));
+  stream->show();
+  // The 560px-tall inline dialog is centered in the native-tab stream window.
+  const bool inline_ok = verify_edits(stream, "Inline", 680, 800, 80);
+  stream->hide();
+  if (!detached_ok || !inline_ok)
+    std::cerr << "The text model, Gemini Live model and custom Live voice must be independently editable in both settings surfaces\n";
+  return detached_ok && inline_ok;
 }
 
 bool VerifyAiQuickPrompts(TestPlatform& backend) {
@@ -191,10 +291,11 @@ bool VerifyAiHeaderLive(TestPlatform& backend) {
   click(256, 61);
   stream->set_ai_live(true);
   click(256, 61);
+  click(338, 61);  // The gear remains the way to open AI settings.
   stream->hide();
 
-  if (actions != std::vector<std::string>{"AI settings", "start", "end"}) {
-    std::cerr << "The AI header Live button must open settings, start, and end Live in the appropriate states\n";
+  if (actions != std::vector<std::string>{"start", "start", "end", "AI settings"}) {
+    std::cerr << "The AI header Live button must start regardless of availability, end Live, and leave settings to the gear\n";
     return false;
   }
   return true;
@@ -279,6 +380,7 @@ int main() {
     std::cerr << "Windows caption buttons and video must follow the current caption height\n";
     return 1;
   }
+  if (!VerifyIndependentAiModels(*backend)) return 1;
   if (!VerifyAiQuickPrompts(*backend)) return 1;
   if (!VerifyAiHeaderLive(*backend)) return 1;
   if (!VerifyAiToolGroups(*backend)) return 1;

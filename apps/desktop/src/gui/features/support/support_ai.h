@@ -32,7 +32,8 @@ class SupportAi {
 
   void Configure(const SupportConfig& config);
   bool Available() const { return available_; }
-  void ConfigureGeminiLive(std::string key);
+  void ConfigureGeminiLive(std::string key, std::string model = "gemini-4-live",
+                           std::string voice = {});
   bool LiveAvailable() const;
   bool Send(std::string text);
   bool StartLive();
@@ -59,6 +60,8 @@ class SupportAi {
   class GeminiSocket;
   std::unique_ptr<GeminiSocket> gemini_socket_;
   std::string gemini_key_;
+  std::string gemini_model_;
+  std::string gemini_voice_;
 
   Endpoint endpoint_, live_endpoint_, chat_endpoint_;
   std::future<nlohmann::json> status_request_, chat_, live_request_;
