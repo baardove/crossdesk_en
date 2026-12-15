@@ -292,7 +292,9 @@ jobs:
           }
 
       - name: Save xmake dependencies cache
-        if: always() && steps.cache-xmake.outputs.cache-hit != 'true'
+        if: >-
+          always() && steps.cache-xmake.outputs.cache-hit != 'true' &&
+          (!inputs.support_only || !failure() || steps.cache-xmake.outputs.cache-matched-key == '')
         uses: actions/cache/save@v5
         with:
           path: D:\xmake_global\.xmake\packages

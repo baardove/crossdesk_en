@@ -3,6 +3,13 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.12-bom-0.6",
+      "version": "1.7.12-BOM-branch-0.6",
+      "title": "1.7.12-BOM-branch-0.6: Windows Support build configuration",
+      "date": "2026-12-15",
+      "body": "The Windows Support build now checks the compiler after Xmake loads the interface target and avoids re-uploading cached dependencies when a retry fails.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.12-bom-0.5",
       "version": "1.7.12-BOM-branch-0.5",
       "title": "1.7.12-BOM-branch-0.5: Windows Support build compatibility",

@@ -289,7 +289,7 @@ function setup_targets()
         if is_mode("release") then
             set_optimize("smallest")
             if is_plat("windows") then
-                on_load(function (target)
+                on_config(function (target)
                     if target:has_tool("cxx", "cl") then
                         -- Keep /O1 while disabling whole-program optimization for the generated bindings.
                         target:add("cxxflags", "/GL-", {force = true})
