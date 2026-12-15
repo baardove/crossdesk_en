@@ -288,6 +288,14 @@ function setup_targets()
         -- them for size avoids expensive inlining of the large UI object tree.
         if is_mode("release") then
             set_optimize("smallest")
+            if is_plat("windows") then
+                on_load(function (target)
+                    if target:has_tool("cxx", "cl") then
+                        -- Keep /O1 while disabling whole-program optimization for the generated bindings.
+                        target:add("cxxflags", "/GL-", {force = true})
+                    end
+                end)
+            end
         end
         add_packages("slint", {public = true})
         add_rules("slint")

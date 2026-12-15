@@ -194,7 +194,7 @@ jobs:
           $cudaFlag = if ("${{ inputs.use_cuda }}" -eq "true") { "true" } else { "false" }
           xmake f --CROSSDESK_VERSION=$env:FULL_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=true --CROSSDESK_SUPPORT_ONLY=true -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake b -vy crossdesk
+          xmake b -vDy crossdesk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $buildDir = "${{ github.workspace }}\build\windows\x64\release"
