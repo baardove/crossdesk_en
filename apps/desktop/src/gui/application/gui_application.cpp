@@ -17136,7 +17136,7 @@ void GuiApplication::RefreshWindowsServiceModeUi(bool force) {
 }
 
 void GuiApplication::HandleWindowsServiceAction(const std::string& action) {
-  if (support_config_.enabled) return;
+  if (support_config_.enabled || !SupportsServiceAutostart()) return;
   if (action == "refresh") {
     {
       std::lock_guard lock(windows_service_ui_mutex_);
@@ -17150,19 +17150,14 @@ void GuiApplication::HandleWindowsServiceAction(const std::string& action) {
     std::lock_guard lock(windows_service_ui_mutex_);
     windows_service_error_.clear();
   }
-  if (action == "enable" && IsAdministratorProcess()) {
-    std::string prep_error;
-    if (!PrepareSharedGuiIdentity(false, &prep_error)) {
-      {
-        std::lock_guard lock(windows_service_ui_mutex_);
-        windows_service_error_ = prep_error.empty()
-            ? "Could not prepare shared machine identity for Service Mode."
-            : prep_error;
-      }
-      windows_service_action_busy_.store(false);
-      RefreshWindowsServiceModeUi(true);
-      return;
+  if (action == "enable" && settings_.Save() != 0) {
+    {
+      std::lock_guard lock(windows_service_ui_mutex_);
+      windows_service_error_ = "Cannot save local settings";
     }
+    windows_service_action_busy_.store(false);
+    RefreshWindowsServiceModeUi(true);
+    return;
   }
   JoinWindowsServiceActionThread();
   RefreshWindowsServiceModeUi(false);

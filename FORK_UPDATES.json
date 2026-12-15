@@ -3,6 +3,13 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.12-bom-0.7",
+      "version": "1.7.12-BOM-branch-0.7",
+      "title": "1.7.12-BOM-branch-0.7: Windows Support service isolation",
+      "date": "2026-12-15",
+      "body": "The portable Windows Support client no longer depends on the installed desktop service setup when requesting help.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.12-bom-0.6",
       "version": "1.7.12-BOM-branch-0.6",
       "title": "1.7.12-BOM-branch-0.6: Windows Support build configuration",

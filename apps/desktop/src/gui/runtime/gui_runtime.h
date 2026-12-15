@@ -295,8 +295,6 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool IsAuthorizedController(const std::string& remote_id);
   void InitializeTrustedDevices(const std::filesystem::path& directory);
   bool PublishSharedIdentity(bool include_config = false);
-  bool PrepareSharedGuiIdentity(bool import_existing,
-                                std::string* error_out = nullptr);
   bool RequiresHostApproval() const {
     return !unattended_host_ &&
            ((support_config_.enabled && support_config_.require_host_approval) ||
