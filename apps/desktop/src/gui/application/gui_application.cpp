@@ -2542,6 +2542,11 @@ void GuiApplication::InitializeUi() {
   ConfigurePlatformUiFont(ui_->main);
   ui_->main->set_recent_connections(ui_->recent_model);
   ui_->main->set_support_mode(support_config_.enabled);
+  const auto default_name = SettingsManager::DefaultDisplayName();
+  const auto name_placeholder = UiText(default_name.empty() ? "Optional" : "Default: " + default_name);
+  ui_->main->set_display_name_placeholder(name_placeholder);
+  ui_->wall->set_display_name_placeholder(name_placeholder);
+  ui_->main->set_support_display_name(UiText(settings_.ConfiguredDisplayName()));
   ui_->main->set_support_ai_messages(ui_->support_ai_messages);
   ui_->main->set_support_queue_enabled(!support_config_.call_home_url.empty());
   ui_->main->set_support_dedicated(support_config_.dedicated);
@@ -2773,6 +2778,8 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
 #endif
   auto& main = ui_->Window(gallery_window);
   main->set_language_index(language_button_value_);
+  main->set_local_display_name_draft(UiText(settings_.ConfiguredDisplayName()));
+  main->set_local_display_name_edited(false);
   {
     bool ghostty_installed = false;
     for (const auto& opt : DetectTerminalClients()) {
@@ -2925,7 +2932,19 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     RespondToHostApproval(std::string(id), accept);
     SyncHostApprovalUi();
   });
-  main->on_support_help_request([this](bool requested) { SetSupportHelpRequested(requested); });
+  main->on_save_support_display_name([this, main] {
+    const bool saved = settings_.SetLocalDisplayName(std::string(main->get_support_display_name()));
+    main->set_support_display_name_save_failed(!saved);
+  });
+  main->on_support_help_request([this, main](bool requested) {
+    if (requested) {
+      const bool saved = settings_.SetLocalDisplayName(std::string(main->get_support_display_name()));
+      main->set_support_display_name_save_failed(!saved);
+      if (!saved) return;
+      main->set_support_display_name(UiText(settings_.ConfiguredDisplayName()));
+    }
+    SetSupportHelpRequested(requested);
+  });
   main->on_support_ai_toggle([this](bool open) { SetSupportAiOpen(open); });
   main->on_support_ai_send([this](slint::SharedString text) {
     return support_config_.enabled && ui_->main->get_support_ai_open() &&
@@ -3700,7 +3719,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     if (error == reconnect_errors_.end() && (!props || !props->join_error_)) return;
     auto mode = error != reconnect_errors_.end() ? error->second.mode
         : RemoteSession::StartMode{ui_->connection_dialog_gallery, props->view_only_.load(),
-                                   props->used_temporary_password_};
+                                   props->used_temporary_password_, props->support_queue_};
     if (props) {
       ConnectTo(id, props->remote_password_, props->remember_password_, true, mode,
                 props->gateway_host_, props->gateway_port_, props->gateway_self_hosted_);
@@ -11334,8 +11353,8 @@ void GuiApplication::SyncIncomingControllers() {
       if (status != MiniRtcConnectionConnected) continue;
       const auto host = controller_hosts_.find(id);
       const std::string name =
-          host != controller_hosts_.end() && !host->second.name.empty()
-              ? host->second.name : id;
+          host != controller_hosts_.end() && !host->second.DisplayName().empty()
+              ? host->second.DisplayName() : id;
       controllers.push_back({UiText(id), UiText(name)});
     }
   }
@@ -11385,12 +11404,13 @@ std::string GuiApplication::SessionDisplayName(const std::string& remote) {
   if (const auto props = FindRemoteSession(remote)) {
     device.remote_id = props->DeviceRecordId();
     std::lock_guard lock(props->remote_version_mutex_);
-    device.remote_host_name = props->remote_host_name_;
+    device.remote_host_name = props->remote_display_name_.empty()
+        ? props->remote_host_name_ : props->remote_display_name_;
   } else {
     std::shared_lock lock(connection_status_mutex_);
     if (const auto host = controller_hosts_.find(remote);
         host != controller_hosts_.end())
-      device.remote_host_name = host->second.name;
+      device.remote_host_name = host->second.DisplayName();
   }
   if (device.remote_host_name.empty() || device.remote_host_name == "unknown") {
     for (const auto& [_, recent] : recent_connections_) {
@@ -12400,6 +12420,13 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
         config_center_->IsEnablePrivacyScreen());
   }
 #endif
+
+  if (main->get_local_display_name_edited() &&
+      !settings_.SetLocalDisplayName(std::string(main->get_local_display_name_draft()))) {
+    main->set_settings_save_error("Could not save your display name. Try again.");
+    return false;
+  }
+  ui_->main->set_support_display_name(UiText(settings_.ConfiguredDisplayName()));
 
   const std::string path(main->get_file_save_path());
   std::memset(file_transfer_save_path_buf_, 0,
@@ -16684,6 +16711,8 @@ void GuiApplication::SyncHostApprovalUi() {
     for (const auto& window : {ui_->main, ui_->wall}) {
       window->set_approval_dialog_open(true);
       window->set_approval_remote_id(UiText(pending->remote_id));
+      window->set_approval_visible_remote_id(UiText(pending->visible_remote_id));
+      window->set_approval_temporary_remote_id(pending->temporary_remote_id);
       window->set_approval_controller_name(UiText(pending->display_name));
       window->set_approval_remaining_seconds(pending->remaining_seconds);
     }
@@ -16702,14 +16731,6 @@ constexpr std::string_view kSupportQueueTypes[] = {"", "general", "software", "h
 std::string_view SupportQueueTypeAt(int index) {
   if (index < 1 || index >= static_cast<int>(std::size(kSupportQueueTypes))) return {};
   return kSupportQueueTypes[index];
-}
-
-std::string_view SupportQueueTypeLabel(std::string_view type) {
-  if (type == "general") return "General";
-  if (type == "software") return "Software";
-  if (type == "hardware") return "Hardware";
-  if (type == "network") return "Network";
-  return {};
 }
 
 }  // namespace
@@ -16734,6 +16755,7 @@ void GuiApplication::SetSupportHelpRequested(bool requested) {
     {
       std::lock_guard lock(ui_->support_identity_mutex);
       ui_->support_identity_snapshot.queue_type = support_request_queue_type_;
+      ui_->support_identity_snapshot.user_name = settings_.LocalDisplayName();
     }
     auto request_config = support_config_;
     request_config.default_note = note;
@@ -16787,11 +16809,7 @@ void GuiApplication::SyncSupportModeUi() {
   snapshot.device_id = client_id_;
   snapshot.password = password_saved_;
   snapshot.host_name = GetHostName();
-  const char* user_env = std::getenv("USER");
-#ifdef _WIN32
-  if (!user_env || !user_env[0]) user_env = std::getenv("USERNAME");
-#endif
-  if (user_env && user_env[0]) snapshot.user_name = user_env;
+  snapshot.user_name = settings_.LocalDisplayName();
   snapshot.self_hosted = config_center_->IsSelfHosted();
   snapshot.gateway_host = snapshot.self_hosted
       ? config_center_->GetSignalServerHost()
@@ -16829,8 +16847,6 @@ void GuiApplication::SyncSupportModeUi() {
     status = call_home.status_text;
   }
   main->set_support_call_home_status(UiText(status));
-  main->set_support_assigned_queue(UiText(support_help_requested_
-      ? std::string(SupportQueueTypeLabel(call_home.queue_type)) : std::string{}));
   main->set_support_call_home_online(
       support_help_requested_ && call_home.state == CallHomeState::Online);
 }
@@ -16945,36 +16961,80 @@ void GuiApplication::PollSupportLaunch() {
         !ui_->batch_operations.empty() || SessionWorkPending();
   };
 
-  if (support_launch_redemption_.valid()) {
-    if (support_launch_redemption_.wait_for(0ms) != std::future_status::ready) return;
-    auto result = support_launch_redemption_.get();
-    auto queue_config = std::exchange(support_launch_queue_config_, std::nullopt);
-    if (queue_config && *queue_config != std::pair(config_center_->GetSupportCallHomeUrl(),
-                                                   config_center_->GetSupportCallHomeToken())) {
+  if (support_launch_redemption_.valid() || support_launch_target_) {
+    const auto finish = [this] {
+      CancelSupportIdentity();
+      support_launch_target_.reset();
+      support_launch_queue_config_.reset();
+      support_launch_url_.clear();
+    };
+    if (support_launch_redemption_.valid()) {
+      if (support_launch_redemption_.wait_for(0ms) != std::future_status::ready) return;
+      auto result = support_launch_redemption_.get();
+      const bool queue = support_launch_queue_config_.has_value();
+      if (result.error == SupportLaunchError::Expired) {
+        finish();
+        LOG_INFO("Support queue launch request expired or already used");
+        report(queue ? "This support request is no longer available in your queue."
+                     : "This support link has expired or has already been used. Open a new link from the queue.");
+        return;
+      }
+      if (result.error != SupportLaunchError::None) {
+        finish();
+        report(queue ? "CrossDesk could not start this support request."
+                     : "This support link is unavailable. Open a new link from the queue.");
+        return;
+      }
+      support_launch_target_ = std::move(result.target);
+    }
+    if (support_launch_url_ != config_center_->GetSupportCallHomeUrl() ||
+        (support_launch_queue_config_ &&
+         support_launch_queue_config_->second != config_center_->GetSupportCallHomeToken())) {
+      finish();
       report("The support queue settings changed. Open the queue to try again.");
       return;
     }
-    if (result.error == SupportLaunchError::Expired) {
-      LOG_INFO("Support queue launch request expired or already used");
-      report(queue_config ? "This support request is no longer available in your queue."
-                          : "This support link has expired or has already been used. Open a new link from the queue.");
+    if (!IdConnectionsAllowed() || !config_center_->HasValidSignalingProxy()) {
+      finish();
+      report("Device ID connections are unavailable in this CrossDesk configuration.");
       return;
     }
-    if (result.error != SupportLaunchError::None) {
-      report(queue_config ? "CrossDesk could not start this support request."
-                          : "This support link is unavailable. Open a new link from the queue.");
+    if (busy() || settings_.HasPendingPasswordChange()) {
+      const bool queue = support_launch_queue_config_.has_value();
+      finish();
+      report(queue ? "CrossDesk is busy. Open the queue to try again."
+                   : "CrossDesk is busy. Open a new support link when it is available.");
       return;
     }
-    if (busy()) {
-      report(queue_config ? "CrossDesk is busy with another session. Try again after it ends."
-                          : "CrossDesk is busy with another session. Open a new support link after it ends.");
+    const auto& pending = *support_launch_target_;
+    const auto gateway = SignalServer::Parse(pending.gateway_host, pending.gateway_port);
+    if (!pending.self_hosted || !gateway) {
+      finish();
+      report("The support connection has an invalid gateway.");
       return;
     }
-    auto& target = result.target;
+    const auto identity = PollSupportIdentity(*gateway);
+    if (identity == SwitchState::Connecting) return;
+    if (identity != SwitchState::Idle) {
+      const bool timed_out = support_identity_trial_ &&
+          std::chrono::steady_clock::now() >= support_identity_deadline_;
+      finish();
+      if (timed_out) {
+        report("Registration with the support gateway timed out. Open a new support link to try again.");
+      } else if (identity == SwitchState::Tls) {
+        report("CrossDesk could not verify the support gateway certificate. Open a new support link to try again.");
+      } else if (identity == SwitchState::Storage) {
+        report("CrossDesk could not store its support gateway identity.");
+      } else {
+        report("CrossDesk could not register with the support gateway. Open a new support link to try again.");
+      }
+      return;
+    }
+    auto target = std::move(*support_launch_target_);
+    finish();
     ShowMainWindow();
-    if (target.device_id == client_id_ ||
-        ConnectTo(target.device_id, target.password.c_str(), false, true, {},
-                  target.gateway_host, target.gateway_port, target.self_hosted) != 0) {
+    if (ConnectTo(target.device_id, target.password.c_str(), false, true, {.support_queue = true},
+                  gateway->host, gateway->port, true) != 0) {
       report("CrossDesk could not start the support connection.");
     }
     return;
@@ -16991,9 +17051,9 @@ void GuiApplication::PollSupportLaunch() {
     report("CrossDesk is busy with another session. Open the support link after it ends.");
     return;
   }
-  const auto url = config_center_->GetSupportCallHomeUrl();
+  support_launch_url_ = config_center_->GetSupportCallHomeUrl();
   support_launch_redemption_ = std::async(std::launch::async,
-      [ticket = std::move(*ticket), url] {
+      [ticket = std::move(*ticket), url = support_launch_url_] {
         try {
           return RedeemSupportLaunch(ticket, url);
         } catch (const std::exception&) {
@@ -17012,8 +17072,9 @@ void GuiApplication::ConnectSupportQueueDevice(const std::string& device_id) {
   const auto target = std::find_if(support_queue_entries_.begin(), support_queue_entries_.end(),
       [&](const SupportQueueEntry& entry) { return entry.device_id == device_id; });
   if (target == support_queue_entries_.end()) return;
-  if (!IdConnectionsAllowed() || target->device_id == client_id_ || !target->launch_available ||
-      support_launch_redemption_.valid() || server_switching_ || lan_connecting_ ||
+  if (!IdConnectionsAllowed() || !target->launch_available ||
+      support_launch_redemption_.valid() || support_launch_target_ ||
+      server_switching_ || lan_connecting_ ||
       show_connection_status_window_ || !ui_->batch_operations.empty() || SessionWorkPending()) {
     offline_warning_text_ = "CrossDesk cannot start this support connection.";
     show_offline_warning_window_ = true;
@@ -17021,6 +17082,7 @@ void GuiApplication::ConnectSupportQueueDevice(const std::string& device_id) {
   }
   const auto entry = *target;
   support_launch_queue_config_ = support_queue_config_;
+  support_launch_url_ = support_queue_config_.first;
   ui_->main->set_support_queue_open(false);
   PollSupportQueue();
   support_launch_redemption_ = std::async(std::launch::async,
@@ -17169,6 +17231,8 @@ void GuiApplication::Cleanup() {
   support_call_home_.Stop();
   if (support_queue_poll_.valid()) support_queue_poll_.wait();
   if (support_launch_redemption_.valid()) support_launch_redemption_.wait();
+  CancelSupportIdentity();
+  if (support_identity_cleanup_.valid()) support_identity_cleanup_.wait();
 #if _WIN32
   JoinWindowsServiceActionThread();
 #endif

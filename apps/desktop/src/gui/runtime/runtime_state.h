@@ -249,6 +249,8 @@ struct ConnectionState {
   std::unordered_set<std::string> cursor_image_controllers_;
   struct ControllerHost {
     std::string name;
+    std::string display_name;
+    const std::string& DisplayName() const { return display_name.empty() ? name : display_name; }
     HostPlatform platform = HostPlatform::Unknown;
 #ifdef __APPLE__
     std::optional<bool> advertised_key_events;

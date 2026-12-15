@@ -183,6 +183,8 @@ class ConfigCenter {
   int SetKeepAwakeMode(KeepAwakeMode mode);
   int SetTrustedDevicesOnly(bool enabled);
   int SetRequireHostApproval(bool enabled);
+  int SetLocalDisplayName(const std::string& name);
+  std::string GetLocalDisplayName() const;
   int SetSupportCallHomeUrl(const std::string& url);
   int SetSupportCallHomeToken(const std::string& token);
   int SetSaveRemotePreviews(bool enabled);
@@ -364,6 +366,7 @@ class ConfigCenter {
   std::atomic<bool> roughtime_enabled_{false};
   std::atomic<bool> trusted_devices_only_{false};
   std::atomic<bool> require_host_approval_{false};
+  std::string local_display_name_;
   std::string support_call_home_url_;
   std::string support_call_home_token_;
   std::atomic<bool> save_remote_previews_{true};

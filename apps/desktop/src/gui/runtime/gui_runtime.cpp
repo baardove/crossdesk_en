@@ -442,6 +442,41 @@ bool GuiRuntime::UpdateNetworkTime() {
   return !enabled || network_time_ == NetworkTimeStatus::Ready;
 }
 
+void GuiRuntime::ConfigureIdPeerParams(MiniRtcParams& params) const {
+  // MiniRTC selects the available hardware backend and falls back to software.
+  params.hardware_acceleration = true;
+#if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__)) || defined(__APPLE__)
+  // Retain decoder textures or pooled planes for presentation. Snapshots and
+  // renderers without native interop can still request packed CPU NV12.
+  params.native_video_output = true;
+#else
+  params.native_video_output = false;
+#endif
+  params.turn_mode = static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
+  params.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
+  params.relay_start_bitrate_bps = config_center_->GetRelayStartBitrateBps();
+  params.disable_receiver_padding_probing =
+      config_center_->IsReceiverPaddingProbingDisabled();
+  params.enable_srtp = config_center_->IsEnableSrtp();
+  params.desktop_encoding_mode = config_center_->GetDesktopEncodingMode();
+  params.video_content_type = MiniRtcVideoContentTypeScreenContent;
+  // Bootstrap outgoing media with fixed defaults. Live overrides come only
+  // from the authorized controller and apply to its connection on this host.
+  params.video_quality = MiniRtcVideoQualityHigh;
+  params.video_frame_rate = 60;
+  params.video_degradation_preference =
+      MiniRtcVideoDegradationPreferenceMaintainResolution;
+  params.on_receive_video_buffer = nullptr;
+  params.on_receive_audio_buffer = PeerEventHandler::OnReceiveAudioBuffer;
+  params.on_receive_data_buffer = PeerEventHandler::OnReceiveDataBuffer;
+
+  params.on_signal_status = PeerEventHandler::OnSignalStatus;
+  params.on_signal_message = PeerEventHandler::OnSignalMessage;
+  params.on_signal_exchange = PeerEventHandler::OnSignalExchange;
+  params.on_connection_status = PeerEventHandler::OnConnectionStatus;
+  params.on_net_status_report = PeerEventHandler::OnNetStatusReport;
+}
+
 int GuiRuntime::CreateConnectionPeer() {
   if (!managed_host_frontend_ && server_switching_) return 0;
   // A managed GUI uses the service registration for its cloud endpoint.
@@ -552,39 +587,8 @@ int GuiRuntime::CreateConnectionPeer() {
           sizeof(params_.signal_server_ip) - 1);
   params_.signal_server_ip[sizeof(params_.signal_server_ip) - 1] = '\0';
   params_.signal_server_port = signal_server_port;
-  // MiniRTC selects the available hardware backend and falls back to software.
-  params_.hardware_acceleration = true;
-#if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__)) || defined(__APPLE__)
-  // Retain decoder textures or pooled planes for presentation. Snapshots and
-  // renderers without native interop can still request packed CPU NV12.
-  params_.native_video_output = true;
-#else
-  params_.native_video_output = false;
-#endif
+  ConfigureIdPeerParams(params_);
   preferred_video_codec_ = config_center_->GetPreferredVideoCodec();
-  params_.turn_mode = static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
-  params_.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
-  params_.relay_start_bitrate_bps = config_center_->GetRelayStartBitrateBps();
-  params_.disable_receiver_padding_probing =
-      config_center_->IsReceiverPaddingProbingDisabled();
-  params_.enable_srtp = config_center_->IsEnableSrtp();
-  params_.desktop_encoding_mode = config_center_->GetDesktopEncodingMode();
-  params_.video_content_type = MiniRtcVideoContentTypeScreenContent;
-  // Bootstrap outgoing media with fixed defaults. Live overrides come only
-  // from the authorized controller and apply to its connection on this host.
-  params_.video_quality = MiniRtcVideoQualityHigh;
-  params_.video_frame_rate = 60;
-  params_.video_degradation_preference =
-      MiniRtcVideoDegradationPreferenceMaintainResolution;
-  params_.on_receive_video_buffer = nullptr;
-  params_.on_receive_audio_buffer = PeerEventHandler::OnReceiveAudioBuffer;
-  params_.on_receive_data_buffer = PeerEventHandler::OnReceiveDataBuffer;
-
-  params_.on_signal_status = PeerEventHandler::OnSignalStatus;
-  params_.on_signal_message = PeerEventHandler::OnSignalMessage;
-  params_.on_signal_exchange = PeerEventHandler::OnSignalExchange;
-  params_.on_connection_status = PeerEventHandler::OnConnectionStatus;
-  params_.on_net_status_report = PeerEventHandler::OnNetStatusReport;
 
   params_.user_data = peer_events_.get();
 

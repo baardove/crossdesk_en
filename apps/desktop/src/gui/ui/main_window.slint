@@ -687,7 +687,9 @@ export component MainWindow inherits Window {
         root.custom-titlebar && !root.gallery-fullscreen ? LinuxTitlebarStyle.height : 0px;
     out property <length> minimum-window-width: root.support-mode ? (root.support-ai-open ? 780px : 440px) : 640px;
     out property <length> minimum-window-height:
-        (root.support-mode ? (root.support-queue-enabled ? 490px : 430px) : root.gallery-mode ? 448px : 472px) + root.titlebar-height;
+        (root.support-mode ? (root.support-queue-enabled ? 548px : 474px)
+            + (root.support-display-name-save-failed ? 24px : 0px)
+            : root.gallery-mode ? 448px : 472px) + root.titlebar-height;
     private property <length> wayland-corner-radius: 12px;
     in property <[ControllerEntry]> controllers;
     in-out property <int> selected-controller: 0;
@@ -1141,6 +1143,12 @@ export component MainWindow inherits Window {
     callback windows-service-action(string);
 
     in property <bool> support-mode: false;
+    in property <string> display-name-placeholder;
+    in-out property <string> support-display-name;
+    in property <bool> support-display-name-save-failed;
+    in-out property <string> local-display-name-draft;
+    in-out property <bool> local-display-name-edited;
+    callback save-support-display-name();
     in property <string> support-title: "CrossDesk Support";
     in property <string> support-subtitle: "Share this session with your support technician";
     in property <string> support-call-home-status: "";
@@ -1165,7 +1173,6 @@ export component MainWindow inherits Window {
     callback support-ai-toggle-mute;
     in-out property <string> support-note: "";
     in-out property <int> support-queue-type-index: 0;
-    in property <string> support-assigned-queue;
     in property <bool> support-description-nonblank: false;
     private property <bool> support-description-valid: root.support-note.character-count <= 256;
     private property <bool> support-can-request: root.support-description-valid &&
@@ -1178,6 +1185,8 @@ export component MainWindow inherits Window {
 
     in property <bool> approval-dialog-open: false;
     in property <string> approval-remote-id: "";
+    in property <string> approval-visible-remote-id: "";
+    in property <bool> approval-temporary-remote-id: false;
     in property <string> approval-controller-name: "";
     in property <int> approval-remaining-seconds: 60;
     callback respond-host-approval(string, bool);
@@ -2182,7 +2191,7 @@ export component MainWindow inherits Window {
                     }
 
                     if root.support-call-home-status != "": FlatSurface {
-                        height: 28px;
+                        height: 42px;
                         border-radius: UiRadius.control;
                         background: root.support-call-home-online ? #ecfdf5 : #f8fafc;
                         outline-color: root.support-call-home-online ? #86efac : UiSurface.edge;
@@ -2197,7 +2206,7 @@ export component MainWindow inherits Window {
                                 text: root.support-call-home-status;
                                 font-size: 11px; font-weight: 500;
                                 color: root.support-call-home-online ? #166534 : #475569;
-                                vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                                vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1;
                             }
                         }
                     }
@@ -2262,6 +2271,26 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    HorizontalLayout {
+                        height: 28px;
+                        spacing: 10px;
+                        Text {
+                            text: "Your display name";
+                            font-size: 12px; color: WorkbenchStyle.text;
+                            vertical-alignment: center;
+                        }
+                        RoundedLineEdit {
+                            height: 28px; horizontal-stretch: 1;
+                            placeholder-text: root.display-name-placeholder;
+                            text <=> root.support-display-name;
+                            edited => { root.save-support-display-name(); }
+                        }
+                    }
+                    if root.support-display-name-save-failed: Text {
+                        text: "Could not save your display name. Try again.";
+                        font-size: 11px; color: UiSurface.error; wrap: word-wrap;
+                    }
+
                     if root.support-queue-enabled: VerticalLayout {
                         spacing: 5px;
                         HorizontalLayout {
@@ -2278,10 +2307,6 @@ export component MainWindow inherits Window {
                                 enabled: !root.support-requested;
                                 accessible-label: "Suggested queue";
                             }
-                        }
-                        if root.support-requested && root.support-assigned-queue != "": Text {
-                            text: "Assigned queue: " + root.support-assigned-queue;
-                            font-size: 12px; font-weight: 600; color: WorkbenchStyle.text;
                         }
                         HorizontalLayout {
                             Text {
@@ -4623,7 +4648,17 @@ export component MainWindow inherits Window {
                         spacing: 14px;
                         SettingsGroup {
                             title: GalleryStrings.texts[114];
-                            rows: 3 + (root.slint-backend-options.length > 0 ? 1 : 0) + (root.immersive-fullscreen-available ? 1 : 0);
+                            rows: 4 + (root.slint-backend-options.length > 0 ? 1 : 0) + (root.immersive-fullscreen-available ? 1 : 0);
+                            SettingsRow {
+                                label: "Your display name"; label-reserve: 224px;
+                                RoundedLineEdit {
+                                    x: parent.width - self.width - 12px; y: 4px;
+                                    width: 212px; height: 28px;
+                                    placeholder-text: root.display-name-placeholder;
+                                    text <=> root.local-display-name-draft;
+                                    edited => { root.local-display-name-edited = true; }
+                                }
+                            }
                             SettingsRow {
                                 label: UiStrings.language; divider: true;
                                 SettingsSelect { x: parent.width - 192px; y: 4px; width: 180px; model: root.language-options; current-index <=> root.language-index; }
@@ -6492,7 +6527,7 @@ export component MainWindow inherits Window {
             background: #ffffff;
             outline-color: #cbd5e1;
             approval-layout := VerticalLayout {
-                x: 18px; y: 18px;
+                x: 18px; y: 18px; height: self.preferred-height;
                 width: parent.width - 36px;
                 spacing: 12px;
                 HorizontalLayout {
@@ -6518,12 +6553,20 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                Text {
-                    text: (root.approval-controller-name != "" && root.approval-controller-name != root.approval-remote-id
-                        ? root.approval-controller-name + " (ID: " + root.approval-remote-id + ")"
-                        : "Remote ID " + root.approval-remote-id)
-                        + " wants to view and control your screen.";
-                    font-size: 12.5px; color: #334155; wrap: word-wrap;
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: root.approval-controller-name == ""
+                            ? "This device wants to view and control your screen."
+                            : root.approval-controller-name + " wants to view and control your screen.";
+                        font-size: 12.5px; color: #334155; wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.approval-visible-remote-id == ""
+                            ? "Remote ID unavailable"
+                            : (root.approval-temporary-remote-id ? "Session ID " : "Remote ID ") + root.approval-visible-remote-id;
+                        font-size: 12.5px; color: #334155; wrap: word-wrap;
+                    }
                 }
                 HorizontalLayout {
                     spacing: 10px; height: 34px;

@@ -107,7 +107,8 @@ export component SupportQueueView inherits WorkbenchCard {
                                 horizontal-stretch: 1;
                                 spacing: 4px;
                                 Text {
-                                    text: item.host-name != "" ? item.host-name : item.device-id;
+                                    text: item.user-name != "" ? item.user-name
+                                        : item.host-name != "" ? item.host-name : item.device-id;
                                     font-size: 13px;
                                     font-weight: 600;
                                     color: WorkbenchStyle.text;
@@ -115,7 +116,7 @@ export component SupportQueueView inherits WorkbenchCard {
                                 }
                                 Text {
                                     text: "ID " + item.device-id
-                                        + (item.user-name != "" ? " · " + item.user-name : "")
+                                        + (item.user-name != "" && item.host-name != "" ? " · " + item.host-name : "")
                                         + (item.platform != "" ? " · " + item.platform : "")
                                         + (item.gateway-label != "" ? " · " + item.gateway-label : "");
                                     font-size: 12px;

@@ -126,6 +126,48 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
                "Closing local menus must restore remote input");
 }
 
+bool VerifySupportNames(RenderTestPlatform& platform) {
+  auto main = CreateMainWindow();
+  auto& screen = *platform.adapter;
+  main->set_support_mode(true);
+  main->set_support_queue_enabled(true);
+  main->set_support_display_name("Alex");
+  main->window().set_size(slint::LogicalSize({main->get_minimum_window_width(),
+                                              main->get_minimum_window_height()}));
+  main->show();
+  const auto snapshot = [&](const std::string& label) {
+    screen.Settle();
+    if (const char* prefix = std::getenv("CROSSDESK_SUPPORT_UI_SNAPSHOT")) {
+      std::ofstream out(std::string(prefix) + label + ".ppm", std::ios::binary);
+      out << "P6\n" << screen.extent.width << ' ' << screen.extent.height << "\n255\n";
+      for (const auto pixel : screen.pixels) { out.put(pixel.r); out.put(pixel.g); out.put(pixel.b); }
+    }
+  };
+  snapshot("request");
+  main->set_support_requested(true);
+  main->set_support_call_home_online(true);
+  main->set_support_call_home_status("You are in the queue: Software - you are number 2 in the line.");
+  snapshot("waiting");
+  main->set_approval_remote_id("C-123456789");
+  main->set_approval_visible_remote_id("123456789");
+  main->set_approval_remaining_seconds(54);
+  main->set_approval_dialog_open(true);
+  screen.Settle();
+  const auto unnamed = screen.Region(60, 210, 320, 110);
+  main->set_approval_controller_name("Bård");
+  snapshot("approval");
+  if (!Check(unnamed != screen.Region(60, 210, 320, 110),
+             "The approval prompt must update when the name arrives")) return false;
+  std::string declined, accepted;
+  main->on_respond_host_approval([&](slint::SharedString key, bool accept) {
+    (accept ? accepted : declined) = std::string(key);
+  });
+  screen.Click(91, main->get_minimum_window_height() / 2 + 46);
+  if (!Check(declined == "C-123456789", "Decline must address the original connection")) return false;
+  screen.Click(190, main->get_minimum_window_height() / 2 + 46);
+  return Check(accepted == "C-123456789", "Accept must address the original connection");
+}
+
 bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   auto main = CreateMainWindow();
   auto& screen = *platform.adapter;
@@ -158,14 +200,18 @@ bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   if (!Check(main->get_settings_tab() == 1, "Settings tabs must switch without pointer movement")) return false;
   screen.Click(width / 2 - 87, settings_y + 76, 4);
   if (!Check(main->get_settings_tab() == 0, "Settings tabs must switch back immediately")) return false;
-  // The first row uses the same CompactComboBox as codec/capture settings.
+  // Edit the display name before opening the language dropdown in the next row.
+  screen.Click(width / 2 + 100, settings_y + 150);
+  screen.Key("A");
+  if (!Check(main->get_local_display_name_edited() && main->get_local_display_name_draft() == "A",
+             "The display name in Settings must be editable")) return false;
   const int combo_x = int(width / 2 + 100);
-  const int combo_y = int(settings_y + 150);
+  const int combo_y = int(settings_y + 186);
   constexpr int option_height = 23, popup_padding = 4;
   const int language_count = int(main->get_language_options()->row_count());
   const int popup_height = language_count * option_height + 2 * popup_padding;
   // A full language list is shifted up to stay within the minimum-size window.
-  const int popup_y = std::min(int(settings_y + 168), int(height) - popup_height);
+  const int popup_y = std::min(int(settings_y + 204), int(height) - popup_height);
   const int popup_sample_y = popup_y + 2 * option_height + 2 * popup_padding;
   const auto combo_closed = screen.Region(combo_x - 35, popup_sample_y, 60, 60);
   screen.Click(combo_x, combo_y);
@@ -181,7 +227,7 @@ bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   // Existing popup rows must not remain actionable after that transition.
   const auto backend_options = main->get_slint_backend_options();
   const bool has_backend_options = backend_options && backend_options->row_count() > 0;
-  const int general_rows = 3 + has_backend_options + main->get_immersive_fullscreen_available();
+  const int general_rows = 4 + has_backend_options + main->get_immersive_fullscreen_available();
   const int codec_y = int(settings_y + 188) + general_rows * 36;
   const int codec_popup_y = codec_y + 18;
   const auto codec_closed = screen.Region(combo_x - 20, codec_popup_y + 4, 40, 60);
@@ -430,6 +476,7 @@ int main() {
   auto platform = std::make_unique<RenderTestPlatform>();
   auto* backend = platform.get();
   slint::platform::set_platform(std::move(platform));
+  if (!VerifySupportNames(*backend)) return 7;
   if (!VerifyStreamPopups(*backend)) return 1;
   if (!VerifyWorkbenchPopups(*backend)) return 2;
   if (!VerifyGalleryPopups(*backend)) return 3;

@@ -9,6 +9,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -76,7 +77,10 @@ struct CallHomeStatus {
   std::string last_error;
   int64_t last_checkin_epoch = 0;
   std::string queue_type;
+  int queue_position = 0;
 };
+
+std::string_view SupportQueueTypeLabel(std::string_view type);
 
 bool HasSupportCliFlag(int argc, char* argv[]);
 bool ParseSupportConfigJson(const std::string& json_text, SupportConfig& config);
@@ -110,6 +114,8 @@ class SupportCallHomeClient {
   static std::string BuildCheckinPayload(const SupportHostIdentity& identity,
                                          const std::string& note,
                                          bool require_approval);
+  static CallHomeStatus ParseCheckinResponse(const std::string& body,
+                                             int64_t now_epoch);
   static bool ParseQueueResponse(const std::string& body,
                                  std::vector<SupportQueueEntry>& entries_out,
                                  std::string& error_out);

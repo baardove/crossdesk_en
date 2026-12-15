@@ -76,8 +76,8 @@ class SupportQueueStore:
         if not 1 <= gateway_port <= 65535:
             raise ValueError("invalid_gateway_port")
 
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             self._prune_locked(now)
             existing = self._entries.get(device_id)
             if existing and not hmac.compare_digest(existing["request_id"], request_id):
@@ -120,7 +120,14 @@ class SupportQueueStore:
                 "last_seen": now,
             }
             self._entries[device_id] = record
-            return dict(record)
+            queued = self._ordered_entries_locked((queue_type,))
+            return dict(record, queue_position=queued.index(record) + 1)
+
+    def _ordered_entries_locked(self, queue_types: tuple[str, ...]) -> list[dict[str, Any]]:
+        return sorted(
+            (item for item in self._entries.values() if item["queue_type"] in queue_types),
+            key=lambda item: item["first_seen"],
+        )
 
     def remove(self, device_id: str, request_id: str) -> bool:
         with self._lock:
@@ -153,11 +160,8 @@ class SupportQueueStore:
         with self._lock:
             now = time.monotonic()
             self._prune_locked(now)
-            ordered = sorted(self._entries.values(), key=lambda item: item["first_seen"])
             requests = []
-            for item in ordered:
-                if item["queue_type"] not in queue_types:
-                    continue
+            for item in self._ordered_entries_locked(queue_types):
                 entry = self._queue_entry(item, now)
                 if panel:
                     del entry["password"]
@@ -357,7 +361,12 @@ def make_handler(store: SupportQueueStore, client_token: str, tech_token: str,
             try:
                 if route == "checkin":
                     entry = store.upsert(payload, self._request_id())
-                    result = {"ok": True, "device_id": entry["device_id"], "queue_type": entry["queue_type"]}
+                    result = {
+                        "ok": True,
+                        "device_id": entry["device_id"],
+                        "queue_type": entry["queue_type"],
+                        "queue_position": entry["queue_position"],
+                    }
                 else:
                     result = ai_routes[route](payload)
             except AIError as exc:

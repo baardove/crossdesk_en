@@ -293,6 +293,41 @@ class SupportTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     make_handler(self.store, "write-only", "technician", queue_tokens=tokens)
 
+    def test_checkin_position_matches_assigned_panel_queue(self):
+        root = "/api/v1/support"
+
+        def checkin(device_id, queue_type, owner):
+            status, response = self.request(
+                "POST", root + "/checkin", token="write-only", owner=owner * 64,
+                payload={"device_id": device_id, "password": "Q5Ab63", "queue_type": queue_type},
+            )
+            self.assertEqual(200, status)
+            return response
+
+        def network_panel():
+            status, response = self.request("GET", root + "/panel", token="network-tech")
+            self.assertEqual(200, status)
+            return response["requests"]
+
+        first, second, third = "123456789", "123456788", "123456787"
+        with patch("server.time.monotonic", return_value=10):
+            self.assertEqual(1, checkin(first, "network", "a")["queue_position"])
+        with patch("server.time.monotonic", return_value=20):
+            self.assertEqual(2, checkin(second, "network", "b")["queue_position"])
+            self.assertEqual(1, checkin(third, "software", "c")["queue_position"])
+            software_request = self.store.list_queue(panel=True, queue_types=("software",))[0]
+            self.assertTrue(self.store.reassign(third, software_request["request_ref"],
+                                                "network", ("software",)))
+        with patch("server.time.monotonic", return_value=30):
+            self.assertEqual({
+                "ok": True, "device_id": third, "queue_type": "network", "queue_position": 3,
+            }, checkin(third, "software", "c"))
+            self.assertEqual([first, second, third], [item["device_id"] for item in network_panel()])
+            self.assertEqual(2, checkin(second, "network", "b")["queue_position"])
+        with patch("server.time.monotonic", return_value=46):
+            self.assertEqual(2, checkin(third, "software", "c")["queue_position"])
+            self.assertEqual([second, third], [item["device_id"] for item in network_panel()])
+
     def test_queue_ttl(self):
         with patch("server.time.monotonic", return_value=10):
             self.store.upsert({"device_id": "123456789", "password": "Q5Ab63"}, "a" * 64)

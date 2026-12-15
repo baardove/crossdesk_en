@@ -114,16 +114,19 @@ struct RemoteSession {
     bool background = false;
     bool view_only = false;
     bool temporary_password = false;
+    bool support_queue = false;
   };
 
   explicit RemoteSession(StartMode mode)
-      : wall_managed_(mode.background),
+      : support_queue_(mode.support_queue),
+        wall_managed_(mode.background),
         enable_mouse_control_(!mode.background && !mode.view_only),
         audio_capture_button_pressed_(!mode.background),
         view_only_(mode.view_only),
         control_mouse_(!mode.background && !mode.view_only),
         stream_window_open_(!mode.background) {}
 
+  const bool support_queue_;
   std::shared_ptr<Thumbnail> history_store_;
   uint64_t history_generation_ = 0;
   uint64_t history_password_revision_ = 0;
@@ -280,6 +283,7 @@ struct RemoteSession {
   std::atomic<bool> frame_dirty_{true};
   std::atomic<bool> stream_window_open_{true};
   std::string remote_host_name_;
+  std::string remote_display_name_;
   // Host metadata and dismissal state belong to this connection and are
   // protected by remote_version_mutex_.
   std::mutex remote_version_mutex_;

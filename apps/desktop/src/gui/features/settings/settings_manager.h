@@ -25,6 +25,10 @@ public:
   int Save();
   int Load();
   std::string ActiveIdentity() const;
+  std::string LocalDisplayName() const;
+  std::string ConfiguredDisplayName() const;
+  static std::string DefaultDisplayName();
+  bool SetLocalDisplayName(const std::string& name);
   bool ApplyHostIdentity(const std::string& identity, bool self_hosted);
 
   void UpgradeHistory();
@@ -49,6 +53,8 @@ public:
   // callbacks are matched against the identity used by the replacement peer.
   bool ActivateCachedPublicIdentity();
   std::string ServerIdentity(const std::string& key) const;
+  std::string BoundServerIdentity(const std::string& key) const;
+  bool BindSupportServerIdentity(const std::string& key, const std::string& identity);
   std::string UnassignedIdentity() const;
   bool HasPendingPasswordChange() const;
   bool CheckServerStorage() const;

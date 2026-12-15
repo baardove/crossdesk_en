@@ -1,6 +1,7 @@
 #include <SDL3/SDL_timer.h>
 
 #include "runtime/peer_event_handler.h"
+#include "runtime/peer_display_name.h"
 
 #include <app_version.h>
 #include <protocol_version.h>
@@ -571,6 +572,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
   }
 
   if (remote_action.type == ControlType::host_infomation) {
+    const auto display_name = source_id == runtime->control_data_label_
+        ? ReadPeerDisplayName(preview_json.is_object() ? preview_json : GuiRuntime::ParseLargeHostInfo(data, size))
+        : std::string{};
     if (viewer && source_id == kControlStream)
       viewer->supports_voice_call_.store(remote_action.i.supports_voice_call);
     if (source_id == runtime->control_data_label_ || source_id == kWebControlStream) {
@@ -607,6 +611,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
       if (props && source_id == props->control_data_label_) {
         std::lock_guard lock(props->remote_version_mutex_);
         props->remote_host_info_received_ = true;
+        props->remote_display_name_ = display_name;
         props->lock_on_disconnect_ = remote_action.lock_on_disconnect;
         props->other_controllers_connected_ = remote_action.other_controllers_connected;
         props->wayland_share_ended_ = remote_action.i.wayland_share_ended;
@@ -780,8 +785,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
         std::unique_lock lock(runtime->connection_status_mutex_);
         auto& host = runtime->controller_hosts_[remote_id];
         host.name = host_name;
-        if (source_id == runtime->control_data_label_)
+        if (source_id == runtime->control_data_label_) {
+          host.display_name = display_name;
           host.platform = remote_action.i.platform;
+        }
         if (handler->incoming_history_) {
           auto& history = runtime->controller_history_[remote_id];
           auto& record = history.record;

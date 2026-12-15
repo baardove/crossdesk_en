@@ -268,7 +268,8 @@ void GuiRuntime::HandlePendingRejoins() {
     // cache (for example, a newly added DeskHub device). A failed presence
     // probe has no auth callback and would leave the prompt validating forever.
     ConnectTo(props->remote_id_, props->remote_password_, props->remember_password_, true,
-              {props->wall_managed_.load(), props->view_only_.load(), props->used_temporary_password_},
+              {props->wall_managed_.load(), props->view_only_.load(), props->used_temporary_password_,
+               props->support_queue_},
               props->gateway_host_, props->gateway_port_, props->gateway_self_hosted_);
   }
 }
@@ -1165,7 +1166,14 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
 
   if (!exists) {
     MiniRtcPeerPtr* peer_to_init = nullptr;
-    std::string local_id;
+    std::string local_id = "C-" + std::string(client_id_);
+    if (mode.support_queue) {
+      const auto gateway = SignalServer::Parse(effective_gw_host, effective_gw_port);
+      if (!explicit_gw || !effective_gw_self_hosted || !gateway) return -1;
+      const auto identity = settings_.BoundServerIdentity(gateway->Key());
+      if (identity.empty() || identity.compare(0, 9, remote_id) == 0) return -1;
+      local_id = "C-" + identity.substr(0, 9);
+    }
 
     {
       std::unique_lock unique_lock(remote_sessions_mutex_);
@@ -1177,7 +1185,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
             : thumbnail_;
         props->history_generation_ = props->history_store_->RecordGeneration(remote_id);
         props->history_password_revision_ = props->history_store_->PasswordRevision(remote_id);
-        props->local_id_ = "C-" + std::string(client_id_);
+        props->local_id_ = local_id;
         props->remote_id_ = remote_id;
         props->gateway_host_ = effective_gw_host;
         props->gateway_port_ = effective_gw_port;
@@ -1185,21 +1193,23 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         InitializeViewerPreferences(*props, nlohmann::json::array({"signal",
             effective_gw_host, effective_gw_port,
             remote_id}).dump());
-        memcpy(&props->params_, &params_, sizeof(MiniRtcParams));
-        if (explicit_gw) {
-          strncpy(props->params_.signal_server_ip, effective_gw_host.c_str(),
-                  sizeof(props->params_.signal_server_ip) - 1);
-          props->params_.signal_server_ip[sizeof(props->params_.signal_server_ip) - 1] = '\0';
-          props->params_.signal_server_port = effective_gw_port;
+        // An explicit gateway viewer can start before any registration peer exists.
+        props->params_ = {};
+        ConfigureIdPeerParams(props->params_);
+        strncpy(props->params_.signal_server_ip, effective_gw_host.c_str(),
+                sizeof(props->params_.signal_server_ip) - 1);
+        props->params_.signal_server_port = effective_gw_port;
+        if (explicit_gw)
           LOG_INFO("Connecting to [{}] via stored gateway {}:{}", remote_id,
                    effective_gw_host, effective_gw_port);
-        }
         props->params_.user_id = props->local_id_.c_str();
         props->params_.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
         props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
         props->peer_events_->BindIdViewer(remote_id);
         props->params_.user_data = props->peer_events_.get();
-        props->peer_ = config_center_->CreateIdPeer(&props->params_, dll_log_path_.c_str(), preferred_video_codec_);
+        props->peer_ = config_center_->CreateIdPeer(
+            &props->params_, dll_log_path_.c_str(), config_center_->GetPreferredVideoCodec(),
+            effective_gw_self_hosted);
 
         props->connection_status_.store(MiniRtcConnectionConnecting);
         if (!background) show_connection_status_window_ = true;
@@ -1229,7 +1239,6 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->connection_status_.store(MiniRtcConnectionConnecting);
 
         peer_to_init = props->peer_;
-        local_id = props->local_id_;
       }
     }
 

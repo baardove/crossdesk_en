@@ -134,6 +134,40 @@ bool CheckWireLayout(const std::filesystem::path& repo_root) {
   return ok;
 }
 
+bool CheckIndependentViewerPeerSetup(const std::filesystem::path& repo_root) {
+  const auto runtime = repo_root / "apps/desktop/src/gui/runtime";
+  const std::string connection = ReadFile(runtime / "connection_runtime.cpp");
+  const auto setup = connection.find("ConfigureIdPeerParams(props->params_)");
+  const auto create = connection.find("config_center_->CreateIdPeer(");
+  if (setup == std::string::npos || create == std::string::npos || setup >= create) {
+    std::cerr << "ID viewer must configure its RTC parameters before creating the peer\n";
+    return false;
+  }
+
+  // An explicit gateway viewer can start without a registration peer.
+  const std::string registration = ReadFile(runtime / "gui_runtime.cpp");
+  const auto defaults = registration.find("void GuiRuntime::ConfigureIdPeerParams(");
+  const auto registration_start = registration.find("int GuiRuntime::CreateConnectionPeer()");
+  if (defaults == std::string::npos || registration_start == std::string::npos ||
+      defaults >= registration_start) {
+    std::cerr << "missing shared ID peer configuration\n";
+    return false;
+  }
+  const auto callbacks = std::string_view(registration).substr(defaults, registration_start - defaults);
+  constexpr std::array<std::string_view, 4> required_callbacks = {
+      "params.on_connection_status = PeerEventHandler::OnConnectionStatus",
+      "params.on_signal_status = PeerEventHandler::OnSignalStatus",
+      "params.on_signal_exchange = PeerEventHandler::OnSignalExchange",
+      "params.on_receive_data_buffer = PeerEventHandler::OnReceiveDataBuffer"};
+  for (const auto callback : required_callbacks) {
+    if (callbacks.find(callback) == std::string_view::npos) {
+      std::cerr << "missing shared ID peer callback: " << callback << '\n';
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -158,5 +192,6 @@ int main() {
   ok &= CheckWireBoundary(repo_root);
   ok &= CheckPlatformIncludesArePrivate(repo_root);
   ok &= CheckWireLayout(repo_root);
+  ok &= CheckIndependentViewerPeerSetup(repo_root);
   return ok ? 0 : 1;
 }

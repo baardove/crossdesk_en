@@ -3,6 +3,13 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.12-bom-0.3",
+      "version": "1.7.12-BOM-branch-0.3",
+      "title": "1.7.12-BOM-branch-0.3: Personal names for remote support",
+      "date": "2026-12-15",
+      "body": "CrossDesk and CrossDesk Support start with your computer login name. Change it in Settings or on the support request form. People can see your chosen name in the queue, approval prompt and session. Support now shows your assigned queue and position in line. Queue connections use a separate gateway registration when needed so the viewer can open even if your main gateway is offline.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.12-bom-0.2",
       "version": "1.7.12-BOM-branch-0.2",
       "title": "1.7.12-BOM-branch-0.2: Specialist queues and Mac desktop connections",

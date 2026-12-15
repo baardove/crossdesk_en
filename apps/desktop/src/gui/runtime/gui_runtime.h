@@ -130,6 +130,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::atomic<bool> server_switching_{false};
   void HideDeviceIdentity();
   int CreateConnectionPeer();
+  void ConfigureIdPeerParams(MiniRtcParams& params) const;
   // Called only on the owning GUI/host thread. A managed frontend may keep
   // its registered host proxy while the network policy drains its ID peers.
   bool IdConnectionsAllowed() const;
@@ -303,6 +304,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   }
   struct PendingApprovalRequest {
     std::string remote_id;
+    std::string visible_remote_id;
+    bool temporary_remote_id = false;
     std::string display_name;
     int remaining_seconds = 0;
   };
@@ -358,7 +361,7 @@ class GuiRuntime : protected gui_detail::GuiState {
     bool approval_denied = false;
     bool approval_notified = false;
     const char* approval_reject_reason = "declined";
-    std::string controller_host_name;
+    std::string controller_display_name;
     std::chrono::steady_clock::time_point approval_deadline{};
     protocol::NegotiatedProtocols protocols;
     bool IsTrusted(const TrustedDevices* devices) const {

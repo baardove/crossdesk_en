@@ -586,6 +586,7 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         {
           std::lock_guard lock(props->remote_version_mutex_);
           props->remote_host_info_received_ = false;
+          props->remote_display_name_.clear();
           props->lock_on_disconnect_.reset();
           props->other_controllers_connected_ = false;
           props->disconnect_lock_request_ = {};
@@ -903,6 +904,8 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   // Older desktop builds advertise native directory RPC, but their Web
   // control router cannot carry it. Negotiate the Web route independently.
   information["host_info"]["supports_web_file_browser"] = UserSessionFeaturesAvailable();
+  const auto display_name = settings_.LocalDisplayName();
+  if (!display_name.empty()) information["host_info"]["display_name"] = display_name;
   information["protocol_versions"] = protocol::BuildProtocolVersionsJson();
   if (advertise_trust) information["device_trust_version"] = 1;
 

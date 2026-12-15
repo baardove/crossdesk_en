@@ -1,10 +1,12 @@
 #include "history_server_endpoint.h"
 #include "features/settings/settings_manager.h"
+#include "features/settings/display_name.h"
 
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -327,6 +329,19 @@ std::string SettingsManager::ServerIdentity(const std::string& key) const {
   return IdentityLocked(key);
 }
 
+std::string SettingsManager::BoundServerIdentity(const std::string& key) const {
+  std::lock_guard lock(cache_mutex_);
+  return identities_.Find(key);
+}
+
+bool SettingsManager::BindSupportServerIdentity(const std::string& key,
+                                                const std::string& identity) {
+  std::lock_guard lock(cache_mutex_);
+  if (key.empty()) return false;
+  // Registration may complete while the trial is running. Keep its binding.
+  return !identities_.Find(key).empty() || BindLocked(key, identity, false);
+}
+
 std::string SettingsManager::UnassignedIdentity() const {
   std::lock_guard lock(cache_mutex_);
   return identities_.unassigned;
@@ -582,6 +597,43 @@ int SettingsManager::Load() {
 
   LOG_INFO("Load settings from cache file");
   return 0;
+}
+
+std::string SettingsManager::LocalDisplayName() const {
+  const auto configured = ConfiguredDisplayName();
+  return configured.empty() && !owner_.unattended_host_
+      ? DefaultDisplayName() : configured;
+}
+
+std::string SettingsManager::ConfiguredDisplayName() const {
+  return SanitizeDisplayName(owner_.config_center_->GetLocalDisplayName());
+}
+
+std::string SettingsManager::DefaultDisplayName() {
+  static const auto name = [] {
+#ifdef _WIN32
+    const wchar_t* login = _wgetenv(L"USERNAME");
+    if (!login) return std::string{};
+    const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, login,
+                                         -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) return std::string{};
+    std::string utf8(static_cast<size_t>(bytes), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, login, -1,
+                            utf8.data(), bytes, nullptr, nullptr) != bytes) {
+      return std::string{};
+    }
+    utf8.pop_back();
+    return SanitizeDisplayName(utf8);
+#else
+    const char* login = std::getenv("USER");
+    return login ? SanitizeDisplayName(login) : std::string{};
+#endif
+  }();
+  return name;
+}
+
+bool SettingsManager::SetLocalDisplayName(const std::string& name) {
+  return owner_.config_center_->SetLocalDisplayName(SanitizeDisplayName(name)) == 0;
 }
 
 void SettingsManager::LoadPreferences() {

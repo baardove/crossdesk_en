@@ -2,9 +2,21 @@
 
 The dedicated Support build opens the host-only support screen. On macOS, open
 **CrossDesk Support.app** from the extracted ZIP. On Windows, extract the entire
-ZIP and run **CrossDeskSupport.exe** alongside its DLLs. To request help, suggest a team, describe the issue or do both. The server assigns a queue and the client displays the result. The app uses its own
-Support profile and shows the device ID, password, and local approval prompt.
-Host-side voice opens a separate consent prompt for each call.
+ZIP and run **CrossDeskSupport.exe** alongside its DLLs. The Support app uses
+its own profile and can receive help only.
+
+## Request help
+
+1. Check **Your display name**. It defaults to your computer login. Type a
+   different name to share with technicians, or clear the field to restore the
+   default. Technicians can change their own name in **Settings → General** in
+   the full app.
+2. Suggest a team, describe the issue or do both, then choose **Request help**.
+   The server assigns a queue. The green message shows your queue and position
+   at the last check-in. If a technician transfers your request, the message
+   updates at the next check-in.
+3. Check the connection ID with your technician before accepting. Display
+   names are chosen by users. Each voice call needs separate approval.
 
 ## Prepare a profile
 

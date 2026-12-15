@@ -53,7 +53,7 @@ The default deployment uses `https://crossdesk.45webs.com/support` and pins its 
 | `POST /api/v1/support/checkin` | Client bearer token and request ownership header | Register or refresh the host's request |
 | `DELETE /api/v1/support/checkin/<device_id>` | Client bearer token and matching ownership header | Remove the host's request |
 
-For check-ins and cancellation, use an `X-Support-Request-ID` header containing 32 cryptographically random bytes as 64 lowercase hexadecimal characters. Reuse the ID throughout that request's lifetime. Hosts supply their nine-digit device ID and six-character ASCII alphanumeric temporary password. Queue records always require the host's approval.
+For check-ins and cancellation, use an `X-Support-Request-ID` header containing 32 cryptographically random bytes as 64 lowercase hexadecimal characters. Reuse the ID throughout that request's lifetime. Hosts supply their nine-digit device ID and six-character ASCII alphanumeric temporary password. Queue records always require the host's approval. Each successful check-in returns the assigned `queue_type` and the host’s current one-based FIFO `queue_position` within that queue. Position 1 means the request is first in the queue.
 
 ## Optional Gemini chat and voice
 

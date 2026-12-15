@@ -371,6 +371,13 @@ private:
   void PollSupportQueue(bool force = false);
   void SyncSupportQueueRows();
   void PollSupportLaunch();
+  SwitchState PollSupportIdentity(const SignalServer& gateway);
+  void CancelSupportIdentity();
+  std::shared_ptr<ServerTrial> support_identity_trial_;
+  std::future<void> support_identity_cleanup_;
+  std::chrono::steady_clock::time_point support_identity_deadline_;
+  std::optional<SupportQueueEntry> support_launch_target_;
+  std::string support_launch_url_;
   std::future<SupportLaunchResult> support_launch_redemption_;
   std::optional<std::pair<std::string, std::string>> support_launch_queue_config_;
   void ConnectSupportQueueDevice(const std::string& device_id);

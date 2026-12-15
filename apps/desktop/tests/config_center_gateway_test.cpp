@@ -100,6 +100,26 @@ void TestDisabledSavedGatewaysDoNotFallBackToDisabledOfficial() {
   std::filesystem::remove_all(path.parent_path());
 }
 
+void TestLocalDisplayNameRoundTrip() {
+  const auto path = MakeTempConfigPath("display_name");
+  {
+    crossdesk::ConfigCenter cfg(path.string());
+    CHECK(cfg.GetLocalDisplayName().empty());
+    CHECK(cfg.SetLocalDisplayName("Bård Myhr") == 0);
+    CHECK(cfg.GetLocalDisplayName() == "Bård Myhr");
+  }
+  {
+    crossdesk::ConfigCenter reloaded(path.string());
+    CHECK(reloaded.GetLocalDisplayName() == "Bård Myhr");
+    CHECK(reloaded.SetLocalDisplayName("") == 0);
+  }
+  {
+    crossdesk::ConfigCenter reloaded(path.string());
+    CHECK(reloaded.GetLocalDisplayName().empty());
+  }
+  std::filesystem::remove_all(path.parent_path());
+}
+
 void TestSharedHostConfigRoundTrip() {
   const auto src_path = MakeTempConfigPath("shared_src");
   const auto dst_path = MakeTempConfigPath("shared_dst");
@@ -134,6 +154,7 @@ int main() {
   TestDisableOfficialWithoutCustomGateways();
   TestDisableOfficialAutoSelectsEnabledCustomGatewayOnLoad();
   TestDisabledSavedGatewaysDoNotFallBackToDisabledOfficial();
+  TestLocalDisplayNameRoundTrip();
   TestSharedHostConfigRoundTrip();
   std::cout << "All config_center_gateway_test checks passed.\n";
   return 0;

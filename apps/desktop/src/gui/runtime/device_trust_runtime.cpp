@@ -8,6 +8,7 @@
 #elif defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/linux_unlock.h"
 #endif
+#include "runtime/peer_display_name.h"
 #include "platform.h"
 #include "rd_log.h"
 
@@ -158,8 +159,7 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
         host_info_pv =
             protocol::ReadOptionalVersion(hi, "protocol_version")
                 .value_or(protocol::kOriginalProtocolVersion);
-        const auto name = hi.value("host_name", std::string{});
-        if (!name.empty()) it->second.controller_host_name = name;
+        it->second.controller_display_name = ReadPeerDisplayName(message);
       }
       it->second.protocols =
           protocol::NegotiateFromHostInfo(host_info_pv, message);
@@ -181,8 +181,16 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
     const auto props = FindRemoteSession(id);
     if (props && !props->closing_ && props->peer_events_.get() == events) {
       if (type == "host_approval_pending") {
-        props->host_approval_pending_.store(true);
+        const bool was_pending = props->host_approval_pending_.exchange(true);
         props->host_approval_rejected_.store(false);
+        if (!was_pending) {
+          // The host is now ready to display controller metadata.
+          const auto info = BuildHostInformation(true,
+              remote_display_settings_.GetResolutions(props->device_preference_key_)).dump();
+          const auto wire = events->WireId(id);
+          PeerSendReliableDataFrameToPeer(props->peer_, info.data(), info.size(),
+              control_data_label_.c_str(), wire.data(), wire.size());
+        }
       } else if (type == "host_approval_accepted") {
         props->host_approval_pending_.store(false);
       } else {
@@ -401,7 +409,15 @@ std::optional<GuiRuntime::PendingApprovalRequest> GuiRuntime::CurrentPendingAppr
         state.approval_deadline - now).count();
     PendingApprovalRequest req;
     req.remote_id = id;
-    req.display_name = state.controller_host_name.empty() ? id : state.controller_host_name;
+    req.visible_remote_id = state.events->WireId(id);
+    req.temporary_remote_id = state.events->IsDirect();
+    if (!req.temporary_remote_id) {
+      if (const auto suffix = req.visible_remote_id.find('@'); suffix != std::string::npos)
+        req.visible_remote_id.erase(suffix);
+      req.temporary_remote_id = req.visible_remote_id.starts_with("C-guest-");
+      if (req.visible_remote_id.starts_with("C-")) req.visible_remote_id.erase(0, 2);
+    }
+    req.display_name = state.controller_display_name;
     req.remaining_seconds = static_cast<int>(std::max<int64_t>(0, remaining));
     return req;
   }

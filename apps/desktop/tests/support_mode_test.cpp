@@ -11,6 +11,8 @@
 #include <httplib.h>
 
 #include "nlohmann/json.hpp"
+#include "gui/features/settings/display_name.h"
+#include "gui/runtime/peer_display_name.h"
 #include "support_mode.h"
 
 #define CHECK(cond)                                                            \
@@ -23,6 +25,34 @@
   } while (false)
 
 namespace {
+
+void TestPeerDisplayName() {
+  using crossdesk::ReadPeerDisplayName;
+  const auto legacy = nlohmann::json::parse(R"({"host_info":{"host_name":"old-machine"}})");
+  CHECK(ReadPeerDisplayName(legacy).empty());
+  for (const auto* invalid : {"null", "17", "true", "[]", "{}"}) {
+    auto malformed = legacy;
+    malformed["host_info"]["display_name"] = nlohmann::json::parse(invalid);
+    CHECK(ReadPeerDisplayName(malformed).empty());
+  }
+  auto named = legacy;
+  named["host_info"]["display_name"] = "  Ada\nLovelace ";
+  CHECK(ReadPeerDisplayName(named) == "Ada Lovelace");
+  CHECK(named["host_info"]["host_name"] == "old-machine");
+}
+
+void TestDisplayName() {
+  using crossdesk::SanitizeDisplayName;
+  CHECK(SanitizeDisplayName("").empty());
+  CHECK(SanitizeDisplayName(" \t\n\u200b\u202e").empty());
+  CHECK(SanitizeDisplayName("  Bård\t Ove\n  李  ") == "Bård Ove 李");
+  CHECK(SanitizeDisplayName("\u2067Ana\u2069\u202e\u200f") == "Ana");
+  CHECK(SanitizeDisplayName("Ana\u2028María") == "Ana María");
+  CHECK(SanitizeDisplayName("A\xed\xa0\x80").empty());
+  CHECK(SanitizeDisplayName("A\xf0\x9f").empty());
+  CHECK(SanitizeDisplayName(std::string(39, 'a') + "🦋b") == std::string(39, 'a') + "🦋");
+  CHECK(SanitizeDisplayName(std::string(39, 'a') + " b") == std::string(39, 'a'));
+}
 
 void TestGatewayParsing() {
   std::string host;
@@ -164,6 +194,33 @@ void TestLoadSupportConfigSidecarAndCli() {
   std::filesystem::remove_all(temp_dir);
 }
 
+void TestCheckinQueuePosition() {
+  using crossdesk::SupportCallHomeClient;
+  const auto modern = SupportCallHomeClient::ParseCheckinResponse(
+      R"({"queue_type":"software","queue_position":2})", 123);
+  CHECK(modern.state == crossdesk::CallHomeState::Online);
+  CHECK(modern.last_checkin_epoch == 123);
+  CHECK(modern.queue_type == "software");
+  CHECK(modern.queue_position == 2);
+  CHECK(modern.status_text ==
+        "You are in the queue: Software - you are number 2 in the line.");
+
+  for (const std::string payload : {
+           R"({"queue_type":"hardware"})",
+           R"({"queue_type":"hardware","queue_position":0})",
+           R"({"queue_type":"hardware","queue_position":-1})",
+           R"({"queue_type":"hardware","queue_position":1.5})",
+           R"({"queue_type":"hardware","queue_position":"2"})",
+           R"({"queue_type":"hardware","queue_position":18446744073709551615})"}) {
+    const auto result = SupportCallHomeClient::ParseCheckinResponse(payload, 0);
+    CHECK(result.queue_position == 0);
+    CHECK(result.status_text == "You are in the queue: Hardware.");
+  }
+
+  const auto unknown_queue = SupportCallHomeClient::ParseCheckinResponse("", 0);
+  CHECK(unknown_queue.status_text == "You are in the queue.");
+}
+
 void TestSplitCallHomeUrl() {
   std::string origin;
   std::string base_path;
@@ -191,7 +248,7 @@ void TestCheckinPayloadAndQueueResponse() {
   id.device_id = "123456789";
   id.password = "Ab12Cd34";
   id.host_name = "alice-laptop";
-  id.user_name = "alice";
+  id.user_name = "  Alice   Ødegård  ";
   id.gateway_host = "gw.example.com";
   id.gateway_port = 9099;
   id.self_hosted = true;
@@ -205,7 +262,10 @@ void TestCheckinPayloadAndQueueResponse() {
   CHECK(j.value("device_id", "") == "123456789");
   CHECK(j.value("password", "") == "Ab12Cd34");
   CHECK(j.value("host_name", "") == "alice-laptop");
-  CHECK(j.value("user_name", "") == "alice");
+  CHECK(j.value("user_name", "") == "Alice Ødegård");
+  id.user_name.clear();
+  CHECK(nlohmann::json::parse(crossdesk::SupportCallHomeClient::BuildCheckinPayload(
+      id, "", true)).at("user_name") == "");
   CHECK(j.value("note", "") == "Need Excel help");
   CHECK(j.value("gateway_host", "") == "gw.example.com");
   CHECK(j.value("gateway_port", 0) == 9099);
@@ -314,9 +374,12 @@ void TestCancellationOfInFlightCheckin() {
 }  // namespace
 
 int main() {
+  TestDisplayName();
+  TestPeerDisplayName();
   TestGatewayParsing();
   TestJsonParsing();
   TestLoadSupportConfigSidecarAndCli();
+  TestCheckinQueuePosition();
   TestSplitCallHomeUrl();
   TestCheckinPayloadAndQueueResponse();
   TestCancellationOfInFlightCheckin();

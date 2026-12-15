@@ -82,6 +82,41 @@ struct GuiApplication::ServerTrial {
   }
 };
 
+GuiApplication::SwitchState GuiApplication::PollSupportIdentity(const SignalServer& gateway) {
+  const auto key = gateway.Key();
+  if (!settings_.BoundServerIdentity(key).empty()) return SwitchState::Idle;
+  if (key.empty()) return SwitchState::Storage;
+
+  if (!support_identity_trial_) {
+    if (!settings_.CheckServerStorage()) return SwitchState::Storage;
+    if (support_identity_cleanup_.valid() &&
+        support_identity_cleanup_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+      return SwitchState::Connecting;
+    support_identity_trial_ = std::make_shared<ServerTrial>();
+    support_identity_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+    if (!support_identity_trial_->Start(*this, gateway)) return SwitchState::Failed;
+  }
+  if (std::chrono::steady_clock::now() >= support_identity_deadline_) return SwitchState::Failed;
+
+  SwitchState result;
+  std::string identity;
+  {
+    std::lock_guard lock(support_identity_trial_->mutex);
+    result = support_identity_trial_->result;
+    identity = support_identity_trial_->authenticated;
+  }
+  if (result == SwitchState::Idle && !settings_.BindSupportServerIdentity(key, identity))
+    return SwitchState::Storage;
+  return result;
+}
+
+void GuiApplication::CancelSupportIdentity() {
+  if (auto trial = std::move(support_identity_trial_); trial && trial->peer) {
+    support_identity_cleanup_ =
+        session_cleanup_queue_.PostTask([trial] { MiniRtcDestroyPeer(&trial->peer); });
+  }
+}
+
 bool GuiApplication::ServerBusy() {
   return !IdConnectionsAllowed() || SessionWorkPending();
 }

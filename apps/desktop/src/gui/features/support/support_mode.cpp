@@ -1,5 +1,7 @@
 #include "support_mode.h"
 
+#include "gui/features/settings/display_name.h"
+
 #include <httplib.h>
 #include <openssl/rand.h>
 
@@ -9,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <sstream>
 
@@ -21,12 +24,12 @@ bool ValidQueueType(std::string_view type) {
   return type == "general" || type == "software" || type == "hardware" || type == "network";
 }
 
-std::string ReadQueueType(const nlohmann::json& item) {
-  if (!item.is_object()) return "general";
+std::string ReadQueueType(const nlohmann::json& item, std::string fallback = "general") {
+  if (!item.is_object()) return fallback;
   const auto value = item.find("queue_type");
-  if (value == item.end() || !value->is_string()) return "general";
+  if (value == item.end() || !value->is_string()) return fallback;
   auto type = value->get<std::string>();
-  return ValidQueueType(type) ? type : "general";
+  return ValidQueueType(type) ? type : fallback;
 }
 
 std::string TrimAscii(std::string_view input) {
@@ -130,6 +133,14 @@ bool ReadCliOptionValue(int& index, int argc, char* argv[],
 }
 
 }  // namespace
+
+std::string_view SupportQueueTypeLabel(std::string_view type) {
+  if (type == "general") return "General";
+  if (type == "software") return "Software";
+  if (type == "hardware") return "Hardware";
+  if (type == "network") return "Network";
+  return {};
+}
 
 bool HasSupportCliFlag(int argc, char* argv[]) {
   for (int i = 1; i < argc; ++i) {
@@ -483,7 +494,7 @@ std::string SupportCallHomeClient::BuildCheckinPayload(
       {"device_id", identity.device_id},
       {"password", identity.password},
       {"host_name", identity.host_name},
-      {"user_name", identity.user_name},
+      {"user_name", SanitizeDisplayName(identity.user_name)},
       {"note", note},
       {"gateway_host", identity.gateway_host},
       {"gateway_port", identity.gateway_port},
@@ -495,6 +506,29 @@ std::string SupportCallHomeClient::BuildCheckinPayload(
   };
   if (identity.queue_type == "auto" || ValidQueueType(identity.queue_type)) payload["queue_type"] = identity.queue_type;
   return payload.dump();
+}
+
+CallHomeStatus SupportCallHomeClient::ParseCheckinResponse(
+    const std::string& body, int64_t now_epoch) {
+  const auto reply = nlohmann::json::parse(body, nullptr, false);
+  const auto type = ReadQueueType(reply, "");
+  const auto label = SupportQueueTypeLabel(type);
+  if (label.empty())
+    return {CallHomeState::Online, "You are in the queue.", "", now_epoch};
+
+  std::string status = "You are in the queue: ";
+  status += label;
+  int position = 0;
+  const auto value = reply.find("queue_position");
+  if (value != reply.end() && value->is_number_integer()) {
+    const auto number = value->get<uint64_t>();
+    if (number > 0 && number <= std::numeric_limits<int>::max()) {
+      position = static_cast<int>(number);
+      status += " - you are number " + std::to_string(position) + " in the line";
+    }
+  }
+  status += '.';
+  return {CallHomeState::Online, std::move(status), "", now_epoch, type, position};
 }
 
 bool SupportCallHomeClient::ParseQueueResponse(
@@ -515,7 +549,7 @@ bool SupportCallHomeClient::ParseQueueResponse(
       entry.device_id = item.value("device_id", "");
       entry.password = item.value("password", "");
       entry.host_name = item.value("host_name", "");
-      entry.user_name = item.value("user_name", "");
+      entry.user_name = SanitizeDisplayName(item.value("user_name", ""));
       entry.note = item.value("note", "");
       entry.gateway_host = item.value("gateway_host", "");
       const auto port = item.value("gateway_port", int64_t{9099});
@@ -622,9 +656,7 @@ void SupportCallHomeClient::RunBeaconLoop() {
           last_checked_in_device_id_ = identity.device_id;
           const auto now_epoch = std::chrono::duration_cast<std::chrono::seconds>(
               std::chrono::system_clock::now().time_since_epoch()).count();
-          const auto reply = nlohmann::json::parse(res->body, nullptr, false);
-          status_ = {CallHomeState::Online, "Visible in the support queue", "",
-                     now_epoch, ReadQueueType(reply)};
+          status_ = ParseCheckinResponse(res->body, now_epoch);
         } else {
           const std::string err = res
               ? ("HTTP " + std::to_string(res->status))

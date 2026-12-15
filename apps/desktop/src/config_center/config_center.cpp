@@ -367,6 +367,7 @@ int ConfigCenter::Load(LoadMode mode) {
       ini_->GetBoolValue(section_, "trusted_devices_only", true));
   require_host_approval_.store(
       ini_->GetBoolValue(section_, "require_host_approval", false));
+  local_display_name_ = ini_->GetValue(section_, "local_display_name", "");
   support_call_home_url_ = ini_->GetValue(section_, "support_call_home_url", "");
   support_call_home_token_ =
       ini_->GetValue(section_, "support_call_home_token", "");
@@ -1424,6 +1425,19 @@ int ConfigCenter::SetRequireHostApproval(bool enabled) {
 }
 bool ConfigCenter::IsRequireHostApproval() const {
   return require_host_approval_.load();
+}
+
+int ConfigCenter::SetLocalDisplayName(const std::string& name) {
+  std::lock_guard lock(file_path_mutex_);
+  if (local_display_name_ == name) return 0;
+  if (StoreValues({{"local_display_name", name}}) != 0) return -1;
+  local_display_name_ = name;
+  return 0;
+}
+
+std::string ConfigCenter::GetLocalDisplayName() const {
+  std::lock_guard lock(file_path_mutex_);
+  return local_display_name_;
 }
 
 int ConfigCenter::SetSupportCallHomeUrl(const std::string& url) {
