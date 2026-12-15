@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: true
+      build_support:
+        description: "Build a separate Support artifact"
+        required: false
+        type: boolean
+        default: false
       support_gateway:
         description: "Optional default Support gateway (host:port) baked into support.json"
         required: false
@@ -15,11 +20,6 @@ on:
         default: ""
       support_call_home_url:
         description: "Optional default Support Call-Home URL baked into support.json"
-        required: false
-        type: string
-        default: ""
-      support_token:
-        description: "Optional default Support Call-Home Bearer token baked into support.json"
         required: false
         type: string
         default: ""
@@ -156,13 +156,33 @@ jobs:
           Copy-Item "apps/desktop/scripts/windows/crossdesk-win-x64-portable-$env:FULL_VERSION.zip" windows-artifacts -Force
 
       - name: Build Quick-Support Host-Only Windows x64 Edition
+        if: inputs.build_support
         shell: pwsh
         env:
           SUPPORT_GATEWAY: ${{ inputs.support_gateway }}
           SUPPORT_CALL_HOME_URL: ${{ inputs.support_call_home_url }}
-          SUPPORT_TOKEN: ${{ inputs.support_token }}
+          SUPPORT_CHECKIN_TOKEN: ${{ github.event.repository.private && secrets.CROSSDESK_SUPPORT_CHECKIN_TOKEN || '' }}
           SUPPORT_TITLE: ${{ inputs.support_title }}
         run: |
+          if ("${{ github.event.repository.private }}" -eq "true" -and [string]::IsNullOrWhiteSpace($env:SUPPORT_CHECKIN_TOKEN)) {
+            throw "Configure CROSSDESK_SUPPORT_CHECKIN_TOKEN with the check-in-only client credential."
+          }
+          $callHome = $null
+          if (![uri]::TryCreate($env:SUPPORT_CALL_HOME_URL, [UriKind]::Absolute, [ref]$callHome) -or
+              $callHome.Scheme -ne "https" -or !$callHome.Host -or $callHome.UserInfo -or
+              $callHome.Query -or $callHome.Fragment) {
+            throw "Set support_call_home_url to the HTTPS Support help queue URL."
+          }
+          $gw = ([string]$env:SUPPORT_GATEWAY).Trim()
+          if ($gw -notmatch '^(?<hostname>\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::(?<port>[0-9]{1,5}))?$') {
+            throw "Set support_gateway to the private gateway hostname or hostname:port."
+          }
+          $gatewayHost = $Matches["hostname"]
+          $gatewayPort = if ($Matches["port"]) { [int]$Matches["port"] } else { 9099 }
+          if ($gatewayPort -lt 1 -or $gatewayPort -gt 65535 -or
+              [uri]::CheckHostName($gatewayHost) -eq [UriHostNameType]::Unknown) {
+            throw "The private Support gateway host or port is invalid."
+          }
           $cudaFlag = if ("${{ inputs.use_cuda }}" -eq "true") { "true" } else { "false" }
           xmake f --CROSSDESK_VERSION=$env:FULL_VERSION --CROSSDESK_AUTO_INCREMENT_BRANCH=false --USE_CUDA=$cudaFlag --CROSSDESK_PORTABLE=true --CROSSDESK_SUPPORT_ONLY=true -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -170,7 +190,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $buildDir = "${{ github.workspace }}\build\windows\x64\release"
-          $supportDir = "${{ github.workspace }}\support-pkg"
+          $supportDir = Join-Path $env:RUNNER_TEMP "support-pkg"
           Remove-Item $supportDir -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $supportDir | Out-Null
 
@@ -180,39 +200,51 @@ jobs:
             }
           }
 
+          $editionOutput = Join-Path $env:RUNNER_TEMP "crossdesk-support-edition.txt"
+          try {
+            $edition = Start-Process -FilePath (Join-Path $buildDir "crossdesk.exe") `
+              -ArgumentList "--support-edition" -RedirectStandardOutput $editionOutput -Wait -PassThru
+            if ($edition.ExitCode -ne 0 -or (Get-Content -Raw $editionOutput).Trim() -ne "support") {
+              throw "The built executable does not identify itself as the Support edition."
+            }
+          } finally {
+            Remove-Item $editionOutput -Force -ErrorAction SilentlyContinue
+          }
           Copy-Item (Join-Path $buildDir "crossdesk.exe") (Join-Path $supportDir "CrossDeskSupport.exe") -Force
-          Copy-Item (Join-Path $buildDir "*.dll") $supportDir -Force
+          Copy-Item (Join-Path $buildDir "slint_cpp.dll") $supportDir -Force
+          Copy-Item (Join-Path $buildDir "crossdesk_privacy_window.dll") $supportDir -Force
           Copy-Item "${{ github.workspace }}\tools\support-callhome\support.example.json" (Join-Path $supportDir "support.example.json") -Force
           Copy-Item "${{ github.workspace }}\tools\support-callhome\README.md" (Join-Path $supportDir "SUPPORT_README.md") -Force
 
-          if ($env:SUPPORT_GATEWAY -or $env:SUPPORT_CALL_HOME_URL -or $env:SUPPORT_TOKEN -or $env:SUPPORT_TITLE) {
+          try {
             $cfg = [ordered]@{
               enabled = $true
               lock_gateway = $true
               require_host_approval = $true
               title = if ($env:SUPPORT_TITLE) { $env:SUPPORT_TITLE } else { "CrossDesk Support" }
               subtitle = "Share this session with your support technician"
-              self_hosted = [bool]$env:SUPPORT_GATEWAY
-              call_home_url = if ($env:SUPPORT_CALL_HOME_URL) { $env:SUPPORT_CALL_HOME_URL } else { "" }
-              call_home_token = if ($env:SUPPORT_TOKEN) { $env:SUPPORT_TOKEN } else { "" }
+              self_hosted = $true
+              gateway_host = $gatewayHost
+              gateway_port = $gatewayPort
+              call_home_url = $env:SUPPORT_CALL_HOME_URL
+              call_home_token = [string]$env:SUPPORT_CHECKIN_TOKEN
               call_home_interval_sec = 10
             }
-            $gw = if ($env:SUPPORT_GATEWAY) { $env:SUPPORT_GATEWAY.Trim() } else { "" }
-            if ($gw) {
-              if ($gw.Contains(":") -and !$gw.EndsWith("]")) {
-                $idx = $gw.LastIndexOf(":")
-                $cfg["gateway_host"] = $gw.Substring(0, $idx)
-                $cfg["gateway_port"] = [int]$gw.Substring($idx + 1)
-              } else {
-                $cfg["gateway_host"] = $gw
-                $cfg["gateway_port"] = 9099
-              }
-            }
             $cfg | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 (Join-Path $supportDir "support.json")
+            $zipPath = Join-Path $env:RUNNER_TEMP "crossdesk-win-x64-support-$env:FULL_VERSION.zip"
+            Compress-Archive -Path "$supportDir\*" -DestinationPath $zipPath -Force
+          } finally {
+            Remove-Item $supportDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-          $zipPath = "${{ github.workspace }}\windows-artifacts\crossdesk-win-x64-support-$env:FULL_VERSION.zip"
-          Compress-Archive -Path "$supportDir\*" -DestinationPath $zipPath -Force
+      - name: Upload separate Support artifact
+        if: inputs.build_support
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-windows-x64-support-${{ env.FULL_VERSION }}
+          path: ${{ runner.temp }}/crossdesk-win-x64-support-${{ env.FULL_VERSION }}.zip
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Generate SHA256SUMS
         shell: pwsh

@@ -1,0 +1,93 @@
+import { ScrollView } from "std-widgets.slint";
+import { RoundedLineEdit } from "rounded_line_edit.slint";
+import { VoiceButton } from "voice_call.slint";
+import { UiSurface } from "ui_surface.slint";
+import { UiTheme } from "ui_theme.slint";
+
+export struct SupportAiMessage { role: string, text: string }
+
+export component SupportAiPanel inherits Rectangle {
+    in property <[SupportAiMessage]> messages;
+    in property <bool> available;
+    in property <bool> sending;
+    in property <bool> live;
+    in property <bool> muted;
+    in property <bool> technician-connected;
+    in property <string> error;
+    in-out property <string> draft;
+    callback close;
+    callback send(string) -> bool;
+    callback start-live;
+    callback stop-live;
+    callback toggle-mute;
+    background: UiTheme.surface;
+    function submit() {
+        if root.available && !root.sending && !root.technician-connected && root.draft != "" && root.send(root.draft) {
+            root.draft = "";
+        }
+    }
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "AI Help"; font-size: 16px; font-weight: 600;
+                color: UiTheme.primary-text(#22324a); vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            VoiceButton { text: "Close AI Help"; clicked => { root.close(); } }
+        }
+        Text {
+            text: root.technician-connected ? "AI Help is paused while a technician is connected."
+                : root.available ? "Your messages and the microphone audio you share during a live call are sent to Google Gemini."
+                : "AI Help is unavailable on this support service.";
+            font-size: 12px; wrap: word-wrap; color: UiTheme.secondary-text(#505d6c);
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            content-height: log.preferred-height;
+            content-width: self.visible-width;
+            log := VerticalLayout {
+                width: parent.width; spacing: 8px;
+                for message in root.messages: VerticalLayout {
+                    spacing: 3px;
+                    Text {
+                        text: message.role == "user" ? "You" : "AI Help";
+                        font-size: 11px; font-weight: 600; color: UiTheme.secondary-text(#505d6c);
+                    }
+                    Text { text: message.text; wrap: word-wrap; font-size: 13px; color: UiTheme.primary-text(#22324a); }
+                }
+            }
+        }
+        if root.error != "": Text {
+            text: root.error; wrap: word-wrap; font-size: 12px; color: UiSurface.error;
+        }
+        if root.available && !root.technician-connected: HorizontalLayout {
+            spacing: 8px;
+            RoundedLineEdit {
+                height: 34px; horizontal-stretch: 1;
+                normal-outline-color: UiSurface.edge; surrounding-background: UiTheme.surface;
+                placeholder-text: "Ask about your issue";
+                text <=> root.draft;
+                accepted => { root.submit(); }
+            }
+            VoiceButton {
+                text: root.sending ? "Sending…" : "Send";
+                enabled: root.draft != "" && !root.sending;
+                clicked => { root.submit(); }
+            }
+        }
+        if root.live: Text {
+            text: root.muted ? "Gemini Live · Microphone muted" : "Gemini Live · Microphone on";
+            font-size: 12px; font-weight: 600; color: UiTheme.primary-text(#22324a);
+        }
+        if root.live: HorizontalLayout {
+            spacing: 8px;
+            VoiceButton { text: root.muted ? "Unmute microphone" : "Mute microphone"; clicked => { root.toggle-mute(); } }
+            VoiceButton { text: "End live call"; danger: true; clicked => { root.stop-live(); } }
+        }
+        if !root.live && root.available && !root.technician-connected: VoiceButton {
+            text: "Start Gemini Live"; clicked => { root.start-live(); }
+        }
+    }
+}

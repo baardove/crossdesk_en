@@ -27,6 +27,8 @@ int SendMicrophoneRequest(gui_detail::RemoteSession& session, MicrophoneControl 
 }  // namespace
 
 void GuiRuntime::ToggleMicrophone(const std::shared_ptr<RemoteSession>& session) {
+  if (voice_audio_active_.load()) return;
+  support_ai_.StopLive();
   if (microphone_target_ == session) {
     StopMicrophone();
     return;
@@ -114,6 +116,8 @@ void GuiRuntime::PollVbCableSetup() {
 void GuiRuntime::TickMicrophone() {
 #ifdef _WIN32
   PollVbCableSetup();
+  // Apply incoming audio changes on the UI thread, including on host-only sessions.
+  session_microphone_defaults_.SetSharing(virtual_microphone_.IsReceiving());
 #endif
   const auto session = microphone_target_;
   if (!session) return;
@@ -206,6 +210,8 @@ void GuiRuntime::HandleMicrophoneRequest(const std::string& id, PeerEventHandler
         incoming_microphone_controller_.clear();
         incoming_microphone_request_ = 0;
       }
+    } else if (voice_audio_active_.load()) {
+      request.state = MicrophoneState::busy;
 #ifdef _WIN32
     } else if (pending_microphone_) {
       if (pending_microphone_->controller == id) {

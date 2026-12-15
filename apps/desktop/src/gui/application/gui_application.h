@@ -10,11 +10,13 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <remote_action.h>
 
@@ -74,6 +76,7 @@ private:
   bool InitializeSDL();
   void InitializeModules();
   void InitializeUi();
+  void ApplyWindowThemes();
   void InitializeSystemTray();
   void PresentInitialMainWindow();
   void ShowMainWindow(const std::string& activation_token = {});
@@ -92,6 +95,13 @@ private:
 #ifdef _WIN32
   bool stop_service_on_tray_exit_ = false;
   void TickLocalHost();
+  // Host thread only. Preserve the original expiry across retries.
+  struct DeferredRelay {
+    nlohmann::json packet;
+    uint64_t expires;
+  };
+  std::vector<DeferredRelay> deferred_relays_;
+  uint64_t relay_generation_ = 0;
   void FinishHostProxySave(uint64_t request, bool accepted);
   uint64_t host_proxy_save_request_ = 0;
   bool host_proxy_save_gallery_ = false;
@@ -105,6 +115,10 @@ private:
   bool service_host_in_other_session_ = false;
 #endif
   void PollUpdateCheck();
+  bool SessionWorkPending();
+#if CROSSDESK_HAS_UPDATER
+  bool IdleForUpdate();
+#endif
   std::string DiagnosticReport(bool failure) const;
   void ExportDiagnosticLogs();
   void PollDiagnosticExport();
@@ -124,6 +138,7 @@ private:
   void RestoreWindowGeometry(bool before_show = false,
                              bool gallery_window = false);
   void SyncGallery();
+  bool SyncGalleryInputFocus();
   void GalleryAction(const std::string& action, const std::string& value,
                      bool gallery_window = true);
   bool AddGalleryDevice(const std::string& id, const std::string& password,
@@ -136,9 +151,10 @@ private:
                    bool gallery_window);
   bool DeleteGroup(const std::string& name);
   void ReleasePressedInput(bool preserve_local_ui = false);
-  void ReleasePressedMouseButtons(bool relative = false);
+  void ReleasePressedMouseButtons(bool relative = false, int only_button = 0);
   void EndGameMouse(StreamView& view);
   bool FlushGameMouseMotion(StreamView& view);
+  void ReleaseInput(bool preserve_local_ui = false);
   void ReleaseControl(bool preserve_local_ui = false);
   void SyncAudioPlayback();
   void SaveGalleryWindowState();
@@ -147,6 +163,7 @@ private:
   void SyncPlatformDialogs();
   void SyncStreamWindows();
   void InitializeStreamWindow(StreamView& view);
+  void SetStreamFullscreen(StreamView& view, bool fullscreen);
   void SyncStreamWindow(StreamView& view);
   std::string ResolveRemoteHostAddress(const RemoteSession& session) const;
   void SyncStreamToolsState(StreamView& view);
@@ -215,9 +232,12 @@ private:
   bool RequestWindowFullscreen(StreamView& view);
   bool WindowFullscreenKeyDown();
   void SetStreamKeyboardFocus(StreamView& view, bool focused, int slot = -1);
+  void CaptureClipboard(const std::shared_ptr<RemoteSession>& viewer,
+                        RemoteSession::ClipboardTarget target);
   void RestoreClipboardFocus(RemoteSession& session);
   bool UpdateStreamKeyboardCapture(StreamView& view);
   bool AcceptStreamInput(StreamView& view, int slot = -1);
+  void SyncHostVoiceWindow();
   void SyncIncomingControllers();
   void SyncTrustedDevices();
   void SyncFileTransferNotifications();
@@ -231,7 +251,6 @@ private:
   void UpdateLocalization();
   void ResetSettingsUi(bool gallery_window = false);
   bool SaveClipboardSyncSetting(bool enabled);
-  void SyncMacosModifierSwapSetting();
   bool ValidateSelfHostedSettingsFromUi(bool gallery_window = false);
   bool ApplyQuickGatewayFromUi(bool gallery_window = false);
   void SyncGatewaysUi();
@@ -266,6 +285,37 @@ private:
   void ExportConnectionsWithPasswords();
   void ImportConnectionsWithPasswords();
   void ProcessPendingConnectModes();
+
+  enum class SwitchState { Idle, Confirm, Connecting, Rejected, Tls, Failed, Busy, Storage, Recovery };
+  enum class SwitchAction { Select, Reuse, Register };
+  struct ServerTrial;
+  struct ServerSwitch {
+    SwitchState state = SwitchState::Idle;
+    SignalServer target;
+    std::string from, expected_id;
+    SwitchAction action = SwitchAction::Select;
+    uint64_t request = 0;
+    bool sent = false;
+    std::chrono::steady_clock::time_point deadline;
+    std::shared_ptr<ServerTrial> trial;
+  } server_switch_;
+  uint64_t next_switch_request_ = 0;
+  bool legacy_check_done_ = false;
+  bool ServerBusy();
+  void SwitchServer(SignalServer target, SwitchAction action = SwitchAction::Select,
+                    std::string expected_id = {}, uint64_t request = 0);
+  void CancelServerSwitch();
+  void FinishServerSwitch(SwitchState state);
+  void TickServerSwitch();
+  void ResetServerDraft(bool gallery);
+  void SelectDraftServer(bool gallery, int index);
+  void SyncServerControls();
+  std::vector<SignalServer> server_drafts_[2];
+  std::string draft_server_key_[2];
+  bool server_draft_dirty_[2]{};
+  void EditDraftServer(bool gallery, int index);
+  void RefreshServerDraft(bool gallery, int index);
+  std::string ServerCommand(const std::string& command);
 #if _WIN32 && CROSSDESK_PORTABLE
   void CheckPortableWindowsService();
   void StartPortableWindowsServiceInstall();
@@ -275,7 +325,8 @@ private:
                      const std::string& history_key = {});
   void SetSessionViewOnly(const std::shared_ptr<RemoteSession>& session, bool view_only);
   void DisconnectSession(const std::string &remote_id);
-  void RequestDisconnectLock(StreamView& view);
+  // True defers disconnect until SyncStreamWindow consumes the lock result.
+  bool TryRequestDisconnectLock(StreamView& view);
   uint32_t next_disconnect_lock_request_ = 0;
   void CloseDisconnectedSessions();
   void ResetPointerMotion();
@@ -315,10 +366,14 @@ private:
 #endif
   void SyncHostApprovalUi();
   void SyncSupportModeUi();
+  void SetSupportHelpRequested(bool requested);
+  void SetSupportAiOpen(bool open);
   void PollSupportQueue(bool force = false);
   void ConnectSupportQueueDevice(const std::string& device_id);
   void JoinSupportQueueThread();
   SupportCallHomeClient support_call_home_;
+  bool support_help_requested_ = false;
+  std::future<void> support_help_cancellation_;
   std::string last_approval_prompt_id_;
   std::mutex support_queue_mutex_;
   std::vector<SupportQueueEntry> support_queue_entries_;

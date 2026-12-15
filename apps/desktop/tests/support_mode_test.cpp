@@ -2,9 +2,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include <httplib.h>
 
 #include "nlohmann/json.hpp"
 #include "support_mode.h"
@@ -92,7 +96,8 @@ void TestLoadSupportConfigSidecarAndCli() {
       "enabled": true,
       "gateway_host": "sidecar.example.com",
       "gateway_port": 9099,
-      "call_home_url": "http://127.0.0.1:8787",
+      "self_hosted": true,
+      "call_home_url": "https://queue.example.com",
       "call_home_token": "sidecar-tok",
       "default_note": "Initial note"
     })";
@@ -113,6 +118,40 @@ void TestLoadSupportConfigSidecarAndCli() {
   const auto cfg = crossdesk::LoadSupportConfig(
       static_cast<int>(argv.size()), argv.data(), temp_dir);
   CHECK(cfg.enabled);
+  CHECK(cfg.configuration_error.empty());
+#if defined(CROSSDESK_SUPPORT_ONLY) && CROSSDESK_SUPPORT_ONLY
+  CHECK(cfg.dedicated);
+  CHECK(cfg.lock_gateway);
+  CHECK(cfg.require_host_approval);
+  CHECK(cfg.gateway_host == "sidecar.example.com");
+  CHECK(cfg.gateway_port == 9099);
+  CHECK(cfg.self_hosted);
+  CHECK(cfg.call_home_url == "https://queue.example.com");
+  CHECK(cfg.call_home_token == "sidecar-tok");
+
+  // CLI overrides cannot rescue an incomplete or non-private profile.
+  auto sidecar = nlohmann::json::parse(std::ifstream(temp_dir / "support.json"));
+  sidecar["self_hosted"] = false;
+  std::ofstream(temp_dir / "support.json") << sidecar;
+  const auto public_gateway = crossdesk::LoadSupportConfig(
+      static_cast<int>(argv.size()), argv.data(), temp_dir);
+  CHECK(!public_gateway.configuration_error.empty());
+
+  sidecar["self_hosted"] = true;
+  sidecar.erase("call_home_token");
+  std::ofstream(temp_dir / "support.json") << sidecar;
+  const auto missing_token = crossdesk::LoadSupportConfig(
+      static_cast<int>(argv.size()), argv.data(), temp_dir);
+  CHECK(!missing_token.configuration_error.empty());
+  CHECK(missing_token.call_home_token.empty());
+
+  sidecar["call_home_token"] = "sidecar-tok";
+  sidecar["call_home_url"] = "http://127.0.0.1:8787";
+  std::ofstream(temp_dir / "support.json") << sidecar;
+  const auto insecure_queue = crossdesk::LoadSupportConfig(
+      static_cast<int>(argv.size()), argv.data(), temp_dir);
+  CHECK(!insecure_queue.configuration_error.empty());
+#else
   CHECK(cfg.gateway_host == "cli.example.com");
   CHECK(cfg.gateway_port == 9555);
   CHECK(cfg.self_hosted);
@@ -120,6 +159,7 @@ void TestLoadSupportConfigSidecarAndCli() {
   CHECK(cfg.call_home_token == "cli-tok");
   CHECK(cfg.default_note == "Printer jammed");
   CHECK(cfg.title == "CLI Helpdesk");
+#endif
 
   std::filesystem::remove_all(temp_dir);
 }
@@ -141,6 +181,9 @@ void TestSplitCallHomeUrl() {
   CHECK(!crossdesk::SplitCallHomeUrl("ftp://invalid.example.com", origin,
                                      base_path));
   CHECK(!crossdesk::SplitCallHomeUrl("not-a-url", origin, base_path));
+  CHECK(!crossdesk::SplitCallHomeUrl("http://gw.example.com:8787", origin, base_path));
+  CHECK(!crossdesk::SplitCallHomeUrl("https://token@gw.example.com", origin, base_path));
+  CHECK(crossdesk::SplitCallHomeUrl("http://[::1]:8787", origin, base_path));
 }
 
 void TestCheckinPayloadAndQueueResponse() {
@@ -200,9 +243,57 @@ void TestCheckinPayloadAndQueueResponse() {
   CHECK(entries[0].waiting_seconds == 12);
   CHECK(entries[0].require_approval);
 
+  CHECK(!crossdesk::SupportCallHomeClient::ParseQueueResponse(
+      R"({"requests":[{"device_id":"123456789","gateway_port":4294967297},{"device_id":7}]})",
+      entries, error));
+  CHECK(entries.empty());
   CHECK(!crossdesk::SupportCallHomeClient::ParseQueueResponse("{bad", entries,
                                                              error));
   CHECK(!error.empty());
+}
+
+void TestCancellationOfInFlightCheckin() {
+  using namespace std::chrono_literals;
+  httplib::Server server;
+  std::promise<std::string> checked_in, deleted;
+  auto checkin = checked_in.get_future();
+  auto deletion = deleted.get_future();
+  std::promise<void> finish_checkin;
+  auto finish = finish_checkin.get_future();
+  server.Post("/api/v1/support/checkin", [&](const auto& request, auto& response) {
+    checked_in.set_value(request.get_header_value("X-Support-Request-ID"));
+    CHECK(finish.wait_for(3s) == std::future_status::ready);
+    response.status = 204;
+  });
+  server.Delete("/api/v1/support/checkin/123456789", [&](const auto& request, auto& response) {
+    deleted.set_value(request.get_header_value("X-Support-Request-ID"));
+    response.status = 204;
+  });
+  const int port = server.bind_to_any_port("127.0.0.1");
+  CHECK(port > 0);
+  std::thread listening([&] { server.listen_after_bind(); });
+
+  crossdesk::SupportConfig config;
+  config.call_home_url = "http://127.0.0.1:" + std::to_string(port);
+  crossdesk::SupportCallHomeClient client;
+  client.StartHostBeacon(config, [] {
+    crossdesk::SupportHostIdentity identity;
+    identity.device_id = "123456789";
+    identity.signal_online = true;
+    return identity;
+  });
+
+  CHECK(checkin.wait_for(3s) == std::future_status::ready);
+  const auto request_id = checkin.get();
+  CHECK(request_id.size() == 64);
+  auto cancelling = std::async(std::launch::async, [&] { client.Stop(); });
+  CHECK(cancelling.wait_for(100ms) == std::future_status::timeout);
+  finish_checkin.set_value();
+  CHECK(cancelling.wait_for(3s) == std::future_status::ready);
+  CHECK(deletion.wait_for(3s) == std::future_status::ready);
+  CHECK(deletion.get() == request_id);
+  server.stop();
+  listening.join();
 }
 
 }  // namespace
@@ -213,6 +304,7 @@ int main() {
   TestLoadSupportConfigSidecarAndCli();
   TestSplitCallHomeUrl();
   TestCheckinPayloadAndQueueResponse();
+  TestCancellationOfInFlightCheckin();
   std::cout << "support_mode_test: ALL PASSED\n";
   return 0;
 }

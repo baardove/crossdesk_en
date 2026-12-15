@@ -34,6 +34,7 @@ class DirectConnection {
              const std::string& expected_key, ProbeNotify notify);
   bool Status(MiniRtcConnectionStatus status);
   std::string RemotePeerId() const;
+  std::string UnlockChannelBinding() const;
   void Stop();
 
  private:

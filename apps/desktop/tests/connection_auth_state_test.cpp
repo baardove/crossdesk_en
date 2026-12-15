@@ -59,7 +59,7 @@ void TestUnreachableDuringHandshakeDoesNotPromptForPassword() {
     CHECK(!snap.awaiting_handshake);
     CHECK(!snap.validating);
     CHECK(!snap.password_required);
-    CHECK(snap.error == MiniRtcJoinFailureKind::RemoteUnavailable);
+    CHECK(snap.error == MiniRtcJoinFailureKindRemoteUnavailable);
   }
   {
     crossdesk::ConnectionAuthState auth;
@@ -71,7 +71,7 @@ void TestUnreachableDuringHandshakeDoesNotPromptForPassword() {
     CHECK(!snap.awaiting_handshake);
     CHECK(!snap.validating);
     CHECK(!snap.password_required);
-    CHECK(snap.error == MiniRtcJoinFailureKind::NoSuchTransmission);
+    CHECK(snap.error == MiniRtcJoinFailureKindNoSuchTransmission);
   }
 }
 

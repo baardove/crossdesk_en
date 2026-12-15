@@ -39,16 +39,96 @@ class TestPlatform : public slint::platform::Platform {
     return result;
   }
 };
+
+// Exercise the Windows 10 caption even on hosts with native caption buttons.
+bool VerifyWindowsCaption(TestPlatform& backend) {
+  auto stream = crossdesk::ui::StreamWindow::create();
+  auto& window = stream->window();
+  stream->set_windows_titlebar(true);
+  stream->global<crossdesk::ui::WindowsTitlebarTheme>().set_native_buttons(false);
+  stream->set_displays(std::make_shared<slint::VectorModel<slint::SharedString>>(
+      std::vector{slint::SharedString("Display 1"), slint::SharedString("Display 2")}));
+  window.dispatch_resize_event(slint::LogicalSize({1280, 720}));
+  stream->show();
+  std::vector<std::string> actions;
+  stream->on_minimize_stream_window([&] { actions.emplace_back("minimize"); });
+  stream->on_toggle_maximize_stream_window([&] { actions.emplace_back("toggle"); });
+  stream->on_close_stream_window([&] { actions.emplace_back("close"); });
+  for (bool maximized : {false, true}) {
+    const float height = maximized ? 23.f : 31.f;
+    stream->set_window_maximized(maximized);
+    stream->set_windows_caption_height(height);
+    backend.adapter->Render();
+    if (stream->get_video_area_top() != height) {
+      std::cerr << "Video starts at " << stream->get_video_area_top() << " instead of " << height << '\n';
+      return false;
+    }
+    const float width = stream->get_windows_buttons_width() / 3;
+    for (int i = 0; i < 3; ++i) {
+      const float x = 1280 - (2.5f - i) * width;
+      const int offset = int(height / 2) * 1280 + int(x);
+      // All three icons cross the centerline. Green also distinguishes a
+      // white glyph from the red Close button after a pointer click.
+      const auto& pixels = backend.adapter->pixels;
+      bool visible = false;
+      for (int dx = -5; dx <= 5; ++dx)
+        visible |= std::abs(pixels[offset + dx].g - pixels[offset - 10].g) > 64;
+      if (!visible) {
+        std::cerr << "Missing caption glyph " << i << " at height " << height << '\n';
+        return false;
+      }
+      const slint::LogicalPosition center({x, height / 2});
+      window.dispatch_pointer_press_event(center, slint::PointerEventButton::Left);
+      window.dispatch_pointer_release_event(center, slint::PointerEventButton::Left);
+    }
+    if (actions != std::vector<std::string>{"minimize", "toggle", "close"}) {
+      std::cerr << "Unexpected caption actions at height " << height << '\n';
+      return false;
+    }
+    actions.clear();
+  }
+  stream->set_fullscreen_enabled(true);
+  const bool hidden = stream->get_video_area_top() == 0 && stream->get_windows_tabs_width() == 0;
+  if (!hidden) std::cerr << "Fullscreen caption must not occupy space\n";
+  stream->hide();
+  return hidden;
+}
 }  // namespace
 
 int main() {
   auto platform = std::make_unique<TestPlatform>();
   auto* backend = platform.get();
   slint::platform::set_platform(std::move(platform));
+  if (!VerifyWindowsCaption(*backend)) {
+    std::cerr << "Windows caption buttons and video must follow the current caption height\n";
+    return 1;
+  }
   auto stream = crossdesk::ui::StreamWindow::create();
   auto& adapter = *backend->adapter;
   stream->window().dispatch_resize_event(slint::LogicalSize({1280, 720}));
   stream->show();
+  stream->set_voice_available(true);
+  const float video_width = stream->get_video_area_width();
+  stream->invoke_toggle_voice_sidebar();
+  if (!stream->get_voice_sidebar_open() || stream->get_voice_sidebar_width() <= 0 ||
+      stream->get_video_area_width() != video_width - stream->get_voice_sidebar_width()) {
+    std::cerr << "Opening voice must resize the remote video and input surface together\n";
+    return 1;
+  }
+  stream->set_voice_phase(crossdesk::ui::VoicePhase::Active);
+  stream->invoke_toggle_ai_sidebar();
+  if (stream->get_voice_sidebar_open() || !stream->get_ai_sidebar_open() ||
+      stream->get_voice_phase() != crossdesk::ui::VoicePhase::Active) {
+    std::cerr << "Switching sidebars must preserve the active voice call\n";
+    return 1;
+  }
+  stream->invoke_toggle_ai_sidebar();
+  if (stream->get_video_area_width() != video_width) {
+    std::cerr << "Closing the sidebar must restore the original video width\n";
+    return 1;
+  }
+  stream->set_voice_available(false);
+  stream->set_voice_phase(crossdesk::ui::VoicePhase::Idle);
   stream->set_privacy_visible(true);
   auto rows = std::make_shared<slint::VectorModel<crossdesk::ui::NetworkStatsRow>>();
   stream->set_stats_rows(rows);

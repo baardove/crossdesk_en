@@ -41,6 +41,22 @@ def validate_branch_suffix(value):
     return match
 
 
+def client_release_versions(version):
+    """Return the client manifest and npm versions, excluding the artifact date."""
+    base, *suffix = version.split("-")
+    validate_version(base)
+    # Release tags accept both -N-YYYYMMDD and -YYYYMMDD-N.
+    if suffix and re.fullmatch(r"[0-9]{8}", suffix[-1]):
+        suffix.pop()
+    elif suffix and re.fullmatch(r"[0-9]{8}", suffix[0]):
+        suffix.pop(0)
+    if not suffix or suffix == ["0"]:
+        return base, base
+    if len(suffix) != 1 or not re.fullmatch(r"[1-9][0-9]*", suffix[0]):
+        raise ValueError(f"Invalid client release: {version!r}. Use X.Y.Z or X.Y.Z-N")
+    return base, f"{base}-{suffix[0]}"
+
+
 def json_span(text, keys, start=0):
     """Find a JSON scalar by object path, preserving all unrelated formatting."""
     decoder = json.JSONDecoder()
@@ -226,6 +242,21 @@ def check_tools(snapshot):
     if not (cli["version"] == mcp["version"] == mcp["native_version"]):
         raise ValueError(f"CLI/MCP versions differ: cli={cli['version']}, mcp={mcp['version']}, "
                          f"mcp.native_version={mcp['native_version']}; use set cli X.Y.Z or set mcp X.Y.Z to synchronize them")
+    return mcp["version"]
+
+
+def check_release(snapshot, version):
+    if "-BOM-branch-" in version:
+        fork = check_fork_updates(snapshot)
+        if version not in (fork["full"], "v" + fork["full"]):
+            raise ValueError(f"Release {version} does not match {fork['full']}")
+        version = snapshot.state("desktop")["version"]
+    base, expected = client_release_versions(re.sub(r"^(?:android-|ios-)?v", "", version))
+    client = snapshot.state("client")["version"]
+    tools = check_tools(snapshot)
+    if client != base or tools != expected:
+        raise ValueError(f"Release {version} does not match client={client}, cli/mcp/dsh={tools}. "
+                         f"Run python3 scripts/version.py set client {expected} before tagging")
 
 
 def branch_state(snapshot):
@@ -310,7 +341,8 @@ def update_component(snapshot, component, version, build=None):
 
 def update(snapshot, component, version, build=None,
            android_build=None, ios_build=None, harmony_build=None):
-    if component in CLIENT_GROUPS or component in CLIENTS:
+    client = component in CLIENT_GROUPS or component in CLIENTS
+    if client:
         if build is not None and component not in MOBILE:
             raise ValueError("--build requires android, ios or harmony; use platform-specific build options with client")
         if component not in CLIENT_GROUPS and any(value is not None for value in (android_build, ios_build, harmony_build)):
@@ -319,27 +351,28 @@ def update(snapshot, component, version, build=None,
         if component in MOBILE:
             builds[component] = build
         previous_desktop = snapshot.state("desktop", check=False)["version"]
+        base, version = client_release_versions(version)
         for platform in CLIENTS:
-            update_component(snapshot, platform, version, builds.get(platform))
+            update_component(snapshot, platform, base, builds.get(platform))
         snapshot.state("client")
-        if version != previous_desktop and (snapshot.root / "BRANCH_VERSION").exists():
+        if base != previous_desktop and (snapshot.root / "BRANCH_VERSION").exists():
             current_suffix = snapshot.read("BRANCH_VERSION").strip()
             match = validate_branch_suffix(current_suffix)
             snapshot.set("BRANCH_VERSION", f"{match.group('prefix')}0.1\n")
+    elif any(value is not None for value in (android_build, ios_build, harmony_build)):
+        raise ValueError("Platform-specific build options are only available for client")
+
+    if client or component in TOOLS:
+        for tool in TOOLS:
+            update_component(snapshot, tool, version, None if client else build)
+        check_tools(snapshot)
     else:
-        if any(value is not None for value in (android_build, ios_build, harmony_build)):
-            raise ValueError("Platform-specific build options are only available for client")
-        if component in TOOLS:
-            for tool in TOOLS:
-                update_component(snapshot, tool, version, build)
-            check_tools(snapshot)
-        else:
-            update_component(snapshot, component, version, build)
+        update_component(snapshot, component, version, build)
 
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__,
-        epilog="Desktop, Android, iOS and HarmonyOS share one client version; build numbers remain independent. mobile is an alias for client. CLI, MCP, DSH and MCP's native CLI dependency share another version; set/bump cli or mcp updates all of them.")
+        epilog="Setting or bumping a client release also updates CLI, MCP, DSH and the native CLI dependency. Mobile build numbers remain independent. Use set client X.Y.Z-N for a hotfix.")
     sub = result.add_subparsers(dest="command", required=True)
     show = sub.add_parser("show", help="Show current versions")
     show.add_argument("component", nargs="?", choices=COMPONENT_CHOICES)
@@ -347,6 +380,11 @@ def parser():
     show.add_argument("--field", choices=("version", "build", "native_version", "android_build", "ios_build", "harmony_build", "suffix", "full"), help="Print one field of one component")
     check = sub.add_parser("check", help="Validate version formats and synchronized fields")
     check.add_argument("component", nargs="?", choices=COMPONENT_CHOICES)
+    # The CLI and MCP artifact jobs run separately from the desktop release.
+    # Apply the tag check in every job, before any of them can package stale versions.
+    tag = re.fullmatch(r"refs/tags/((?:android-|ios-)?v.+)", os.environ.get("GITHUB_REF", ""))
+    check.add_argument("--release", default=tag[1] if tag else None,
+                       help="Check client and tool versions against a release tag (automatic on GitHub release tags)")
     for name, description in (("set", "Set an exact version"), ("bump", "Increment a version or mobile build number")):
         command = sub.add_parser(name, help=description)
         command.add_argument("component", choices=COMPONENT_CHOICES)
@@ -406,6 +444,8 @@ def main(argv=None, root=ROOT):
         if errors:
             raise ValueError("\n".join(errors))
         if args.command == "check":
+            if args.release is not None:
+                check_release(snapshot, args.release)
             checked = list(selected)
             if not args.component and (Path(root) / "BRANCH_VERSION").exists():
                 checked.append("branch")
@@ -482,6 +522,8 @@ def main(argv=None, root=ROOT):
     reported = "client" if (args.component in CLIENTS or args.component in CLIENT_GROUPS) and not build_only else args.component
     label = "cli/mcp/dsh" if reported in TOOLS else reported
     print(f"{'Preview' if args.dry_run else 'Current'} {label}: " + json.dumps(snapshot.state(reported)))
+    if reported == "client":
+        print(f"{'Preview' if args.dry_run else 'Current'} cli/mcp/dsh: {snapshot.state('mcp')['version']}")
 
 
 if __name__ == "__main__":

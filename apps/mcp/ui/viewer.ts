@@ -15,6 +15,7 @@ import {
 
 declare const CROSSDESK_APPS: boolean;
 declare const CROSSDESK_LOGO: string;
+declare const CROSSDESK_MCP_VERSION: string;
 type Data = Record<string, any>;
 type Invoke = (name: string, args?: Data) => Promise<Data>;
 const icons = {
@@ -22,6 +23,7 @@ const icons = {
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v1"/>',
   volume: '<path d="m11 4-6 5H2v6h3l6 5V4Zm4 4a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>',
   mouse: '<rect x="6" y="2" width="12" height="20" rx="6"/><path d="M12 2v6"/>',
+  wheel: '<rect x="1" y="3" width="12" height="18" rx="6"/><path d="M7 6v4M19 4v16M16 7l3-3 3 3M16 17l3 3 3-3"/>',
   pause: '<path d="M8 5v14m8-14v14"/>',
   power: '<path d="M12 2v10m6-7a9 9 0 1 1-12 0"/>',
   expand: '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',
@@ -121,6 +123,7 @@ root.innerHTML = `
   <p class="menu-caption" id="menu-caption"></p>
   <button id="focus-view" class="quiet" aria-pressed="false" disabled>${icon("expand")}<span id="focus-label"></span></button>
   <button id="take-over" class="quiet" disabled>${icon("mouse")}<span id="take-over-label"></span></button>
+  <button id="invert-wheel" class="quiet" aria-pressed="false" hidden>${icon("wheel")}<span id="invert-wheel-label"></span></button>
   <div class="menu-audio"><button id="audio-play" class="quiet" aria-pressed="false" disabled>${icon("volume")}<span id="audio-label"></span></button><label class="audio-volume"><span id="volume-label"></span><input id="audio-volume" type="range" min="0" max="1" step="0.05" value="1" disabled></label></div>
   <button id="disconnect" class="quiet danger" disabled>${icon("power")}<span id="disconnect-label"></span></button>
   <p class="menu-note" id="menu-note"></p>
@@ -174,6 +177,7 @@ const humanInput = new HumanInput(element("screen"), element<HTMLTextAreaElement
   (args) => invoke!("input", args), showError);
 function ownsInput() { return status.control_owner === "human" && status.human_view === context?.view_id; }
 
+const invertWheel = element<HTMLButtonElement>("invert-wheel");
 function text(id: string, value: string) {
   const el = element(id);
   if (el.textContent !== value) el.textContent = value;
@@ -247,6 +251,7 @@ function applyLanguage(lang: Language) {
   text("session-note", s.sessionNote);
   element("workspace").setAttribute("aria-label", s.workspaceAria);
   text("return-agent-label", s.returnAgent);
+  text("invert-wheel-label", s.invertWheel);
   element("more-toggle").setAttribute("aria-label", s.sessionOptions);
   element("more-toggle").title = s.sessionOptions;
   text("attention-text", s.attentionUnlock);
@@ -589,6 +594,9 @@ function renderStatus(s: Data) {
   element("audio-play").title = audioLabel;
   if (!connected || changedSession) audioPlayer.flush();
   humanInput.update(connected && ownsInput() ? s.human_input_epoch : undefined);
+  humanInput.invertWheel = s.invert_wheel === true;
+  invertWheel.hidden = !connected || !ownsInput();
+  invertWheel.setAttribute("aria-pressed", String(humanInput.invertWheel));
   text("take-over-label", ownsInput() ? tr.returnAgent : tr.takeOver);
   element("take-over").setAttribute("aria-pressed", String(ownsInput()));
   element<HTMLButtonElement>("take-over").disabled = !connected || !s.control_allowed ||
@@ -743,6 +751,16 @@ element("audio-play").onclick = async () => {
   finally { renderStatus(status); }
 };
 input("audio-volume").oninput = () => audioPlayer.volume(Number(input("audio-volume").value));
+invertWheel.onclick = async () => {
+  if (!invoke || !ownsInput() || invertWheel.disabled) return;
+  const session_id = status.session_id;
+  invertWheel.disabled = true;
+  try {
+    const result = await invoke("wheel", { session_id, inverted: !humanInput.invertWheel });
+    if (session_id === status.session_id) renderStatus({ ...status, invert_wheel: result.invert_wheel });
+  } catch (error) { showError(error); }
+  finally { invertWheel.disabled = false; }
+};
 element("take-over").onclick = element("return-agent").onclick = async () => {
   if (controlBusy || !invoke) return;
   setSessionMenu(false);
@@ -995,7 +1013,7 @@ async function start() {
   applyLanguage(currentLanguage);
   if (CROSSDESK_APPS) {
     const { App } = await import("@modelcontextprotocol/ext-apps");
-    app = new App({ name: "CrossDesk MCP", version: "0.1.0" }, {});
+    app = new App({ name: "CrossDesk MCP", version: CROSSDESK_MCP_VERSION }, {});
     const names: Record<string, string> = {
       ready: "crossdesk_ui_ready",
       devices: "crossdesk_ui_list_devices",
@@ -1007,6 +1025,7 @@ async function start() {
       unlock: "crossdesk_ui_unlock",
       recovery: "crossdesk_ui_recovery",
       input: "crossdesk_ui_input",
+      wheel: "crossdesk_ui_wheel",
       audio: "crossdesk_ui_audio",
       language: "crossdesk_ui_language",
     };

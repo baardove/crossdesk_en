@@ -29,7 +29,7 @@ index 8bd7f2c..5524ebd 100644
        if (candidates.size() > 128) return false;
        line = std::move(*candidate);
 diff --git a/src/pc/direct_peer.cpp b/src/pc/direct_peer.cpp
-index 39bb1c9..9882ce7 100644
+index 0397717..1a82f93 100644
 --- a/src/pc/direct_peer.cpp
 +++ b/src/pc/direct_peer.cpp
 @@ -182,7 +182,7 @@ int PeerConnection::ReceiveDirect(const char* message, size_t size) {

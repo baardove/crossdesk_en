@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CrossDesk Support Queue</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23162c2f'/%3E%3Cpath d='M8 8h16v12H8zM13 24h6m-3-4v4m-4-11 3 3 5-5' fill='none' stroke='%23eff6f4' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:light;--surface:#fff;--bg:#f2f5f7;--ink:#18262c;--muted:#53646d;--border:#cbd5d9;--accent:#176151;--accent-dark:#134a3f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+header{background:#162c2f;color:#eff6f4;padding:1.25rem max(1.25rem,calc((100% - 60rem)/2));display:flex;align-items:center;justify-content:space-between;gap:1rem}
+.brand{display:flex;align-items:center;gap:.65rem;font-weight:700;white-space:nowrap}
+.brand svg{width:1.4rem;height:1.4rem}
+main{width:min(60rem,100% - 2.5rem);margin:clamp(2rem,5vw,4.5rem) auto}
+h1,h2,p{margin:0}
+h1{font-size:clamp(2rem,4vw,2.75rem);line-height:1.15;letter-spacing:-.045em}
+h2{font-size:1.15rem;line-height:1.3}
+.subhead,.muted,dt{color:var(--muted)}
+.subhead{margin-top:.65rem}
+.card{border:1px solid var(--border);background:var(--surface);border-radius:.9rem;padding:1.25rem}
+#access{max-width:29rem;margin-top:1.65rem}
+form{display:grid;gap:.7rem}
+label{font-weight:650}
+input,button{font:inherit;border:1px solid var(--border);border-radius:.5rem;min-height:2.65rem;padding:.45rem .8rem}
+input{min-width:0;width:100%;background:#fff;color:var(--ink)}
+button{cursor:pointer;color:var(--accent-dark);background:#edf6f2;border-color:#abc7bd;font-weight:650}
+button.primary{background:var(--accent);color:white;border-color:var(--accent)}
+button:disabled{opacity:.55;cursor:default}
+button:hover:not(:disabled){filter:brightness(.95)}
+input:focus-visible,button:focus-visible{outline:none;border-color:#287d6c;box-shadow:inset 0 0 0 2px #287d6c}
+.status-bar{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin:1.75rem 0 .85rem;color:var(--muted)}
+#status[data-error="true"]{color:#8d302a}
+#requests{padding:0;margin:0;list-style:none;display:grid;gap:.75rem}
+.request-top{display:flex;justify-content:space-between;align-items:flex-start;gap:1rem}
+.wait{font-size:.9rem;color:var(--accent-dark);border-radius:1rem;padding:.15rem .65rem;background:#edf6f2;white-space:nowrap}
+.note{margin:.9rem 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.request-top h2,dd{overflow-wrap:anywhere}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:.6rem 1rem;margin:1rem 0 0}
+dt{font-size:.85rem}
+dd{margin:0;font-weight:600}
+.copy{margin-top:1rem}
+#empty{margin-top:.8rem;padding:2rem;text-align:center}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M9 21h6m-3-4v4m-4-11 3 3 5-5"/></svg>
+    CrossDesk Support
+  </span>
+  <button id="sign-out" type="button" hidden>Sign out</button>
+</header>
+<main>
+  <h1>Support queue</h1>
+  <p class="subhead">Review requests in arrival order and copy a device ID to connect from DeskHub.</p>
+  <section id="access" class="card" aria-labelledby="access-title">
+    <form id="login">
+      <h2 id="access-title">Technician access</h2>
+      <label for="token">Technician token</label>
+      <input id="token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+      <button class="primary" type="submit">Open queue</button>
+    </form>
+  </section>
+  <div class="status-bar">
+    <p id="status" role="status" aria-live="polite">Sign in to view requests.</p>
+    <button id="refresh" type="button" hidden>Refresh</button>
+  </div>
+  <ol id="requests" aria-label="Support requests"></ol>
+  <section id="empty" class="card" hidden>
+    <h2>No requests waiting</h2>
+    <p class="muted">New requests will appear automatically.</p>
+  </section>
+  <p id="copy-status" role="status" aria-live="polite"></p>
+</main>
+<template id="request">
+  <li class="card">
+    <div class="request-top">
+      <h2></h2>
+      <span class="wait"></span>
+    </div>
+    <p class="note" hidden></p>
+    <dl></dl>
+    <button class="copy" type="button">Copy device ID</button>
+  </li>
+</template>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const form = byId("login");
+const access = byId("access");
+const input = byId("token");
+const submit = form.querySelector("button");
+const signOut = byId("sign-out");
+const refresh = byId("refresh");
+const status = byId("status");
+const list = byId("requests");
+const empty = byId("empty");
+const template = byId("request");
+let token = "";
+let pending = false;
+let queueSignature = "";
+let generation = 0;
+let lastEntries = [];
+let updatedAt = 0;
+
+function announce(message, error = false) {
+  if (status.textContent !== message) status.textContent = message;
+  status.dataset.error = String(error);
+}
+
+function clearQueue() {
+  list.replaceChildren();
+  empty.hidden = true;
+  queueSignature = "";
+  lastEntries = [];
+}
+
+function signedOut(message, error = false) {
+  generation++;
+  token = "";
+  pending = false;
+  submit.disabled = false;
+  access.hidden = false;
+  signOut.hidden = true;
+  refresh.hidden = true;
+  clearQueue();
+  byId("copy-status").textContent = "";
+  announce(message, error);
+  input.focus();
+}
+
+function detail(details, label, value) {
+  if (value === undefined || value === null || value === "") return;
+  const term = document.createElement("dt");
+  const description = document.createElement("dd");
+  term.textContent = label;
+  description.textContent = String(value);
+  details.append(term, description);
+}
+
+function updateElapsed() {
+  const elapsed = Math.max(0, Math.floor((Date.now() - updatedAt) / 1000));
+  const labels = list.querySelectorAll(".wait");
+  lastEntries.forEach((entry, index) => {
+    const seconds = Math.max(0, Number(entry.waiting_seconds) || 0) + elapsed;
+    const value = seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+    if (labels[index]) labels[index].textContent = `Waiting ${value}`;
+  });
+}
+
+function showQueue(entries) {
+  updatedAt = Date.now();
+  lastEntries = entries;
+  const signature = JSON.stringify(entries.map(({ waiting_seconds, ...entry }) => entry));
+  if (signature !== queueSignature) {
+    queueSignature = signature;
+    const focusedDevice = document.activeElement?.dataset.device;
+    const rows = entries.map(entry => {
+      const row = template.content.cloneNode(true);
+      row.querySelector("h2").textContent = entry.host_name || "Support request";
+      const note = row.querySelector(".note");
+      if (entry.note) {
+        note.textContent = entry.note;
+        note.hidden = false;
+      }
+      const details = row.querySelector("dl");
+      detail(details, "Device ID", entry.device_id);
+      detail(details, "User", entry.user_name);
+      detail(details, "Platform", entry.platform);
+      detail(details, "Version", entry.version);
+      detail(details, "Gateway", entry.gateway_host && `${entry.gateway_host}:${entry.gateway_port}`);
+      detail(details, "Connection approval", entry.require_approval ? "Required" : "Not required");
+      const button = row.querySelector("button");
+      button.dataset.device = entry.device_id;
+      button.setAttribute("aria-label", `Copy device ID ${entry.device_id}`);
+      button.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(entry.device_id);
+          byId("copy-status").textContent = `Copied device ID ${entry.device_id}.`;
+        } catch {
+          byId("copy-status").textContent = "Clipboard unavailable. Select the device ID to copy it.";
+        }
+      };
+      return row;
+    });
+    list.replaceChildren(...rows);
+    if (focusedDevice) {
+      [...list.querySelectorAll("button")].find(button => button.dataset.device === focusedDevice)?.focus();
+    }
+  }
+  empty.hidden = entries.length > 0;
+  updateElapsed();
+}
+
+async function loadQueue() {
+  if (!token || pending) return;
+  const requestGeneration = generation;
+  pending = true;
+  submit.disabled = true;
+  refresh.disabled = true;
+  try {
+    const response = await fetch("./api/v1/support/panel", {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
+    if (generation !== requestGeneration) return;
+    if (response.status === 401 || response.status === 403) {
+      signedOut("The technician token was rejected.", true);
+      return;
+    }
+    if (!response.ok) throw new Error("Queue unavailable");
+    const { requests } = await response.json();
+    if (generation !== requestGeneration) return;
+    if (!Array.isArray(requests)) throw new Error("Invalid queue");
+    const opening = !access.hidden;
+    access.hidden = true;
+    signOut.hidden = false;
+    refresh.hidden = false;
+    announce(`${requests.length} ${requests.length === 1 ? "request" : "requests"} waiting · Live updates`);
+    showQueue(requests);
+    if (opening) signOut.focus();
+  } catch {
+    if (generation !== requestGeneration) return;
+    clearQueue();
+    announce("Queue unavailable. Retrying automatically.", true);
+  } finally {
+    if (generation === requestGeneration) {
+      pending = false;
+      submit.disabled = false;
+      refresh.disabled = false;
+    }
+  }
+}
+
+form.addEventListener("submit", event => {
+  event.preventDefault();
+  token = input.value.trim();
+  input.value = "";
+  if (!token) return;
+  announce("Checking technician access…");
+  void loadQueue();
+});
+signOut.addEventListener("click", () => signedOut("Signed out. Sign in to view requests."));
+refresh.addEventListener("click", () => void loadQueue());
+setInterval(loadQueue, 5000);
+setInterval(updateElapsed, 1000);
+</script>
+</body>
+</html>

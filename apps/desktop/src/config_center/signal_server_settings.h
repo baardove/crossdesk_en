@@ -24,9 +24,10 @@ inline auto GetSignalServerSettings(const ConfigCenter& config) {
                   : config.GetDefaultSignalServerPort());
 }
 
-// The proxy changes the signaling route, but does not change the ID namespace.
+// Proxy and verification clock changes require a new connection to the same ID namespace.
 inline auto GetSignalingRoute(const ConfigCenter& config) {
-  return std::make_pair(std::make_pair(GetSignalServerSettings(config), config.HasActiveGateway()),
+  return std::make_pair(std::tuple_cat(GetSignalServerSettings(config),
+                                       std::make_tuple(config.HasActiveGateway(), config.IsRoughtimeEnabled())),
                         config.GetProxySettings());
 }
 

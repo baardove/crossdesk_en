@@ -1,6 +1,7 @@
 #include "support_mode.h"
 
 #include <httplib.h>
+#include <openssl/rand.h>
 
 #include <algorithm>
 #include <cctype>
@@ -12,8 +13,6 @@
 #include <sstream>
 
 #include <protocol_version.h>
-
-#include "rd_log.h"
 
 namespace crossdesk {
 namespace {
@@ -73,6 +72,19 @@ httplib::Headers BuildHeaders(const std::string& token, bool json_body) {
     headers.emplace("Content-Type", "application/json");
   }
   return headers;
+}
+
+std::string NewSupportRequestId() {
+  unsigned char bytes[32];
+  if (RAND_bytes(bytes, sizeof(bytes)) != 1) return {};
+  constexpr char kHex[] = "0123456789abcdef";
+  std::string id;
+  id.reserve(2 * sizeof(bytes));
+  for (const auto byte : bytes) {
+    id.push_back(kHex[byte >> 4]);
+    id.push_back(kHex[byte & 15]);
+  }
+  return id;
 }
 
 bool ReadFileToString(const std::filesystem::path& path, std::string& out) {
@@ -159,10 +171,20 @@ bool ParseSupportGatewayEndpoint(const std::string& raw, std::string& host,
   return true;
 }
 
-bool ParseSupportConfigJson(const std::string& json_text,
-                            SupportConfig& config) {
+static bool ParseSupportConfigJsonImpl(const std::string& json_text,
+                                       SupportConfig& config, bool dedicated) {
   const auto parsed = nlohmann::json::parse(json_text, nullptr, false);
   if (!parsed.is_object()) return false;
+  if (dedicated) {
+    if ((parsed.contains("enabled") && parsed["enabled"] != true) ||
+        !parsed.contains("gateway_host") || !parsed["gateway_host"].is_string() ||
+        !parsed.contains("gateway_port") || !parsed["gateway_port"].is_number_integer() ||
+        parsed["gateway_port"] < 1 || parsed["gateway_port"] > 65535 ||
+        !parsed.contains("self_hosted") || parsed["self_hosted"] != true) {
+      config.configuration_error = "Configure a private Support gateway with a valid host and port.";
+      return false;
+    }
+  }
 
   if (parsed.contains("enabled") && parsed["enabled"].is_boolean()) {
     config.enabled = parsed["enabled"].get<bool>();
@@ -217,11 +239,20 @@ bool ParseSupportConfigJson(const std::string& json_text,
   return true;
 }
 
+bool ParseSupportConfigJson(const std::string& json_text,
+                            SupportConfig& config) {
+  return ParseSupportConfigJsonImpl(json_text, config, false);
+}
+
 SupportConfig LoadSupportConfig(int argc, char* argv[],
                                 const std::filesystem::path& exe_dir) {
   SupportConfig config;
+#if defined(CROSSDESK_SUPPORT_ONLY) && CROSSDESK_SUPPORT_ONLY
+  config.dedicated = true;
+#endif
 
   std::filesystem::path explicit_config;
+#if !defined(CROSSDESK_SUPPORT_ONLY) || !CROSSDESK_SUPPORT_ONLY
   for (int i = 1; i < argc; ++i) {
     std::string value;
     if (ReadCliOptionValue(i, argc, argv, "--support-config", value)) {
@@ -230,22 +261,31 @@ SupportConfig LoadSupportConfig(int argc, char* argv[],
     }
   }
 
+#else
+  (void)argc;
+  (void)argv;
+#endif
+
   std::vector<std::filesystem::path> candidates;
   if (!explicit_config.empty()) {
     candidates.push_back(explicit_config);
   } else if (!exe_dir.empty()) {
-    candidates.push_back(exe_dir / "support.json");
     candidates.push_back(exe_dir / ".." / "Resources" / "support.json");
+    candidates.push_back(exe_dir / "support.json");
   }
 
   for (const auto& candidate : candidates) {
+    std::error_code error;
+    if (!std::filesystem::exists(candidate, error) && !error) continue;
     std::string contents;
-    if (ReadFileToString(candidate, contents) &&
-        ParseSupportConfigJson(contents, config)) {
-      break;
-    }
+    if ((!ReadFileToString(candidate, contents) ||
+         !ParseSupportConfigJsonImpl(contents, config, config.dedicated)) &&
+        config.configuration_error.empty())
+      config.configuration_error = "The support configuration could not be read.";
+    break;
   }
 
+#if !defined(CROSSDESK_SUPPORT_ONLY) || !CROSSDESK_SUPPORT_ONLY
   for (int i = 1; i < argc; ++i) {
     if (!argv[i]) continue;
     const std::string arg = argv[i];
@@ -278,9 +318,32 @@ SupportConfig LoadSupportConfig(int argc, char* argv[],
     }
   }
 
-#if defined(CROSSDESK_SUPPORT_ONLY) && CROSSDESK_SUPPORT_ONLY
+#else
   config.enabled = true;
+  config.lock_gateway = true;
+  if (config.configuration_error.empty() &&
+      (config.gateway_host.empty() || !config.self_hosted))
+    config.configuration_error = "Configure a private Support gateway with a valid host and port.";
 #endif
+
+  std::string origin, base_path;
+  if (!config.call_home_url.empty() && !SplitCallHomeUrl(config.call_home_url, origin, base_path)) {
+    config.configuration_error = "Configure an HTTPS help queue. Loopback HTTP is also supported.";
+    config.call_home_url.clear();
+  }
+  if (config.call_home_token.find_first_of("\r\n") != std::string::npos) {
+    config.configuration_error = "The help queue token is invalid.";
+    config.call_home_url.clear();
+    config.call_home_token.clear();
+  }
+
+  if (config.dedicated && config.configuration_error.empty()) {
+    if (config.call_home_url.compare(0, 8, "https://") != 0) {
+      config.configuration_error = "Configure an HTTPS Support help queue.";
+    } else if (config.call_home_token.empty()) {
+      config.configuration_error = "Add the check-in-only credential to the Support profile.";
+    }
+  }
 
   if (config.enabled) {
     // Support Mode always enforces explicit host approval before sharing screen/input.
@@ -298,25 +361,29 @@ bool SplitCallHomeUrl(const std::string& full_url, std::string& origin_out,
   if (trimmed.rfind("https://", 0) != 0 && trimmed.rfind("http://", 0) != 0) {
     return false;
   }
-  const auto scheme_end = trimmed.find("://");
-  const auto authority_start = scheme_end + 3;
-  if (authority_start >= trimmed.size()) return false;
+  const auto authority_start = trimmed.find("://") + 3;
   const auto path_pos = trimmed.find('/', authority_start);
-  if (path_pos == std::string::npos) {
-    origin_out = trimmed;
-    if (origin_out.size() <= authority_start) return false;
-    return true;
-  }
+  const auto authority = std::string_view(trimmed).substr(
+      authority_start, path_pos == std::string::npos ? path_pos : path_pos - authority_start);
+  if (authority.empty() || trimmed.find_first_of("?#\\") != std::string::npos ||
+      authority.find('@') != std::string_view::npos ||
+      std::any_of(trimmed.begin(), trimmed.end(), [](unsigned char c) {
+        return std::isspace(c) || std::iscntrl(c);
+      })) return false;
+
+  const auto port_separator = authority.front() == '['
+      ? authority.find(':', authority.find(']')) : authority.find(':');
+  const auto host = authority.substr(0, port_separator);
+  if (host.empty() || (authority.front() == '[' && host.back() != ']')) return false;
+  int port = 0;
+  if (port_separator != std::string_view::npos &&
+      !ParsePortValue(authority.substr(port_separator + 1), port)) return false;
+  if (trimmed.rfind("http://", 0) == 0 &&
+      host != "127.0.0.1" && host != "[::1]") return false;
+
   origin_out = trimmed.substr(0, path_pos);
-  if (origin_out.size() <= authority_start) return false;
-  base_path_out = trimmed.substr(path_pos);
-  while (!base_path_out.empty() && base_path_out.back() == '/') {
-    base_path_out.pop_back();
-  }
-  const auto query_pos = base_path_out.find('?');
-  if (query_pos != std::string::npos) {
-    base_path_out.resize(query_pos);
-  }
+  if (path_pos != std::string::npos) base_path_out = trimmed.substr(path_pos);
+  while (!base_path_out.empty() && base_path_out.back() == '/') base_path_out.pop_back();
   return true;
 }
 
@@ -333,6 +400,11 @@ void SupportCallHomeClient::StartHostBeacon(const SupportConfig& config,
   }
   {
     std::lock_guard lock(mutex_);
+    request_id_ = NewSupportRequestId();
+    if (request_id_.empty()) {
+      status_ = {CallHomeState::Error, "Could not create a secure help request", "", 0};
+      return;
+    }
     config_ = config;
     identity_provider_ = std::move(identity_provider);
     if (note_.empty()) note_ = config.default_note;
@@ -346,24 +418,31 @@ void SupportCallHomeClient::StartHostBeacon(const SupportConfig& config,
 
 void SupportCallHomeClient::Stop() {
   SupportConfig cfg;
-  std::string device_id;
+  std::string device_id, request_id;
   {
     std::lock_guard lock(mutex_);
     if (!running_) return;
     stop_requested_ = true;
     cfg = config_;
-    device_id = last_checked_in_device_id_;
     wake_cv_.notify_all();
   }
   if (worker_.joinable()) {
     worker_.join();
   }
-  if (!cfg.call_home_url.empty() && !device_id.empty()) {
-    SendDeleteBestEffort(cfg, device_id);
+  {
+    std::lock_guard lock(mutex_);
+    device_id = std::move(last_checked_in_device_id_);
+    last_checked_in_device_id_.clear();
+    identity_provider_ = {};
+    request_id = std::move(request_id_);
+    running_ = false;
+    status_ = {};
   }
-  std::lock_guard lock(mutex_);
-  running_ = false;
-  last_checked_in_device_id_.clear();
+  if (!cfg.call_home_url.empty() && !device_id.empty() &&
+      !DeleteRequest(cfg, device_id, request_id)) {
+    std::lock_guard lock(mutex_);
+    status_ = {CallHomeState::Error, "Could not remove the help request from the queue", "", 0};
+  }
 }
 
 void SupportCallHomeClient::SetNote(const std::string& note) {
@@ -418,22 +497,33 @@ bool SupportCallHomeClient::ParseQueueResponse(
   }
   for (const auto& item : parsed["requests"]) {
     if (!item.is_object()) continue;
-    SupportQueueEntry entry;
-    entry.device_id = item.value("device_id", "");
-    entry.password = item.value("password", "");
-    entry.host_name = item.value("host_name", "");
-    entry.user_name = item.value("user_name", "");
-    entry.note = item.value("note", "");
-    entry.gateway_host = item.value("gateway_host", "");
-    entry.gateway_port = item.value("gateway_port", 9099);
-    entry.self_hosted = item.value("self_hosted", false);
-    entry.platform = item.value("platform", "");
-    entry.version = item.value("version", "");
-    entry.waiting_seconds = item.value("waiting_seconds", int64_t{0});
-    entry.require_approval = item.value("require_approval", true);
-    if (!entry.device_id.empty()) {
+    try {
+      SupportQueueEntry entry;
+      entry.device_id = item.value("device_id", "");
+      entry.password = item.value("password", "");
+      entry.host_name = item.value("host_name", "");
+      entry.user_name = item.value("user_name", "");
+      entry.note = item.value("note", "");
+      entry.gateway_host = item.value("gateway_host", "");
+      const auto port = item.value("gateway_port", int64_t{9099});
+      if (port < 1 || port > 65535) continue;
+      entry.gateway_port = static_cast<int>(port);
+      entry.self_hosted = item.value("self_hosted", false);
+      entry.platform = item.value("platform", "");
+      entry.version = item.value("version", "");
+      entry.waiting_seconds = item.value("waiting_seconds", int64_t{0});
+      entry.require_approval = item.value("require_approval", true);
+      if (entry.device_id.size() != 9 ||
+          entry.device_id.find_first_not_of("0123456789") != std::string::npos ||
+          entry.waiting_seconds < 0) continue;
       entries_out.push_back(std::move(entry));
+    } catch (const nlohmann::json::exception&) {
+      continue;
     }
+  }
+  if (!parsed["requests"].empty() && entries_out.empty()) {
+    error_out = "No valid support requests in the queue response";
+    return false;
   }
   return true;
 }
@@ -446,7 +536,7 @@ bool SupportCallHomeClient::FetchQueue(
   std::string origin;
   std::string base_path;
   if (!SplitCallHomeUrl(url, origin, base_path)) {
-    error_out = "Invalid Call-Home URL (must start with http:// or https://)";
+    error_out = "Invalid help queue URL (HTTPS or loopback HTTP required)";
     return false;
   }
   httplib::Client cli(origin);
@@ -464,29 +554,33 @@ bool SupportCallHomeClient::FetchQueue(
   return ParseQueueResponse(res->body, entries_out, error_out);
 }
 
-void SupportCallHomeClient::SendDeleteBestEffort(const SupportConfig& config,
-                                                 const std::string& device_id) {
+bool SupportCallHomeClient::DeleteRequest(const SupportConfig& config,
+                                          const std::string& device_id,
+                                          const std::string& request_id) {
   std::string origin;
   std::string base_path;
-  if (!SplitCallHomeUrl(config.call_home_url, origin, base_path)) return;
+  if (!SplitCallHomeUrl(config.call_home_url, origin, base_path)) return false;
   httplib::Client cli(origin);
   ConfigureHttpClient(cli, 2);
   const std::string path = base_path + "/api/v1/support/checkin/" + device_id;
-  cli.Delete(path, BuildHeaders(config.call_home_token, false));
+  auto headers = BuildHeaders(config.call_home_token, false);
+  headers.emplace("X-Support-Request-ID", request_id);
+  const auto result = cli.Delete(path, headers);
+  return result && ((result->status >= 200 && result->status < 300) || result->status == 404);
 }
 
 void SupportCallHomeClient::RunBeaconLoop() {
-  std::string last_sent_signature;
   for (;;) {
     SupportConfig cfg;
     IdentityProvider provider;
-    std::string note;
+    std::string note, request_id;
     {
       std::unique_lock lock(mutex_);
       if (stop_requested_) break;
       cfg = config_;
       provider = identity_provider_;
       note = note_;
+      request_id = request_id_;
       wake_requested_ = false;
     }
 
@@ -497,15 +591,16 @@ void SupportCallHomeClient::RunBeaconLoop() {
       if (!SplitCallHomeUrl(cfg.call_home_url, origin, base_path)) {
         std::lock_guard lock(mutex_);
         status_ = {CallHomeState::Error, "Invalid Call-Home URL",
-                   "Call-Home URL must use http:// or https://", 0};
+                   "Help queue URL must use HTTPS or loopback HTTP", 0};
       } else {
         const std::string payload = BuildCheckinPayload(
             identity, note, cfg.require_host_approval);
         httplib::Client cli(origin);
         ConfigureHttpClient(cli, 5);
         const std::string path = base_path + "/api/v1/support/checkin";
-        auto res = cli.Post(path, BuildHeaders(cfg.call_home_token, true),
-                            payload, "application/json");
+        auto headers = BuildHeaders(cfg.call_home_token, true);
+        headers.emplace("X-Support-Request-ID", request_id);
+        auto res = cli.Post(path, headers, payload, "application/json");
         std::lock_guard lock(mutex_);
         if (res && res->status >= 200 && res->status < 300) {
           last_checked_in_device_id_ = identity.device_id;
@@ -513,7 +608,6 @@ void SupportCallHomeClient::RunBeaconLoop() {
               std::chrono::system_clock::now().time_since_epoch()).count();
           status_ = {CallHomeState::Online, "Visible in DeskHub", "",
                      now_epoch};
-          last_sent_signature = payload;
         } else {
           const std::string err = res
               ? ("HTTP " + std::to_string(res->status))

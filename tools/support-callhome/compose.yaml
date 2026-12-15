@@ -1,0 +1,29 @@
+name: crossdesk-support
+services:
+  support:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      SUPPORT_HOST: 0.0.0.0
+      SUPPORT_PORT: "9100"
+      SUPPORT_BEHIND_TLS_PROXY: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    ports:
+      - "127.0.0.1:19100:9100"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 100
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9100/healthz', timeout=3).read()"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 8s
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "3"

@@ -1,0 +1,159 @@
+import { ImGuiFontStyle } from "common.slint";
+import { UiTheme } from "ui_theme.slint";
+import { UiRadius } from "ui_radius.slint";
+import { UiSurface } from "ui_surface.slint";
+
+export enum VoicePhase { idle, outgoing, incoming, active }
+
+export global VoiceStrings {
+    in property <string> heading: "Voice call";
+    in property <string> ready: "Start a voice call with this device.";
+    in property <string> unavailable: "Voice calls require a supported desktop peer.";
+    in property <string> ringing: "Calling…";
+    in property <string> incoming: "Incoming voice call";
+    in property <string> active: "Voice call active";
+    in property <string> muted: "Your microphone is muted";
+    in property <string> start: "Start call";
+    in property <string> accept-label: "Accept";
+    in property <string> decline: "Decline";
+    in property <string> mute: "Mute microphone";
+    in property <string> unmute: "Unmute microphone";
+    in property <string> end: "End call";
+    in property <string> cancel: "Cancel call";
+    in property <string> collapse: "Collapse voice sidebar";
+}
+
+export component VoiceButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> emphasized: false;
+    in property <bool> danger: false;
+    callback clicked;
+    min-height: 34px;
+    min-width: label.preferred-width + 24px;
+    opacity: root.enabled ? 1 : 0.55;
+    border-radius: UiRadius.control;
+    border-width: keyboard.has-focus ? 2px : 1px;
+    border-color: keyboard.has-focus ? UiSurface.focus : UiSurface.edge;
+    background: root.danger ? UiTheme.pick(#fff0ee, #502b29)
+        : root.emphasized || pointer.has-hover ? UiTheme.accent-fill(#eaf3ff) : UiTheme.surface;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    label := Text {
+        text: root.text;
+        font-size: 13px;
+        font-weight: 600;
+        color: UiTheme.primary-text(#22324a);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    pointer := TouchArea {
+        enabled: root.enabled;
+        clicked => { keyboard.focus(); root.clicked(); }
+    }
+}
+
+export component VoicePanel inherits Rectangle {
+    in property <VoicePhase> phase;
+    in property <bool> available;
+    in property <bool> muted;
+    in property <bool> confirm-unmute;
+    in property <bool> viewer;
+    in property <string> peer;
+    callback start;
+    callback accept-call;
+    callback end;
+    callback mute;
+    callback collapse;
+    background: UiTheme.surface;
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        key-pressed(event) => {
+            if root.viewer && event.text == Key.Escape { root.collapse(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            Text {
+                text: root.confirm-unmute ? VoiceStrings.unmute
+                    : root.phase == VoicePhase.incoming ? VoiceStrings.incoming : VoiceStrings.heading;
+                font-size: 16px;
+                font-weight: 600;
+                color: UiTheme.primary-text(#22324a);
+            }
+            if root.peer != "": Text {
+                text: root.peer; overflow: elide;
+                font-size: 13px; color: UiTheme.primary-text(#22324a);
+            }
+            if root.phase != VoicePhase.incoming: Text {
+                text: root.phase == VoicePhase.active ? (root.muted ? VoiceStrings.muted : VoiceStrings.active)
+                    : root.phase == VoicePhase.outgoing ? VoiceStrings.ringing
+                    : root.available ? VoiceStrings.ready : VoiceStrings.unavailable;
+                wrap: word-wrap;
+                font-size: 13px; color: UiTheme.secondary-text(#505d6c);
+            }
+            if root.viewer && root.phase == VoicePhase.idle: VoiceButton {
+                enabled: root.available; emphasized: true; text: VoiceStrings.start;
+                clicked => { root.start(); }
+            }
+            if root.confirm-unmute: VoiceButton {
+                danger: true; text: VoiceStrings.end;
+                clicked => { root.end(); }
+            }
+            if root.phase == VoicePhase.incoming: VoiceButton {
+                emphasized: true; text: root.confirm-unmute ? VoiceStrings.unmute : VoiceStrings.accept-label;
+                clicked => { root.accept-call(); }
+            }
+            if root.phase == VoicePhase.active: VoiceButton {
+                text: root.muted ? VoiceStrings.unmute : VoiceStrings.mute;
+                clicked => { root.mute(); }
+            }
+            if root.phase != VoicePhase.idle && !root.confirm-unmute: VoiceButton {
+                danger: true;
+                text: root.phase == VoicePhase.incoming ? VoiceStrings.decline
+                    : root.phase == VoicePhase.outgoing ? VoiceStrings.cancel : VoiceStrings.end;
+                clicked => { root.end(); }
+            }
+            if root.viewer: VoiceButton {
+                text: VoiceStrings.collapse;
+                clicked => { root.collapse(); }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+}
+
+export component HostVoiceWindow inherits Window {
+    title: VoiceStrings.heading;
+    default-font-family: ImGuiFontStyle.family;
+    preferred-width: 300px;
+    min-width: 280px;
+    preferred-height: 220px;
+    min-height: 200px;
+    always-on-top: true;
+    in property <VoicePhase> phase;
+    in property <bool> muted;
+    in property <bool> confirm-unmute;
+    in property <string> peer;
+    callback accept-call;
+    callback end;
+    callback mute;
+    VoicePanel {
+        width: parent.width; height: parent.height;
+        phase: root.phase; muted: root.muted; peer: root.peer; confirm-unmute: root.confirm-unmute;
+        accept-call => { root.accept-call(); }
+        end => { root.end(); }
+        mute => { root.mute(); }
+    }
+}

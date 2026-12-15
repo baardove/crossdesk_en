@@ -181,7 +181,7 @@ bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   // Existing popup rows must not remain actionable after that transition.
   const auto backend_options = main->get_slint_backend_options();
   const bool has_backend_options = backend_options && backend_options->row_count() > 0;
-  const int general_rows = 2 + has_backend_options + main->get_immersive_fullscreen_available();
+  const int general_rows = 3 + has_backend_options + main->get_immersive_fullscreen_available();
   const int codec_y = int(settings_y + 188) + general_rows * 36;
   const int codec_popup_y = codec_y + 18;
   const auto codec_closed = screen.Region(combo_x - 20, codec_popup_y + 4, 40, 60);

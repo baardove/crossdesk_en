@@ -114,6 +114,7 @@ export interface Strings {
   focusExpand: string;
   focusRestore: string;
   takeOver: string;
+  invertWheel: string;
   audioPlay: string;
   audioMute: string;
   volumeLabel: string;
@@ -255,6 +256,7 @@ const en: Strings = {
   focusExpand: "Expand view",
   focusRestore: "Restore layout",
   takeOver: "Take over control",
+  invertWheel: "Reverse scroll direction",
   audioPlay: "Play audio",
   audioMute: "Mute audio",
   volumeLabel: "Volume",
@@ -491,6 +493,7 @@ const nb: Strings = {
   focusExpand: "Utvid visning",
   focusRestore: "Gjenopprett visning",
   takeOver: "Ta over kontroll",
+  invertWheel: "Snu rulleretningen",
   audioPlay: "Spill av lyd",
   audioMute: "Demp lyd",
   volumeLabel: "Volum",
@@ -726,6 +729,7 @@ const zhCN: Strings = {
   focusExpand: "放大画面",
   focusRestore: "还原布局",
   takeOver: "人工接管",
+  invertWheel: "翻转滚轮方向",
   audioPlay: "播放声音",
   audioMute: "静音",
   volumeLabel: "音量",

@@ -5,6 +5,7 @@
 namespace crossdesk {
 void GuiRuntime::HandleAutomation(const std::string& remote_id,
                                   const nlohmann::json& request) {
+  if (VoiceBlocksRemoteInput()) return;
   using nlohmann::json;
   if (request.value("version", json{}) != 1 || !request.contains("id") ||
       !request["id"].is_number_unsigned() || request["id"].get<uint64_t>() == 0)
@@ -52,7 +53,8 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
       automation_tasks_.push_back([this, source, remote_id, arguments, reply, deadline] {
         if (std::chrono::steady_clock::now() > deadline) { reply(false, "REQUEST_EXPIRED"); return; }
-        if (ControllerEvents(remote_id) != source || !IsAuthorizedController(remote_id)) return;
+        if (VoiceBlocksRemoteInput() || ControllerEvents(remote_id) != source ||
+            !IsAuthorizedController(remote_id)) return;
         try { reply(true, desktop_automation_.Execute(remote_id, arguments)); }
         catch (const std::exception& error) {
           const std::string code = error.what();
@@ -72,7 +74,8 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
       automation_tasks_.push_back([this, source, remote_id, operation, reply, deadline] {
         if (std::chrono::steady_clock::now() > deadline) { reply(false, "REQUEST_EXPIRED"); return; }
-        if (ControllerEvents(remote_id) != source || !IsAuthorizedController(remote_id)) return;
+        if (VoiceBlocksRemoteInput() || ControllerEvents(remote_id) != source ||
+            !IsAuthorizedController(remote_id)) return;
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
         if (operation == "status") {
           const auto state = QueryScreenLock();

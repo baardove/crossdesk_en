@@ -16,6 +16,8 @@ namespace crossdesk {
 
 struct SupportConfig {
   bool enabled = false;
+  bool dedicated = false;
+  std::string configuration_error;
   bool lock_gateway = true;
   bool require_host_approval = true;
   std::string title = "CrossDesk Support";
@@ -112,8 +114,8 @@ class SupportCallHomeClient {
 
  private:
   void RunBeaconLoop();
-  void SendDeleteBestEffort(const SupportConfig& config,
-                            const std::string& device_id);
+  bool DeleteRequest(const SupportConfig& config, const std::string& device_id,
+                     const std::string& request_id);
 
   mutable std::mutex mutex_;
   std::condition_variable wake_cv_;
@@ -124,6 +126,7 @@ class SupportCallHomeClient {
   SupportConfig config_;
   IdentityProvider identity_provider_;
   std::string note_;
+  std::string request_id_;
   std::string last_checked_in_device_id_;
   CallHomeStatus status_;
 };

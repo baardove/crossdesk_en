@@ -32,3 +32,9 @@ logs/
 dist/
 __pycache__/
 *.pyc
+
+# Private Support packages and local deployment settings
+build-support/
+*.env
+support.json
+*support-*.zip

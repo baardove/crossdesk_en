@@ -3,6 +3,13 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.12-bom-0.1",
+      "version": "1.7.12-BOM-branch-0.1",
+      "title": "1.7.12-BOM-branch-0.1: Desktop voice calls and Quick Support",
+      "date": "2026-12-15",
+      "body": "CrossDesk 1.7.12 adds independent display selection, saved session preferences and optional mobile clipboard sync. Open the right-hand Voice panel to call another compatible desktop user. Both people can mute or end the call. The receive-only Quick Support edition can request help from a technician and includes optional AI chat and Gemini Live when enabled on the support server.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.10-bom-0.1",
       "version": "1.7.10-BOM-branch-0.1",
       "title": "1.7.10-BOM-branch-0.1: CrossDesk 1.7.10 and original password rules",
