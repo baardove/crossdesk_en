@@ -13,6 +13,11 @@ on:
         required: false
         type: boolean
         default: false
+      support_only:
+        description: "Build only the Support artifact"
+        required: false
+        type: boolean
+        default: false
       support_gateway:
         description: "Optional default Support gateway (host:port) baked into support.json"
         required: false
@@ -108,6 +113,7 @@ jobs:
           }
 
       - name: Prepare NSIS plugins
+        if: ${{ !inputs.support_only }}
         shell: pwsh
         run: |
           $url = "https://github.com/DigitalMediaServer/NSIS-INetC-plugin/releases/download/v1.0.5.7/InetC.zip"
@@ -119,6 +125,7 @@ jobs:
           Copy-Item "${{ github.workspace }}\apps\desktop\scripts\windows\nsProcess.dll" (Join-Path $nsisPluginDir "nsProcess.dll") -Force
 
       - name: Build and verify Standard Windows x64 Installer
+        if: ${{ !inputs.support_only }}
         shell: pwsh
         run: |
           $cudaFlag = if ("${{ inputs.use_cuda }}" -eq "true") { "true" } else { "false" }
@@ -143,6 +150,7 @@ jobs:
           Copy-Item $installer $artifactDir -Force
 
       - name: Build Portable Windows x64 Edition
+        if: ${{ !inputs.support_only }}
         shell: pwsh
         run: |
           $cudaFlag = if ("${{ inputs.use_cuda }}" -eq "true") { "true" } else { "false" }
@@ -156,7 +164,7 @@ jobs:
           Copy-Item "apps/desktop/scripts/windows/crossdesk-win-x64-portable-$env:FULL_VERSION.zip" windows-artifacts -Force
 
       - name: Build Quick-Support Host-Only Windows x64 Edition
-        if: inputs.build_support
+        if: inputs.build_support || inputs.support_only
         shell: pwsh
         env:
           SUPPORT_GATEWAY: ${{ inputs.support_gateway }}
@@ -194,29 +202,51 @@ jobs:
           Remove-Item $supportDir -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $supportDir | Out-Null
 
-          foreach ($required in @("crossdesk.exe", "slint_cpp.dll", "crossdesk_privacy_window.dll")) {
-            if (!(Test-Path (Join-Path $buildDir $required))) {
-              throw "Missing required support package file: $required"
-            }
-          }
-
-          $editionOutput = Join-Path $env:RUNNER_TEMP "crossdesk-support-edition.txt"
           try {
-            $edition = Start-Process -FilePath (Join-Path $buildDir "crossdesk.exe") `
-              -ArgumentList "--support-edition" -RedirectStandardOutput $editionOutput -Wait -PassThru
-            if ($edition.ExitCode -ne 0 -or (Get-Content -Raw $editionOutput).Trim() -ne "support") {
-              throw "The built executable does not identify itself as the Support edition."
+            $payload = [ordered]@{
+              "crossdesk.exe" = "CrossDeskSupport.exe"
+              "slint_cpp.dll" = "slint_cpp.dll"
+              "crossdesk_privacy_window.dll" = "crossdesk_privacy_window.dll"
+              "wgc_plugin.dll" = "wgc_plugin.dll"
+              "crossdesk_privacy_cursor_helper.exe" = "crossdesk_privacy_cursor_helper.exe"
             }
-          } finally {
-            Remove-Item $editionOutput -Force -ErrorAction SilentlyContinue
-          }
-          Copy-Item (Join-Path $buildDir "crossdesk.exe") (Join-Path $supportDir "CrossDeskSupport.exe") -Force
-          Copy-Item (Join-Path $buildDir "slint_cpp.dll") $supportDir -Force
-          Copy-Item (Join-Path $buildDir "crossdesk_privacy_window.dll") $supportDir -Force
-          Copy-Item "${{ github.workspace }}\tools\support-callhome\support.example.json" (Join-Path $supportDir "support.example.json") -Force
-          Copy-Item "${{ github.workspace }}\tools\support-callhome\README.md" (Join-Path $supportDir "SUPPORT_README.md") -Force
+            foreach ($entry in $payload.GetEnumerator()) {
+              $source = Join-Path $buildDir $entry.Key
+              if (!(Test-Path -LiteralPath $source -PathType Leaf)) {
+                throw "Missing required Support package file: $($entry.Key)"
+              }
+              $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($source))
+              try {
+                $reader.BaseStream.Position = 0x3c
+                $reader.BaseStream.Position = $reader.ReadInt32()
+                if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+                  throw "Expected a Windows x64 binary: $source"
+                }
+              } finally {
+                $reader.Dispose()
+              }
+              Copy-Item -LiteralPath $source -Destination (Join-Path $supportDir $entry.Value)
+            }
 
-          try {
+            $supportExe = Join-Path $supportDir "CrossDeskSupport.exe"
+            if ((Get-Item -LiteralPath $supportExe).VersionInfo.ProductVersion -ne $env:FULL_VERSION) {
+              throw "The staged Support executable version does not match $env:FULL_VERSION."
+            }
+            # This CLI exits before application startup, without opening a profile or contacting the gateway.
+            $editionOutput = Join-Path $env:RUNNER_TEMP "crossdesk-support-edition.txt"
+            try {
+              $edition = Start-Process -FilePath $supportExe -WorkingDirectory $supportDir `
+                -ArgumentList "--support-edition" -RedirectStandardOutput $editionOutput -Wait -PassThru
+              if ($edition.ExitCode -ne 0 -or (Get-Content -Raw $editionOutput).Trim() -ne "support") {
+                throw "The staged executable does not identify itself as the Support edition."
+              }
+            } finally {
+              Remove-Item $editionOutput -Force -ErrorAction SilentlyContinue
+            }
+
+            Copy-Item "${{ github.workspace }}\tools\support-callhome\support.example.json" (Join-Path $supportDir "support.example.json") -Force
+            Copy-Item "${{ github.workspace }}\tools\support-callhome\README.md" (Join-Path $supportDir "SUPPORT_README.md") -Force
+
             $cfg = [ordered]@{
               enabled = $true
               lock_gateway = $true
@@ -238,7 +268,7 @@ jobs:
           }
 
       - name: Upload separate Support artifact
-        if: inputs.build_support
+        if: inputs.build_support || inputs.support_only
         uses: actions/upload-artifact@v6
         with:
           name: crossdesk-windows-x64-support-${{ env.FULL_VERSION }}
@@ -247,6 +277,7 @@ jobs:
           if-no-files-found: error
 
       - name: Generate SHA256SUMS
+        if: ${{ !inputs.support_only }}
         shell: pwsh
         run: |
           Push-Location "${{ github.workspace }}\windows-artifacts"
@@ -268,6 +299,7 @@ jobs:
           key: "${{ runner.os }}-xmake-deps-intel-${{ github.run_id }}"
 
       - name: Upload Windows x64 artifacts
+        if: ${{ !inputs.support_only }}
         uses: actions/upload-artifact@v6
         with:
           name: crossdesk-windows-x64-${{ env.FULL_VERSION }}

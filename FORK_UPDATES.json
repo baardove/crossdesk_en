@@ -3,6 +3,13 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.12-bom-0.4",
+      "version": "1.7.12-BOM-branch-0.4",
+      "title": "1.7.12-BOM-branch-0.4: Windows Support package",
+      "date": "2026-12-15",
+      "body": "The portable Windows x64 Support edition includes the Windows Graphics Capture and privacy cursor helpers. Extract the entire ZIP and run CrossDeskSupport.exe to request help.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.12-bom-0.3",
       "version": "1.7.12-BOM-branch-0.3",
       "title": "1.7.12-BOM-branch-0.3: Personal names for remote support",
