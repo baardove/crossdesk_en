@@ -67,6 +67,9 @@
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#if !defined(CROSSDESK_SUPPORT_ONLY) || !CROSSDESK_SUPPORT_ONLY
+#include "platform/macos/gui/runtime/mac_support_url.h"
+#endif
 #include "platform/macos/runtime_daemon.h"
 #include "platform/macos/privacy/privacy_display_off.h"
 #endif
@@ -838,6 +841,10 @@ int main(int argc, char* argv[]) {
   const auto result = AcquireInstance(client_instance, InstanceRole::kClient);
   if (result != InstanceResult::kAcquired)
     return ExitForExistingInstance(result, !child && !login_launch, instance_app);
+
+#if defined(__APPLE__) && (!defined(CROSSDESK_SUPPORT_ONLY) || !CROSSDESK_SUPPORT_ONLY)
+  if (!support_config.enabled) crossdesk::platform::InstallMacSupportUrlHandler();
+#endif
 
 #ifdef __linux__
   if (support_config.dedicated) {

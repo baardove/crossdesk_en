@@ -3,6 +3,13 @@
   "repository": "baardove/crossdesk_en",
   "updates": [
     {
+      "id": "fork-1.7.12-bom-0.2",
+      "version": "1.7.12-BOM-branch-0.2",
+      "title": "1.7.12-BOM-branch-0.2: Specialist queues and Mac desktop connections",
+      "date": "2026-12-15",
+      "body": "Open Queue beside DeskHub to view requests in waiting order. People requesting support can suggest a team, describe their issue or do both. The support server assigns a queue. Technicians can transfer a request in the web panel or open the full Mac app with a single-use link. Connections still require approval.\n\nReleases: https://github.com/baardove/crossdesk_en/releases"
+    },
+    {
       "id": "fork-1.7.12-bom-0.1",
       "version": "1.7.12-BOM-branch-0.1",
       "title": "1.7.12-BOM-branch-0.1: Desktop voice calls and Quick Support",

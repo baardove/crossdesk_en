@@ -22,15 +22,17 @@ h2{font-size:1.15rem;line-height:1.3}
 #access{max-width:29rem;margin-top:1.65rem}
 form{display:grid;gap:.7rem}
 label{font-weight:650}
-input,button{font:inherit;border:1px solid var(--border);border-radius:.5rem;min-height:2.65rem;padding:.45rem .8rem}
+input,button,select{font:inherit;border:1px solid var(--border);border-radius:.5rem;min-height:2.65rem;padding:.45rem .8rem}
 input{min-width:0;width:100%;background:#fff;color:var(--ink)}
 button{cursor:pointer;color:var(--accent-dark);background:#edf6f2;border-color:#abc7bd;font-weight:650}
 button.primary{background:var(--accent);color:white;border-color:var(--accent)}
 button:disabled{opacity:.55;cursor:default}
 button:hover:not(:disabled){filter:brightness(.95)}
-input:focus-visible,button:focus-visible{outline:none;border-color:#287d6c;box-shadow:inset 0 0 0 2px #287d6c}
+input:focus-visible,button:focus-visible,select:focus-visible{outline:none;border-color:#287d6c;box-shadow:inset 0 0 0 2px #287d6c}
 .status-bar{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin:1.75rem 0 .85rem;color:var(--muted)}
 #status[data-error="true"]{color:#8d302a}
+.queue-filter{display:flex;gap:.6rem;align-items:center;margin-bottom:.85rem}
+.move{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem}
 #requests{padding:0;margin:0;list-style:none;display:grid;gap:.75rem}
 .request-top{display:flex;justify-content:space-between;align-items:flex-start;gap:1rem}
 .wait{font-size:.9rem;color:var(--accent-dark);border-radius:1rem;padding:.15rem .65rem;background:#edf6f2;white-space:nowrap}
@@ -39,7 +41,8 @@ input:focus-visible,button:focus-visible{outline:none;border-color:#287d6c;box-s
 dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:.6rem 1rem;margin:1rem 0 0}
 dt{font-size:.85rem}
 dd{margin:0;font-weight:600}
-.copy{margin-top:1rem}
+.actions{display:flex;flex-wrap:wrap;gap:.55rem;margin-top:1rem}
+button[aria-disabled="true"]{opacity:.55;cursor:default}
 #empty{margin-top:.8rem;padding:2rem;text-align:center}
 [hidden]{display:none!important}
 </style>
@@ -54,7 +57,7 @@ dd{margin:0;font-weight:600}
 </header>
 <main>
   <h1>Support queue</h1>
-  <p class="subhead">Review requests in arrival order and copy a device ID to connect from DeskHub.</p>
+  <p class="subhead">Open a request in the full CrossDesk desktop app or copy its device ID.</p>
   <section id="access" class="card" aria-labelledby="access-title">
     <form id="login">
       <h2 id="access-title">Technician access</h2>
@@ -67,12 +70,16 @@ dd{margin:0;font-weight:600}
     <p id="status" role="status" aria-live="polite">Sign in to view requests.</p>
     <button id="refresh" type="button" hidden>Refresh</button>
   </div>
+  <div id="queue-filter" class="queue-filter" hidden>
+    <label for="queue-type">Queue</label>
+    <select id="queue-type"><option value="">All queues</option></select>
+  </div>
   <ol id="requests" aria-label="Support requests"></ol>
   <section id="empty" class="card" hidden>
     <h2>No requests waiting</h2>
     <p class="muted">New requests will appear automatically.</p>
   </section>
-  <p id="copy-status" role="status" aria-live="polite"></p>
+  <p id="action-status" role="status" aria-live="polite"></p>
 </main>
 <template id="request">
   <li class="card">
@@ -82,7 +89,14 @@ dd{margin:0;font-weight:600}
     </div>
     <p class="note" hidden></p>
     <dl></dl>
-    <button class="copy" type="button">Copy device ID</button>
+    <div class="actions">
+      <button class="connect primary" type="button">Connect</button>
+      <button class="copy" type="button">Copy device ID</button>
+      <div class="move" role="group" aria-label="Move request">
+        <select class="move-type" aria-label="Destination queue"></select>
+        <button class="move-button" type="button">Move</button>
+      </div>
+    </div>
   </li>
 </template>
 <script>
@@ -104,6 +118,19 @@ let queueSignature = "";
 let generation = 0;
 let lastEntries = [];
 let updatedAt = 0;
+const launchStates = new Map();
+const filter = byId("queue-type");
+const filterContainer = byId("queue-filter");
+const queueNames = new Map([
+  ["general", "General"], ["software", "Software"], ["hardware", "Hardware"], ["network", "Network"],
+]);
+const moveSelections = new Map();
+const moving = new Set();
+let visibleQueues = [];
+let queueEntries = [];
+let queueRevision = 0;
+const actionStatus = byId("action-status");
+const launchHint = "If CrossDesk doesn’t open, install or update the full desktop app, or copy the device ID.";
 
 function announce(message, error = false) {
   if (status.textContent !== message) status.textContent = message;
@@ -115,6 +142,11 @@ function clearQueue() {
   empty.hidden = true;
   queueSignature = "";
   lastEntries = [];
+  launchStates.clear();
+  moveSelections.clear();
+  moving.clear();
+  queueEntries = [];
+  filterContainer.hidden = true;
 }
 
 function signedOut(message, error = false) {
@@ -126,7 +158,7 @@ function signedOut(message, error = false) {
   signOut.hidden = true;
   refresh.hidden = true;
   clearQueue();
-  byId("copy-status").textContent = "";
+  actionStatus.textContent = "";
   announce(message, error);
   input.focus();
 }
@@ -150,13 +182,165 @@ function updateElapsed() {
   });
 }
 
+function updateConnectButton(button, state) {
+  const ready = state.ticket && performance.now() < state.expires;
+  button.textContent = ready ? "Open CrossDesk" : "Connect";
+  button.setAttribute("aria-disabled", String(state.pending));
+}
+
+async function connect(entry, state) {
+  if (state.pending || !token) return;
+  const updateButton = () => {
+    const button = [...list.querySelectorAll(".connect")].find(
+      candidate => candidate.dataset.requestRef === entry.request_ref);
+    if (button) updateConnectButton(button, state);
+  };
+  const openDesktop = () => {
+    window.location.href = `crossdesk-support://connect/${state.ticket}`;
+    actionStatus.textContent = launchHint;
+  };
+  if (state.ticket && performance.now() < state.expires) {
+    openDesktop();
+    state.ticket = "";
+    updateButton();
+    return;
+  }
+  state.ticket = "";
+  state.pending = true;
+  updateButton();
+  const requestGeneration = generation;
+  const started = performance.now();
+  actionStatus.textContent = "Preparing CrossDesk connection…";
+  try {
+    const response = await fetch("./api/v1/support/launch", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: entry.device_id, request_ref: entry.request_ref }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
+    if (generation !== requestGeneration) return;
+    if (response.status === 401 || response.status === 403) {
+      signedOut("The technician token was rejected.", true);
+      return;
+    }
+    if (response.status === 404) {
+      actionStatus.textContent = "This request is no longer available. Refresh the queue and choose an active request.";
+      void loadQueue();
+      return;
+    }
+    if (!response.ok) throw new Error("Launch unavailable");
+    const { ticket } = await response.json();
+    if (generation !== requestGeneration || launchStates.get(entry.request_ref) !== state) return;
+    if (typeof ticket !== "string" || !/^[0-9a-f]{64}$/.test(ticket)) throw new Error("Invalid ticket");
+    state.ticket = ticket;
+    state.expires = started + 60000;
+    setTimeout(() => {
+      if (state.ticket === ticket) {
+        state.ticket = "";
+        updateButton();
+      }
+    }, Math.max(0, state.expires - performance.now()));
+    if (navigator.userActivation?.isActive) {
+      openDesktop();
+    } else {
+      actionStatus.textContent = `Select Open CrossDesk to continue. ${launchHint}`;
+    }
+  } catch {
+    if (generation === requestGeneration)
+      actionStatus.textContent = "Couldn’t prepare the connection. Try Connect again or copy the device ID.";
+  } finally {
+    state.pending = false;
+    if (generation === requestGeneration) updateButton();
+  }
+}
+
+function renderQueues() {
+  const selected = filter.value;
+  const entries = selected ? queueEntries.filter(entry => entry.queue_type === selected) : queueEntries;
+  announce(`${entries.length} ${entries.length === 1 ? "request" : "requests"} waiting · Live updates`);
+  showQueue(entries);
+  empty.querySelector("h2").textContent =
+    selected ? `No requests waiting in ${queueNames.get(selected)}` : "No requests waiting";
+}
+
+function setQueueFilters(queueTypes) {
+  if (queueTypes.join() !== visibleQueues.join()) {
+    const selected = filter.value;
+    visibleQueues = queueTypes;
+    filter.replaceChildren();
+    if (queueTypes.length > 1) filter.add(new Option("All queues", ""));
+    for (const queue of queueTypes) filter.add(new Option(queueNames.get(queue), queue));
+    if (queueTypes.includes(selected) || (selected === "" && queueTypes.length > 1)) {
+      filter.value = selected;
+    }
+  }
+  filterContainer.hidden = queueTypes.length === 0;
+}
+
+async function moveRequest(entry, queueType) {
+  if (!token || moving.has(entry.request_ref) || !queueNames.has(queueType)) return;
+  const requestGeneration = generation;
+  moving.add(entry.request_ref);
+  const updateButton = () => {
+    const button = [...list.querySelectorAll(".move-button")].find(
+      candidate => candidate.dataset.requestRef === entry.request_ref);
+    if (button) button.setAttribute("aria-disabled", String(moving.has(entry.request_ref)));
+  };
+  updateButton();
+  try {
+    const response = await fetch("./api/v1/support/reassign", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: entry.device_id, request_ref: entry.request_ref, queue_type: queueType }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
+    if (generation !== requestGeneration) return;
+    if (response.status === 401 || response.status === 403) {
+      signedOut("The technician token was rejected.", true);
+      return;
+    }
+    if (response.status === 404) {
+      actionStatus.textContent = "This request changed or is no longer in your queue.";
+      void loadQueue();
+      return;
+    }
+    if (!response.ok) throw new Error("Could not move request");
+    const result = await response.json();
+    if (generation !== requestGeneration) return;
+    if (!result.ok || result.queue_type !== queueType) throw new Error("Invalid move response");
+    actionStatus.textContent = `Moved device ${entry.device_id} to ${queueNames.get(queueType)}.`;
+    moveSelections.delete(entry.request_ref);
+    queueRevision++;
+    queueEntries = queueEntries.filter(item => item.request_ref !== entry.request_ref);
+    renderQueues();
+    void loadQueue();
+  } catch {
+    if (generation === requestGeneration)
+      actionStatus.textContent = "Couldn’t move this request. Refresh the queue and try again.";
+  } finally {
+    if (generation === requestGeneration) {
+      moving.delete(entry.request_ref);
+      updateButton();
+    }
+  }
+}
+
 function showQueue(entries) {
   updatedAt = Date.now();
   lastEntries = entries;
   const signature = JSON.stringify(entries.map(({ waiting_seconds, ...entry }) => entry));
   if (signature !== queueSignature) {
     queueSignature = signature;
-    const focusedDevice = document.activeElement?.dataset.device;
+    const focused = document.activeElement?.dataset;
+    const visibleRefs = new Set(queueEntries.map(entry => entry.request_ref));
+    for (const ref of moveSelections.keys()) {
+      if (!visibleRefs.has(ref)) moveSelections.delete(ref);
+    }
+    for (const ref of launchStates.keys()) {
+      if (!visibleRefs.has(ref)) launchStates.delete(ref);
+    }
     const rows = entries.map(entry => {
       const row = template.content.cloneNode(true);
       row.querySelector("h2").textContent = entry.host_name || "Support request";
@@ -167,27 +351,69 @@ function showQueue(entries) {
       }
       const details = row.querySelector("dl");
       detail(details, "Device ID", entry.device_id);
+      detail(details, "Queue", queueNames.get(entry.queue_type));
+      if (entry.recommended_queue !== entry.queue_type) {
+        detail(details, "Suggested queue", queueNames.get(entry.recommended_queue));
+      }
       detail(details, "User", entry.user_name);
       detail(details, "Platform", entry.platform);
       detail(details, "Version", entry.version);
       detail(details, "Gateway", entry.gateway_host && `${entry.gateway_host}:${entry.gateway_port}`);
       detail(details, "Connection approval", entry.require_approval ? "Required" : "Not required");
-      const button = row.querySelector("button");
-      button.dataset.device = entry.device_id;
+      const connectButton = row.querySelector(".connect");
+      connectButton.hidden = !entry.launch_available;
+      connectButton.dataset.requestRef = entry.request_ref;
+      connectButton.dataset.action = "connect";
+      if (entry.launch_available) {
+        if (!launchStates.has(entry.request_ref)) {
+          launchStates.set(entry.request_ref, { pending: false, ticket: "", expires: 0 });
+        }
+        const state = launchStates.get(entry.request_ref);
+        updateConnectButton(connectButton, state);
+        connectButton.onclick = () => void connect(entry, state);
+      }
+      const button = row.querySelector(".copy");
+      button.dataset.requestRef = entry.request_ref;
+      button.dataset.action = "copy";
       button.setAttribute("aria-label", `Copy device ID ${entry.device_id}`);
       button.onclick = async () => {
         try {
           await navigator.clipboard.writeText(entry.device_id);
-          byId("copy-status").textContent = `Copied device ID ${entry.device_id}.`;
+          byId("action-status").textContent = `Copied device ID ${entry.device_id}.`;
         } catch {
-          byId("copy-status").textContent = "Clipboard unavailable. Select the device ID to copy it.";
+          byId("action-status").textContent = "Clipboard unavailable. Select the device ID to copy it.";
         }
+      };
+      const select = row.querySelector(".move-type");
+      const move = row.querySelector(".move-button");
+      for (const control of [select, move]) control.dataset.requestRef = entry.request_ref;
+      select.dataset.action = "move-type";
+      move.dataset.action = "move";
+      select.setAttribute("aria-label", `Destination queue for device ${entry.device_id}`);
+      move.setAttribute("aria-label", `Move device ${entry.device_id} to selected queue`);
+      select.add(new Option("Move to queue…", ""));
+      for (const [queue, name] of queueNames) {
+        if (queue !== entry.queue_type) select.add(new Option(name, queue));
+      }
+      select.value = moveSelections.get(entry.request_ref) || "";
+      const updateMove = () => move.setAttribute(
+        "aria-disabled", String(!select.value || moving.has(entry.request_ref)));
+      updateMove();
+      select.onchange = () => {
+        moveSelections.set(entry.request_ref, select.value);
+        updateMove();
+      };
+      move.onclick = () => {
+        if (move.getAttribute("aria-disabled") !== "true") void moveRequest(entry, select.value);
       };
       return row;
     });
     list.replaceChildren(...rows);
-    if (focusedDevice) {
-      [...list.querySelectorAll("button")].find(button => button.dataset.device === focusedDevice)?.focus();
+    if (focused?.action) {
+      const replacement = [...list.querySelectorAll("button, select")].find(
+        button => !button.hidden && button.dataset.requestRef === focused.requestRef &&
+          button.dataset.action === focused.action);
+      (replacement || (filterContainer.hidden ? refresh : filter)).focus();
     }
   }
   empty.hidden = entries.length > 0;
@@ -197,6 +423,7 @@ function showQueue(entries) {
 async function loadQueue() {
   if (!token || pending) return;
   const requestGeneration = generation;
+  const revision = queueRevision;
   pending = true;
   submit.disabled = true;
   refresh.disabled = true;
@@ -212,18 +439,21 @@ async function loadQueue() {
       return;
     }
     if (!response.ok) throw new Error("Queue unavailable");
-    const { requests } = await response.json();
-    if (generation !== requestGeneration) return;
+    const { requests, queue_types } = await response.json();
+    if (generation !== requestGeneration || revision !== queueRevision) return;
     if (!Array.isArray(requests)) throw new Error("Invalid queue");
     const opening = !access.hidden;
     access.hidden = true;
     signOut.hidden = false;
     refresh.hidden = false;
-    announce(`${requests.length} ${requests.length === 1 ? "request" : "requests"} waiting · Live updates`);
-    showQueue(requests);
+    queueEntries = requests;
+    setQueueFilters(Array.isArray(queue_types)
+      ? queue_types.filter(queue => queueNames.has(queue))
+      : [...queueNames.keys()]);
+    renderQueues();
     if (opening) signOut.focus();
   } catch {
-    if (generation !== requestGeneration) return;
+    if (generation !== requestGeneration || revision !== queueRevision) return;
     clearQueue();
     announce("Queue unavailable. Retrying automatically.", true);
   } finally {
@@ -231,6 +461,7 @@ async function loadQueue() {
       pending = false;
       submit.disabled = false;
       refresh.disabled = false;
+      if (revision !== queueRevision) void loadQueue();
     }
   }
 }
@@ -244,6 +475,7 @@ form.addEventListener("submit", event => {
   void loadQueue();
 });
 signOut.addEventListener("click", () => signedOut("Signed out. Sign in to view requests."));
+filter.addEventListener("change", renderQueues);
 refresh.addEventListener("click", () => void loadQueue());
 setInterval(loadQueue, 5000);
 setInterval(updateElapsed, 1000);

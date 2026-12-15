@@ -207,8 +207,6 @@ Turn on the speaker in the controller’s session toolbar to hear the Windows ho
 
 Mixing software can route microphone audio to a playback device. Anyone listening to that output can hear the microphone even when microphone forwarding is off. If you hear unexpected microphone audio, turn off **Capture all audio outputs** and save. If you still hear it, check whether the mixer routes the microphone to the default playback device. To stop listening to all remote audio immediately, turn off the speaker in the controller’s toolbar.
 
-<a id="microphone-forwarding"></a>
-
 ### Talk during a desktop session
 
 Connect from the desktop app and open the main remote screen. With a compatible, interactive desktop on each end, select **Voice call** near the upper right, then **Start call**. The person receiving help can accept or decline on their own computer. An unanswered invitation expires after 30 seconds. Allow microphone access when prompted.
@@ -217,9 +215,19 @@ Use **Mute microphone** to stop sending audio. The person receiving help confirm
 
 ### Ask for help with Quick Support
 
-Open the configured **CrossDesk Support** app and choose **Request help** to join the technician queue. You can add a note about the problem. The queue receives your device ID, temporary access password, computer and user names, and note. Technicians can use DeskHub to connect. Check who is connecting before you approve a session. Use **Cancel request** to leave the queue.
+Open **CrossDesk Support**. Suggest General, Software, Hardware or Network, describe the problem in up to 256 characters, or do both. Choose **Request help**. The server makes the final decision and the app shows your assigned queue. Your support provider receives the device ID, temporary access password, computer and user names, suggestion and description. Keep secrets out of the description.
+
+Use **Cancel request** to leave the queue. If a technician moves the request, you keep your place by arrival time. Check who is connecting before approving a session.
 
 If your support provider enables **AI Help**, you can type a question or choose Gemini Live to speak. Messages and audio you choose to share go to Google Gemini. Keep passwords and private access codes out of your messages. AI voice stops when a technician connects. You can request human help even when AI Help is unavailable.
+
+### Take a support request
+
+In the full app, choose **Queue** beside **DeskHub**. DeskHub keeps saved devices. Queue shows current requests with the longest wait first. Filter by team and select **Connect** to start a session. The person receiving help must approve the connection.
+
+In the web panel, select the destination queue on a request and choose **Move** to transfer it. To connect on a Mac, choose **Connect** and allow the browser to open CrossDesk. If prompted, choose **Open CrossDesk**. A link works once for up to 60 seconds. If the request changes or the link expires, refresh and select the current request again.
+
+<a id="microphone-forwarding"></a>
 
 ### Microphone forwarding
 

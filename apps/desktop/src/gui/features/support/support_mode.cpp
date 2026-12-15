@@ -17,6 +17,18 @@
 namespace crossdesk {
 namespace {
 
+bool ValidQueueType(std::string_view type) {
+  return type == "general" || type == "software" || type == "hardware" || type == "network";
+}
+
+std::string ReadQueueType(const nlohmann::json& item) {
+  if (!item.is_object()) return "general";
+  const auto value = item.find("queue_type");
+  if (value == item.end() || !value->is_string()) return "general";
+  auto type = value->get<std::string>();
+  return ValidQueueType(type) ? type : "general";
+}
+
 std::string TrimAscii(std::string_view input) {
   size_t start = 0;
   while (start < input.size() &&
@@ -481,6 +493,7 @@ std::string SupportCallHomeClient::BuildCheckinPayload(
       {"protocol_version", protocol::kSupportCallHomeProtocolVersion},
       {"require_approval", require_approval},
   };
+  if (identity.queue_type == "auto" || ValidQueueType(identity.queue_type)) payload["queue_type"] = identity.queue_type;
   return payload.dump();
 }
 
@@ -512,7 +525,10 @@ bool SupportCallHomeClient::ParseQueueResponse(
       entry.platform = item.value("platform", "");
       entry.version = item.value("version", "");
       entry.waiting_seconds = item.value("waiting_seconds", int64_t{0});
-      entry.require_approval = item.value("require_approval", true);
+      entry.queue_type = ReadQueueType(item);
+      entry.request_ref = item.value("request_ref", "");
+      entry.launch_available = item.value("launch_available", false);
+      entry.require_approval = item.value("require_approval", false);
       if (entry.device_id.size() != 9 ||
           entry.device_id.find_first_not_of("0123456789") != std::string::npos ||
           entry.waiting_seconds < 0) continue;
@@ -606,8 +622,9 @@ void SupportCallHomeClient::RunBeaconLoop() {
           last_checked_in_device_id_ = identity.device_id;
           const auto now_epoch = std::chrono::duration_cast<std::chrono::seconds>(
               std::chrono::system_clock::now().time_since_epoch()).count();
-          status_ = {CallHomeState::Online, "Visible in DeskHub", "",
-                     now_epoch};
+          const auto reply = nlohmann::json::parse(res->body, nullptr, false);
+          status_ = {CallHomeState::Online, "Visible in the support queue", "",
+                     now_epoch, ReadQueueType(reply)};
         } else {
           const std::string err = res
               ? ("HTTP " + std::to_string(res->status))

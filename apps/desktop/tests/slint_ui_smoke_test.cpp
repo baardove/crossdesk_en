@@ -773,9 +773,23 @@ bool VerifyWorkbenchActions() {
   click(gateway_x, 20);
   if (!window->get_gateway_popup_open()) return fail("open Gateways");
   window->set_gateway_popup_open(false);
-  // DeskHub is right-aligned beside the menu button on the top bar.
-  click(width - 104, 20);
-  if (!gallery_opened) return fail("open DeskHub");
+  // Queue and DeskHub are independent destinations in the same toolbar.
+  int queue_refreshes = 0;
+  window->on_refresh_support_queue([&] { ++queue_refreshes; });
+  click(width - 97, 20);
+  if (!window->get_support_queue_open() || gallery_opened || queue_refreshes != 1)
+    return fail("open Queue without opening DeskHub");
+  window->window().dispatch_key_press_event("\x1b");
+  window->window().dispatch_key_release_event("\x1b");
+  if (window->get_support_queue_open()) return fail("close Queue with Escape");
+  click(width - 97, 20);
+  click(width - 97, 20);
+  if (window->get_support_queue_open() || queue_refreshes != 2)
+    return fail("toggle Queue closed");
+  click(width - 97, 20);
+  click(width - 178, 20);
+  if (!gallery_opened || window->get_support_queue_open() || queue_refreshes != 3)
+    return fail("open DeskHub and close Queue");
   // When controlled, the 3rd "Controlled" segment appears and shows the full card.
   crossdesk::ui::ControllerEntry ctrl{};
   ctrl.remote_id = "111222333";

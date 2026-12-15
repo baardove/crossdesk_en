@@ -21,7 +21,7 @@
 #include <remote_action.h>
 
 #include "application/signal_connection_indicator.h"
-#include "features/support/support_mode.h"
+#include "features/support/support_launch.h"
 #ifdef _WIN32
 #include "platform/windows/service/autostart_control.h"
 #endif
@@ -369,17 +369,28 @@ private:
   void SetSupportHelpRequested(bool requested);
   void SetSupportAiOpen(bool open);
   void PollSupportQueue(bool force = false);
+  void SyncSupportQueueRows();
+  void PollSupportLaunch();
+  std::future<SupportLaunchResult> support_launch_redemption_;
+  std::optional<std::pair<std::string, std::string>> support_launch_queue_config_;
   void ConnectSupportQueueDevice(const std::string& device_id);
-  void JoinSupportQueueThread();
   SupportCallHomeClient support_call_home_;
   bool support_help_requested_ = false;
+  bool support_request_missing_details_ = false;
+  std::string support_request_queue_type_;
   std::future<void> support_help_cancellation_;
   std::string last_approval_prompt_id_;
-  std::mutex support_queue_mutex_;
+  struct SupportQueuePollResult {
+    bool configured = false;
+    std::vector<SupportQueueEntry> entries;
+    std::string error;
+  };
   std::vector<SupportQueueEntry> support_queue_entries_;
-  std::string support_queue_error_;
-  std::atomic<bool> support_queue_fetching_{false};
-  std::thread support_queue_thread_;
+  std::future<SupportQueuePollResult> support_queue_poll_;
+  std::pair<std::string, std::string> support_queue_config_;
+  bool support_queue_open_ = false;
+  int support_queue_filter_ = 0;
+  bool support_queue_poll_obsolete_ = false;
   std::chrono::steady_clock::time_point last_support_queue_poll_{};
   bool OpenUrl(const std::string &url);
 

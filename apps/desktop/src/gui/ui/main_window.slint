@@ -16,7 +16,8 @@ import { GalleryStrings } from "device_strings.slint";
 import { DeviceCardBadge, DeviceCardStyle } from "device_card_actions.slint";
 import { GalleryMenuButton, GalleryMenuItem } from "gallery_menu_button.slint";
 import { DeviceGroupDialog, DeviceGroupOption } from "device_group_dialog.slint";
-import { GalleryView, GalleryTile, GalleryRecentDevice, GalleryActionDevice, SupportQueueItem } from "gallery_view.slint";
+import { GalleryView, GalleryTile, GalleryRecentDevice, GalleryActionDevice } from "gallery_view.slint";
+import { SupportQueueView, SupportQueueItem } from "support_queue_view.slint";
 import { GalleryNetworkDialog, GalleryNetworkDevice } from "gallery_network_dialog.slint";
 import { SettingsDialog, SettingsButton, SettingsSelect, SettingsGroup, SettingsRow, SettingsToggleRow, SettingsHintArea, SettingsHintToggleRow } from "settings_controls.slint";
 import { GallerySettings } from "gallery_settings.slint";
@@ -590,6 +591,8 @@ export component MainWindow inherits Window {
     in property <[GalleryNetworkDevice]> gallery-network-devices;
     in property <[SupportQueueItem]> support-queue;
     in property <bool> support-queue-configured: false;
+    in property <bool> support-queue-loading: false;
+    in-out property <int> support-queue-filter: 0;
     in property <string> support-queue-error: "";
     in-out property <bool> support-queue-open: false;
     callback connect-support-device(string);
@@ -684,7 +687,7 @@ export component MainWindow inherits Window {
         root.custom-titlebar && !root.gallery-fullscreen ? LinuxTitlebarStyle.height : 0px;
     out property <length> minimum-window-width: root.support-mode ? (root.support-ai-open ? 780px : 440px) : 640px;
     out property <length> minimum-window-height:
-        (root.support-mode ? 430px : root.gallery-mode ? 448px : 472px) + root.titlebar-height;
+        (root.support-mode ? (root.support-queue-enabled ? 490px : 430px) : root.gallery-mode ? 448px : 472px) + root.titlebar-height;
     private property <length> wayland-corner-radius: 12px;
     in property <[ControllerEntry]> controllers;
     in-out property <int> selected-controller: 0;
@@ -1161,6 +1164,12 @@ export component MainWindow inherits Window {
     callback support-ai-stop-live;
     callback support-ai-toggle-mute;
     in-out property <string> support-note: "";
+    in-out property <int> support-queue-type-index: 0;
+    in property <string> support-assigned-queue;
+    in property <bool> support-description-nonblank: false;
+    private property <bool> support-description-valid: root.support-note.character-count <= 256;
+    private property <bool> support-can-request: root.support-description-valid &&
+        (root.support-queue-type-index > 0 || root.support-description-nonblank);
     callback support-note-changed(string);
 
     in-out property <bool> require-host-approval: false;
@@ -1689,6 +1698,10 @@ export component MainWindow inherits Window {
                     if event.text == Key.Escape { root.cancel-settings(); root.settings-open = false; }
                     return accept;
                 }
+                if root.support-queue-open && event.text == Key.Escape {
+                    root.support-queue-open = false;
+                    return accept;
+                }
                 return reject;
             }
         }
@@ -1762,6 +1775,7 @@ export component MainWindow inherits Window {
                     enabled: !root.id-connections-blocked && !root.connection-pending && !root.lan-connecting;
                     mouse-cursor: pointer;
                     clicked => {
+                        root.support-queue-open = false;
                         root.controlled-mode = false;
                         root.controller-panel-open = false;
                         if root.lan-mode { root.select-connection-mode(false); }
@@ -1785,6 +1799,7 @@ export component MainWindow inherits Window {
                     enabled: !root.connection-pending && !root.lan-connecting;
                     mouse-cursor: pointer;
                     clicked => {
+                        root.support-queue-open = false;
                         root.controlled-mode = false;
                         root.controller-panel-open = false;
                         if !root.lan-mode { root.select-connection-mode(true); }
@@ -1818,6 +1833,7 @@ export component MainWindow inherits Window {
                         root.menu-open = false;
                         root.gateway-popup-open = false;
                         root.controller-panel-open = false;
+                        root.support-queue-open = false;
                         root.controlled-mode = true;
                     }
                 }
@@ -1873,16 +1889,40 @@ export component MainWindow inherits Window {
         }
         open-gallery-button := WorkbenchButton {
             visible: !root.gallery-mode && !root.support-mode;
-            x: menu-button.x - self.width - 8px;
+            x: (queue-button.visible ? queue-button.x : menu-button.x) - self.width - 8px;
             y: connection-mode-switch.y;
             width: 80px; height: 28px;
             normal-background: UiTheme.surface;
             text: GalleryStrings.texts[54];
             z: 8;
-            clicked => { root.gateway-popup-open = false; root.open-gallery(); }
+            clicked => {
+                root.support-queue-open = false;
+                root.gateway-popup-open = false;
+                root.open-gallery();
+            }
+        }
+        queue-button := WorkbenchButton {
+            visible: !root.gallery-mode && !root.support-mode && !root.support-dedicated;
+            x: menu-button.x - self.width - 8px;
+            y: open-gallery-button.y;
+            width: 66px; height: 28px;
+            normal-background: UiTheme.surface;
+            text: "Queue";
+            primary: root.support-queue-open;
+            accessible-expandable: true;
+            accessible-expanded: root.support-queue-open;
+            z: 8;
+            clicked => {
+                root.gateway-popup-open = false;
+                root.menu-open = false;
+                root.controller-panel-open = false;
+                root.support-queue-open = !root.support-queue-open;
+                if root.support-queue-open { root.refresh-support-queue(); }
+            }
         }
         controlled-button := WorkbenchButton {
-            visible: !root.gallery-mode && root.controllers.length > 0;
+            visible: !root.gallery-mode && root.controllers.length > 0 &&
+                (root.support-mode || self.x >= gateway-button.x + gateway-button.width + 8px);
             x: open-gallery-button.x - self.width - 8px;
             y: menu-button.y + (menu-button.height - self.height) / 2;
             z: 8;
@@ -1992,7 +2032,7 @@ export component MainWindow inherits Window {
         }
 
         // Full-width Controlled view when the 3rd "Controlled" tab is selected.
-        if !root.gallery-mode && root.controlled-active: WorkbenchCard {
+        if !root.gallery-mode && !root.support-queue-open && root.controlled-active: WorkbenchCard {
             x: 20px; y: 40px;
             width: parent.width - 40px;
             height: parent.height - 80px;
@@ -2222,7 +2262,68 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    VerticalLayout {
+                    if root.support-queue-enabled: VerticalLayout {
+                        spacing: 5px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "Suggested queue";
+                                font-size: 12px; color: WorkbenchStyle.text;
+                                vertical-alignment: center; horizontal-stretch: 1;
+                            }
+                            CompactComboBox {
+                                width: 154px; height: 28px;
+                                model: ["Let support decide", "General", "Software", "Hardware", "Network"];
+                                current-index <=> root.support-queue-type-index;
+                                enabled: !root.support-requested;
+                                accessible-label: "Suggested queue";
+                            }
+                        }
+                        if root.support-requested && root.support-assigned-queue != "": Text {
+                            text: "Assigned queue: " + root.support-assigned-queue;
+                            font-size: 12px; font-weight: 600; color: WorkbenchStyle.text;
+                        }
+                        HorizontalLayout {
+                            Text {
+                                text: "Describe the problem";
+                                font-size: 12px; color: WorkbenchStyle.text; horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: root.support-note.character-count + " / 256";
+                                font-size: 11px;
+                                color: root.support-description-valid ? WorkbenchStyle.muted
+                                    : UiTheme.pick(#b91c1c, #fca5a5);
+                            }
+                        }
+                        FlatSurface {
+                            height: 52px;
+                            border-radius: UiRadius.control;
+                            background: ControlStyle.input-surface;
+                            outline-focused: support-description.has-focus;
+                            outline-color: support-description.has-focus ? WorkbenchStyle.accent : UiSurface.edge;
+                            support-description := TextInput {
+                                x: 9px; y: 6px;
+                                width: parent.width - 18px; height: parent.height - 12px;
+                                single-line: false; wrap: word-wrap;
+                                font-size: 12px; color: WorkbenchStyle.text;
+                                read-only: root.support-requested;
+                                text <=> root.support-note;
+                                accessible-role: text-input;
+                                accessible-label: "Describe the problem";
+                                edited => { root.support-note-changed(self.text); }
+                            }
+                        }
+                        Text {
+                            text: root.support-description-valid
+                                ? "Suggest a queue or describe the problem. Support assigns the queue and can read your description."
+                                : "Shorten your description to 256 characters.";
+                            font-size: 11px;
+                            color: root.support-description-valid ? WorkbenchStyle.muted
+                                : UiTheme.pick(#b91c1c, #fca5a5);
+                            wrap: word-wrap;
+                        }
+                    }
+                    if !root.support-queue-enabled: VerticalLayout {
                         spacing: 4px;
                         Text { text: "Your name or issue note (optional)"; font-size: 11.5px; color: WorkbenchStyle.muted; }
                         RoundedLineEdit {
@@ -2264,7 +2365,7 @@ export component MainWindow inherits Window {
                         spacing: 8px;
                         if root.support-queue-enabled && root.controllers.length == 0: VoiceButton {
                             emphasized: !root.support-requested;
-                            enabled: !root.support-cancelling;
+                            enabled: !root.support-cancelling && (root.support-requested || root.support-can-request);
                             text: root.support-cancelling ? "Cancelling…" : root.support-requested ? "Cancel request" : "Request help";
                             clicked => { root.support-help-request(!root.support-requested); }
                         }
@@ -2298,7 +2399,7 @@ export component MainWindow inherits Window {
         }
 
         Rectangle {
-            y: 0px; height: parent.height - 28px; visible: !root.gallery-mode && !root.support-mode && !root.controlled-active;
+            y: 0px; height: parent.height - 28px; visible: !root.gallery-mode && !root.support-mode && !root.controlled-active && !root.support-queue-open;
         // Two balanced cards keep identity and connection actions distinct.
         Rectangle {
             x: 20px; y: 40px; width: parent.width - 40px; height: 208px;
@@ -3133,6 +3234,23 @@ export component MainWindow inherits Window {
         }
 
         }
+        if root.support-queue-open && !root.gallery-mode && !root.support-mode && !root.support-dedicated: SupportQueueView {
+            x: 20px; y: 40px;
+            width: parent.width - 40px;
+            height: parent.height - self.y - 36px;
+            z: 2;
+            items: root.support-queue;
+            filter <=> root.support-queue-filter;
+            configured: root.support-queue-configured;
+            loading: root.support-queue-loading;
+            error: root.support-queue-error;
+            close => {
+                root.support-queue-open = false;
+                queue-button.focus();
+            }
+            refresh => { root.refresh-support-queue(); }
+            connect(id) => { root.connect-support-device(id); }
+        }
         gallery := GalleryView {
             y: 0px; width: parent.width;
             height: parent.height - self.y;
@@ -3156,12 +3274,6 @@ export component MainWindow inherits Window {
             scroll-input(dx, dy, x, y) => { root.gallery-scroll(dx, dy, x, y); }
             key-input(text, pressed, ctrl, alt, shift, meta) => { root.gallery-key(text, pressed, ctrl, alt, shift, meta); }
             tiles: root.gallery-tiles; groups: root.gallery-groups;
-            support-queue: root.support-queue;
-            support-queue-configured: root.support-queue-configured;
-            support-queue-error: root.support-queue-error;
-            support-queue-open <=> root.support-queue-open;
-            connect-support-device(id) => { root.connect-support-device(id); }
-            refresh-support-queue() => { root.refresh-support-queue(); }
             group-index <=> root.gallery-group-index;
             rename-group-requested(name) => { root.open-rename-group(name); }
             delete-group-requested(name) => { root.confirm-delete-group(name); }
@@ -4816,7 +4928,7 @@ export component MainWindow inherits Window {
                             }
                         }
                         SettingsGroup {
-                            title: "Support Call-Home (DeskHub Queue)"; rows: 2;
+                            title: "Support Call-Home"; rows: 2;
                             SettingsRow {
                                 label: "Call-Home URL";
                                 label-reserve: 210px;

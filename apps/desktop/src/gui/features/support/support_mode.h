@@ -42,6 +42,7 @@ struct SupportHostIdentity {
   std::string platform;
   std::string version;
   bool signal_online = false;
+  std::string queue_type;  // Empty preserves the older client protocol.
 };
 
 struct SupportQueueEntry {
@@ -56,6 +57,9 @@ struct SupportQueueEntry {
   std::string platform;
   std::string version;
   int64_t waiting_seconds = 0;
+  std::string queue_type = "general";
+  std::string request_ref;
+  bool launch_available = false;
   bool require_approval = true;
 };
 
@@ -71,6 +75,7 @@ struct CallHomeStatus {
   std::string status_text;
   std::string last_error;
   int64_t last_checkin_epoch = 0;
+  std::string queue_type;
 };
 
 bool HasSupportCliFlag(int argc, char* argv[]);

@@ -211,6 +211,13 @@ void TestCheckinPayloadAndQueueResponse() {
   CHECK(j.value("gateway_port", 0) == 9099);
   CHECK(j.value("self_hosted", false));
   CHECK(j.value("require_approval", false));
+  CHECK(!j.contains("queue_type"));
+  id.queue_type = "auto";
+  CHECK(nlohmann::json::parse(crossdesk::SupportCallHomeClient::BuildCheckinPayload(
+      id, "VPN not connecting", true)).value("queue_type", "") == "auto");
+  id.queue_type = "software";
+  CHECK(nlohmann::json::parse(crossdesk::SupportCallHomeClient::BuildCheckinPayload(
+      id, "", true)).value("queue_type", "") == "software");
 
   const std::string queue_body = R"({
     "requests": [
@@ -242,6 +249,14 @@ void TestCheckinPayloadAndQueueResponse() {
   CHECK(entries[0].note == "Need Excel help");
   CHECK(entries[0].waiting_seconds == 12);
   CHECK(entries[0].require_approval);
+  CHECK(entries[0].queue_type == "general");
+
+  CHECK(crossdesk::SupportCallHomeClient::ParseQueueResponse(
+      R"({"requests":[{"device_id":"123456789","queue_type":"hardware"}]})",
+      entries, error));
+  CHECK(entries.size() == 1);
+  CHECK(entries[0].queue_type == "hardware");
+  CHECK(!entries[0].require_approval);
 
   CHECK(!crossdesk::SupportCallHomeClient::ParseQueueResponse(
       R"({"requests":[{"device_id":"123456789","gateway_port":4294967297},{"device_id":7}]})",

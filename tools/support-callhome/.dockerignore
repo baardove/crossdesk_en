@@ -1,5 +1,6 @@
 *
 !server.py
 !support_ai.py
+!support_triage.py
 !panel.html
 !Dockerfile

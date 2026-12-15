@@ -422,6 +422,40 @@ function setup_targets()
             add_syslinks("Ws2_32", "Crypt32")
         end
 
+    target("support_launch_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_packages("cpp-httplib", "nlohmann_json", "openssl3")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui",
+            "apps/desktop/src/gui/features/support", "libs/wire/include")
+        add_files("apps/desktop/tests/support_launch_test.cpp",
+            "apps/desktop/src/gui/features/support/support_launch.cpp",
+            "apps/desktop/src/gui/features/support/support_mode.cpp")
+        if is_os("macosx") then
+            add_defines("CPPHTTPLIB_USE_CERTS_FROM_MACOSX_KEYCHAIN")
+            add_frameworks("Security", "CoreFoundation")
+        elseif is_os("windows") then
+            add_syslinks("Ws2_32", "Crypt32")
+        end
+
+    target("support_credentials_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_packages("cpp-httplib", "nlohmann_json", "openssl3")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui",
+            "apps/desktop/src/gui/features/support", "libs/wire/include")
+        add_files("apps/desktop/tests/support_credentials_test.cpp",
+            "apps/desktop/src/gui/features/support/support_credentials.cpp",
+            "apps/desktop/src/gui/features/support/support_mode.cpp")
+        if is_os("macosx") then
+            add_defines("CPPHTTPLIB_USE_CERTS_FROM_MACOSX_KEYCHAIN")
+            add_frameworks("Security", "CoreFoundation")
+        elseif is_os("windows") then
+            add_syslinks("Ws2_32", "Crypt32")
+        end
+
     target("support_ai_test")
         set_kind("binary")
         set_default(false)

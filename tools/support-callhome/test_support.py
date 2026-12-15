@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from http.client import HTTPConnection
 from unittest.mock import patch
@@ -48,7 +49,8 @@ class SupportTest(unittest.TestCase):
         self.provider = FakeProvider()
         self.ai = SupportAI(self.provider)
         self.store = SupportQueueStore(gateway=("support.example.test", 9099))
-        handler = make_handler(self.store, "write-only", "technician", self.ai)
+        handler = make_handler(self.store, "write-only", "technician", self.ai,
+                               queue_tokens={"software": "software-tech", "network": "network-tech"})
         self.server = SupportHTTPServer(("127.0.0.1", 0), handler)
         self.thread = threading.Thread(target=self.server.serve_forever)
         self.thread.start()
@@ -123,6 +125,173 @@ class SupportTest(unittest.TestCase):
                          self.request("DELETE", delete, token="write-only", owner=second))
         self.assertEqual((200, {"ok": True, "removed": True}),
                          self.request("DELETE", delete, token="write-only", owner=first))
+
+    def test_launch_auth_redemption_and_replacement(self):
+        root = "/api/v1/support"
+        device_id = "123456789"
+        payload = {"device_id": device_id, "password": "Q5Ab63"}
+        owner = "a" * 64
+        self.store.upsert(payload, owner)
+        entry = self.store.list_queue(panel=True)[0]
+        self.assertTrue(entry["launch_available"])
+        self.assertNotEqual(owner, entry["request_ref"])
+        self.store.upsert(payload, owner)
+        self.assertEqual(entry["request_ref"], self.store.list_queue(panel=True)[0]["request_ref"])
+        launch_data = {"device_id": device_id, "request_ref": entry["request_ref"]}
+        for token in (None, "write-only"):
+            self.assertEqual(401, self.request("POST", root + "/launch", token=token,
+                                               payload=launch_data)[0])
+        def launch(data):
+            return self.request("POST", root + "/launch", token="technician", payload=data)
+
+        def redeem(ticket):
+            return self.request("POST", root + "/redeem", payload={"ticket": ticket})
+
+        self.assertEqual(404, launch(dict(launch_data, request_ref=owner))[0])
+        self.assertEqual(400, redeem("garbage")[0])
+        status, body = launch(launch_data)
+        self.assertEqual(200, status)
+        self.assertEqual({"ticket"}, set(body))
+        self.assertRegex(body["ticket"], r"^[0-9a-f]{64}$")
+        status, result = redeem(body["ticket"])
+        self.assertEqual(200, status)
+        self.assertEqual(self.store.list_queue(), result["requests"])
+        self.assertEqual("Q5Ab63", result["requests"][0]["password"])
+        self.assertTrue(result["requests"][0]["require_approval"])
+        self.assertEqual(404, redeem(body["ticket"])[0])
+
+        removed = launch(launch_data)[1]["ticket"]
+        replaced = launch(launch_data)[1]["ticket"]
+        self.assertTrue(self.store.remove(device_id, owner))
+        self.assertEqual(404, redeem(removed)[0])
+        self.store.upsert(payload, owner)
+        self.assertEqual(404, launch(launch_data)[0])
+        self.assertEqual(404, redeem(replaced)[0])
+
+    def test_launch_capacity_and_concurrent_redemption(self):
+        record = self.store.upsert({"device_id": "123456789", "password": "Q5Ab63"}, "a" * 64)
+        route = "/api/v1/support/launch"
+        data = {key: record[key] for key in ("device_id", "request_ref")}
+        with patch("server.MAX_LAUNCH_TICKETS", 1):
+            status, body = self.request("POST", route, token="technician", payload=data)
+            self.assertEqual(200, status)
+            self.assertEqual(429, self.request("POST", route, token="technician", payload=data)[0])
+
+            def redeem(_):
+                return self.request("POST", "/api/v1/support/redeem", payload=body)[0]
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual([200, 404], sorted(pool.map(redeem, range(2))))
+            self.assertEqual(200, self.request("POST", route, token="technician", payload=data)[0])
+
+    def test_password_change_invalidates_launch(self):
+        payload = {"device_id": "123456789", "password": "Q5Ab63"}
+        owner = "a" * 64
+        entry = self.store.upsert(payload, owner)
+        ticket = self.store.launch(entry["device_id"], entry["request_ref"])
+        updated = self.store.upsert(dict(payload, password="A5Ab63"), owner)
+        self.assertNotEqual(entry["request_ref"], updated["request_ref"])
+        self.assertIsNone(self.store.redeem(ticket))
+
+    def test_launch_requires_pinned_gateway(self):
+        store = SupportQueueStore()
+        record = store.upsert({"device_id": "123456789", "password": "Q5Ab63",
+                               "gateway_host": "support.example.test", "self_hosted": True}, "a" * 64)
+        self.assertFalse(store.list_queue(panel=True)[0]["launch_available"])
+        self.assertIsNone(store.launch(record["device_id"], record["request_ref"]))
+
+    def test_launch_expires_with_queue_or_ticket(self):
+        store = SupportQueueStore(ttl_seconds=90, gateway=("support.example.test", 9099))
+        with patch("server.time.monotonic", return_value=10):
+            entry = store.upsert({"device_id": "123456789", "password": "Q5Ab63"}, "a" * 64)
+            ticket = store.launch(entry["device_id"], entry["request_ref"])
+        with patch("server.time.monotonic", return_value=70):
+            self.assertIsNone(store.redeem(ticket))
+            self.assertEqual(1, store.count())
+            ticket = store.launch(entry["device_id"], entry["request_ref"])
+        with patch("server.time.monotonic", return_value=100):
+            self.assertIsNone(store.redeem(ticket))
+            self.assertIsNone(store.launch(entry["device_id"], entry["request_ref"]))
+
+    def test_specialist_visibility_and_reassignment(self):
+        root = "/api/v1/support"
+        legacy = {"device_id": "123456789", "password": "Q5Ab63", "note": "VPN drops on Wi-Fi"}
+        triage = dict(legacy, device_id="123456780", queue_type="software")
+
+        def checkin(value, owner):
+            return self.request("POST", root + "/checkin", token="write-only", owner=owner, payload=value)
+
+        self.assertEqual("general", checkin(legacy, "a" * 64)[1]["queue_type"])
+        self.assertEqual("network", checkin(triage, "b" * 64)[1]["queue_type"])
+        self.assertEqual(400, checkin(dict(triage, queue_type="auto", note=" "), "b" * 64)[0])
+        self.assertEqual(400, checkin(dict(triage, queue_type="other"), "b" * 64)[0])
+        self.assertEqual(400, checkin(dict(triage, note="x" * 257), "b" * 64)[0])
+
+        def get(path, token):
+            status, data = self.request("GET", root + path, token=token)
+            self.assertEqual(200, status)
+            return data
+
+        all_queue = get("/queue", "technician")
+        self.assertEqual(["general", "software", "hardware", "network"], all_queue["queue_types"])
+        self.assertEqual(["general", "network"], [entry["queue_type"] for entry in all_queue["requests"]])
+        self.assertEqual({"requests": [], "queue_types": ["software"]}, get("/queue", "software-tech"))
+        active = get("/panel", "network-tech")
+        self.assertEqual(["network"], active["queue_types"])
+        self.assertEqual(1, len(active["requests"]))
+        entry = active["requests"][0]
+        self.assertEqual("software", entry["recommended_queue"])
+        self.assertNotIn("password", entry)
+        selection = {key: entry[key] for key in ("device_id", "request_ref")}
+
+        def post(route, token, payload):
+            return self.request("POST", root + route, token=token, payload=payload)
+
+        self.assertEqual(404, post("/launch", "software-tech", selection)[0])
+        status, ticket = post("/launch", "network-tech", selection)
+        self.assertEqual(200, status)
+        move = dict(selection, queue_type="software")
+        for token in (None, "write-only"):
+            self.assertEqual(401, post("/reassign", token, move)[0])
+        self.assertEqual(404, post("/reassign", "software-tech", move)[0])
+        self.assertEqual(400, post("/reassign", "network-tech", dict(move, queue_type="auto"))[0])
+        self.assertEqual((200, {"ok": True, "queue_type": "software"}),
+                         post("/reassign", "network-tech", move))
+        self.assertEqual(404, post("/redeem", None, ticket)[0])
+        self.assertEqual(404, post("/reassign", "technician", move)[0])
+        self.assertEqual([], get("/panel", "network-tech")["requests"])
+        moved = get("/panel", "software-tech")["requests"][0]
+        self.assertNotEqual(entry["request_ref"], moved["request_ref"])
+        self.assertEqual("software", checkin(triage, "b" * 64)[1]["queue_type"])
+        self.assertEqual("software", checkin(dict(legacy, device_id=entry["device_id"]), "b" * 64)[1]["queue_type"])
+        self.assertEqual(moved["request_ref"], get("/panel", "software-tech")["requests"][0]["request_ref"])
+
+    def test_recommendation_changes_fork_queue_wait_and_invalidate_ticket(self):
+        payload = {"device_id": "123456789", "password": "Q5Ab63", "queue_type": "network"}
+        owner = "a" * 64
+        with patch("server.time.monotonic", return_value=10):
+            entry = self.store.upsert(payload, owner)
+            ticket = self.store.launch(entry["device_id"], entry["request_ref"])
+        with patch("server.time.monotonic", return_value=20):
+            self.assertEqual(10, self.store.list_queue()[0]["waiting_seconds"])
+            moved = self.store.upsert(dict(payload, queue_type="hardware"), owner)
+            self.assertNotEqual(entry["request_ref"], moved["request_ref"])
+            self.assertEqual(0, self.store.list_queue()[0]["waiting_seconds"])
+            self.assertIsNone(self.store.redeem(ticket))
+            self.assertTrue(self.store.reassign(moved["device_id"], moved["request_ref"],
+                                                "software", ("hardware",)))
+        with patch("server.time.monotonic", return_value=30):
+            self.assertEqual(10, self.store.list_queue()[0]["waiting_seconds"])
+
+    def test_specialist_tokens_must_be_distinct_and_valid(self):
+        for tokens in (
+            {"auto": "third"}, {"hardware": "write-only"}, {"software": "technician"},
+            {"software": "third", "hardware": "third"}, {"software": ""},
+            {"software": ["third"]},
+        ):
+            with self.subTest(tokens=tokens):
+                with self.assertRaises(ValueError):
+                    make_handler(self.store, "write-only", "technician", queue_tokens=tokens)
 
     def test_queue_ttl(self):
         with patch("server.time.monotonic", return_value=10):

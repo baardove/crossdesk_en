@@ -110,6 +110,19 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <string>${APP_NAME_UPPER}</string>
     <key>CFBundleIdentifier</key>
     <string>${IDENTIFIER}</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>${IDENTIFIER}.support</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>crossdesk-support</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleVersion</key>
     <string>${APP_VERSION}</string>
     <key>CFBundleShortVersionString</key>

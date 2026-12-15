@@ -2,7 +2,7 @@
 
 The dedicated Support build opens the host-only support screen. On macOS, open
 **CrossDesk Support.app** from the extracted ZIP. On Windows, extract the entire
-ZIP and run **CrossDeskSupport.exe** alongside its DLLs. The app uses its own
+ZIP and run **CrossDeskSupport.exe** alongside its DLLs. To request help, suggest a team, describe the issue or do both. The server assigns a queue and the client displays the result. The app uses its own
 Support profile and shows the device ID, password, and local approval prompt.
 Host-side voice opens a separate consent prompt for each call.
 
